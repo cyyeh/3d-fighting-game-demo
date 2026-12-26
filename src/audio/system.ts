@@ -1,0 +1,229 @@
+/**
+ * Web Audio 程序化合成。環境沒有 AudioContext 時回傳 no-op，不丟錯。
+ * 不載入外部音檔。
+ */
+
+import type { AudioSettings, AudioSystem, CreateAudioSystem, UiSoundCue } from '../game/contracts';
+import type { CombatEvent, DeepReadonly, MatchState, StageId } from '../types/combat';
+import { cueForUi, cuesForCombatEvent, lowpassHzForTimeScale, voiceForCue, type CueId } from './cues';
+
+const MAX_VOICES = 8;
+
+interface AudioGlobal {
+  AudioContext?: typeof AudioContext;
+  webkitAudioContext?: typeof AudioContext;
+}
+
+function audioConstructor(): (new () => AudioContext) | null {
+  const host = globalThis as AudioGlobal;
+  return host.AudioContext ?? host.webkitAudioContext ?? null;
+}
+
+function clamp01(value: number, fallback: number): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(1, Math.max(0, value));
+}
+
+function createNoop(initial: AudioSettings): AudioSystem {
+  const settings: AudioSettings = {
+    masterVolume: clamp01(initial.masterVolume, 0.8),
+    muted: initial.muted,
+  };
+  return {
+    unlock() {},
+    get settings() {
+      return settings;
+    },
+    setSettings(partial) {
+      if (partial.masterVolume !== undefined) settings.masterVolume = clamp01(partial.masterVolume, settings.masterVolume);
+      if (partial.muted !== undefined) settings.muted = partial.muted;
+    },
+    playUi() {},
+    handleEvents() {},
+    setTimeScale() {},
+    setAmbience() {},
+    setPaused() {},
+    dispose() {},
+  };
+}
+
+const AMBIENCE: Record<StageId, { frequency: number; type: BiquadFilterType; gain: number }> = {
+  kitchen: { frequency: 700, type: 'bandpass', gain: 0.03 },
+  warehouse: { frequency: 180, type: 'lowpass', gain: 0.04 },
+  operating_room: { frequency: 1800, type: 'highpass', gain: 0.015 },
+  construction_site: { frequency: 420, type: 'lowpass', gain: 0.035 },
+};
+
+function createLive(context: AudioContext, initial: AudioSettings): AudioSystem {
+  const settings: AudioSettings = {
+    masterVolume: clamp01(initial.masterVolume, 0.8),
+    muted: initial.muted,
+  };
+  const master = context.createGain();
+  const lowpass = context.createBiquadFilter();
+  lowpass.type = 'lowpass';
+  lowpass.frequency.value = 18000;
+  lowpass.Q.value = 0.7;
+  master.connect(lowpass);
+  lowpass.connect(context.destination);
+
+  const ambienceGain = context.createGain();
+  ambienceGain.gain.value = 0;
+  const ambienceFilter = context.createBiquadFilter();
+  ambienceFilter.type = 'lowpass';
+  ambienceFilter.frequency.value = 400;
+  const noiseBuffer = context.createBuffer(1, context.sampleRate, context.sampleRate);
+  const channel = noiseBuffer.getChannelData(0);
+  for (let index = 0; index < channel.length; index += 1) {
+    channel[index] = Math.random() * 2 - 1;
+  }
+  const ambienceSource = context.createBufferSource();
+  ambienceSource.buffer = noiseBuffer;
+  ambienceSource.loop = true;
+  ambienceSource.connect(ambienceFilter);
+  ambienceFilter.connect(ambienceGain);
+  ambienceGain.connect(master);
+  let ambienceStarted = false;
+  let ambienceStage: StageId | null = null;
+  let paused = false;
+  let battleEnabled = true;
+  let voices = 0;
+  let disposed = false;
+
+  const applyMaster = (): void => {
+    master.gain.value = settings.muted ? 0 : settings.masterVolume;
+  };
+  applyMaster();
+
+  const applyAmbience = (): void => {
+    const spec = ambienceStage && !paused ? AMBIENCE[ambienceStage] : null;
+    const now = context.currentTime;
+    ambienceGain.gain.cancelScheduledValues(now);
+    ambienceGain.gain.setTargetAtTime(spec ? spec.gain : 0, now, 0.08);
+    if (spec) {
+      ambienceFilter.type = spec.type;
+      ambienceFilter.frequency.setTargetAtTime(spec.frequency, now, 0.05);
+      if (!ambienceStarted) {
+        ambienceSource.start();
+        ambienceStarted = true;
+      }
+    }
+  };
+
+  const play = (id: CueId): void => {
+    if (disposed || context.state !== 'running' || voices >= MAX_VOICES) return;
+    const voice = voiceForCue(id);
+    const now = context.currentTime;
+    const gain = context.createGain();
+    gain.connect(master);
+    const peak = Math.max(0.0001, voice.gain);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(peak, now + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + Math.max(voice.duration, 0.03));
+    voices += 1;
+    const done = (): void => {
+      voices = Math.max(0, voices - 1);
+      gain.disconnect();
+    };
+    if (voice.wave === 'noise') {
+      const source = context.createBufferSource();
+      source.buffer = noiseBuffer;
+      source.loop = true;
+      const filter = context.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.value = voice.frequency;
+      filter.Q.value = 0.8;
+      source.connect(filter);
+      filter.connect(gain);
+      source.start(now);
+      source.stop(now + voice.duration + 0.02);
+      source.onended = () => {
+        source.disconnect();
+        filter.disconnect();
+        done();
+      };
+      return;
+    }
+    const osc = context.createOscillator();
+    osc.type = voice.wave;
+    osc.frequency.setValueAtTime(voice.frequency, now);
+    if (voice.slideTo !== undefined) osc.frequency.exponentialRampToValueAtTime(Math.max(30, voice.slideTo), now + voice.duration);
+    osc.connect(gain);
+    osc.start(now);
+    osc.stop(now + voice.duration + 0.02);
+    osc.onended = () => {
+      osc.disconnect();
+      done();
+    };
+  };
+
+  return {
+    unlock() {
+      if (disposed) return;
+      if (context.state === 'suspended') void context.resume();
+    },
+    get settings() {
+      return settings;
+    },
+    setSettings(partial) {
+      if (partial.masterVolume !== undefined) settings.masterVolume = clamp01(partial.masterVolume, settings.masterVolume);
+      if (partial.muted !== undefined) settings.muted = partial.muted;
+      applyMaster();
+    },
+    playUi(cue: UiSoundCue) {
+      if (disposed) return;
+      play(cueForUi(cue));
+    },
+    handleEvents(events: readonly CombatEvent[], state: DeepReadonly<MatchState>) {
+      if (disposed || !battleEnabled || state.tick < 0) return;
+      let played = 0;
+      for (const event of events) {
+        if (played >= 4) break;
+        for (const cue of cuesForCombatEvent(event)) {
+          play(cue);
+          played += 1;
+        }
+      }
+    },
+    setTimeScale(scale: number) {
+      if (disposed) return;
+      lowpass.frequency.setTargetAtTime(lowpassHzForTimeScale(scale), context.currentTime, 0.05);
+    },
+    setAmbience(stageId: StageId | null) {
+      if (disposed) return;
+      ambienceStage = stageId;
+      applyAmbience();
+    },
+    setPaused(next: boolean) {
+      if (disposed) return;
+      paused = next;
+      battleEnabled = !next;
+      applyAmbience();
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      try {
+        if (ambienceStarted) ambienceSource.stop();
+      } catch {
+        // 已停止時忽略。
+      }
+      ambienceSource.disconnect();
+      ambienceFilter.disconnect();
+      ambienceGain.disconnect();
+      master.disconnect();
+      lowpass.disconnect();
+      void context.close();
+    },
+  };
+}
+
+export const createAudioSystem: CreateAudioSystem = (initial) => {
+  const Ctor = audioConstructor();
+  if (!Ctor) return createNoop(initial);
+  try {
+    return createLive(new Ctor(), initial);
+  } catch {
+    return createNoop(initial);
+  }
+};

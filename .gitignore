@@ -1,0 +1,15 @@
+node_modules/
+dist/
+coverage/
+*.local
+.vite/
+.DS_Store
+
+# E2E 驗收產物（截圖與報告）
+e2e/artifacts/
+
+# 機密與本機環境變數（勿提交至公開儲存庫）
+.env
+.env.*
+# 素材管線原始下載暫存
+pipeline/raw/

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="純前端 3D 寫實職業競技場格鬥網頁遊戲：中華主廚、消防員、外科醫師、建築工人" />
+    <meta name="theme-color" content="#0b0d12" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%276%27 fill=%27%23f2672a%27/%3E%3C/svg%3E" />
+    <title>職業競技場 3D 格鬥</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: #0b0d12;
+        color: #e8ecf2;
+        font-family: 'Noto Sans TC', 'PingFang TC', 'Microsoft JhengHei', system-ui, sans-serif;
+        overflow: hidden;
+      }
+      #app,
+      #stage-host {
+        position: fixed;
+        inset: 0;
+      }
+      #stage-host {
+        z-index: 0;
+      }
+      #stage-host canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+        touch-action: none;
+      }
+      #ui-host {
+        position: fixed;
+        inset: 0;
+        z-index: 10;
+        pointer-events: none;
+      }
+      .fatal {
+        display: grid;
+        place-items: center;
+        height: 100%;
+        padding: 24px;
+        box-sizing: border-box;
+        text-align: center;
+        line-height: 1.6;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <div id="stage-host"></div>
+      <div id="ui-host"></div>
+    </div>
+    <noscript><div class="fatal">此遊戲需要啟用 JavaScript 與 WebGL。</div></noscript>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

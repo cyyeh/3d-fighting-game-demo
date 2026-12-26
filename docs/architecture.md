@@ -1,0 +1,191 @@
+# 架構與模組所有權（開工基準）
+
+本文件是「遊戲」專案各工作緒平行開發的唯一基準：誰擁有哪些目錄、模組之間可以如何依賴、全專案共用的座標／單位／時間慣例，以及共用契約如何變更。
+
+- 技術基準：Vite 8、TypeScript 7（strict + `noUncheckedIndexedAccess`）、Three.js r188（`three@0.188` + `@types/three@0.188`）、Vitest 5、Node ≥ 22.12。
+- 純前端：無後端、無 CDN 熱連；所有素材與解碼器隨專案離線打包。
+- 指令：`npm run dev`｜`build`（含型別檢查）｜`preview`｜`typecheck`｜`test`。
+- 注意：本機環境若設定 `NODE_ENV=production`，請用 `npm ci --include=dev`（或 `npm install --include=dev`）安裝，否則會缺少開發工具。
+
+## 1. 目錄與檔案所有權
+
+每個路徑只有一個擁有者工作緒。**只修改自己擁有的路徑**；需要動到他人路徑時，傳訊給擁有者處理。
+
+| 擁有者工作緒 | 專屬目錄／檔案 | 主要職責 |
+| --- | --- | --- |
+| 專案建置與共用架構契約（本工作緒） | `package.json`、`package-lock.json`、`tsconfig.json`、`vite.config.ts`、`.gitignore`、`Dockerfile`、`.dockerignore`、`src/types/`、`src/data/`、`docs/architecture.md`、`test/smoke.test.ts`、`licenses/.gitkeep` | 建置設定、共用型別契約、靜態職業／場地資料 |
+| 核心戰鬥引擎與 PvE AI | `src/core/`、`src/input/`、`src/ai/`、`test/core/` | 60 Hz 決定性戰鬥模擬、幀數據、BO3 流程、鍵盤／手把輸入、基礎／進階 AI、核心單元測試 |
+| 3D 寫實角色資產與裝備管線 | `public/assets/characters/`、`src/assets/characters/`、`licenses/characters.md`、`test/assets/`（另含 `public/assets/decoders/`，見 §6） | 角色 GLB、PBR 材質變體、骨骼綁定道具、`LoadCharacterRig` 實作、資產預算測試 |
+| 4 張寫實 3D 主題場地建置 | `public/assets/stages/`、`src/stages/`、`licenses/stages.md`、`test/stages/` | 4 張場地、envMap、光影與環境動態、`CreateStageScene` 實作、場地預算測試 |
+| 3D 渲染整合、鏡頭特效與 UI | `src/render/`、`src/vfx/`、`src/audio/`、`src/ui/`、`src/game/`、`LICENSES.md`；並接手 `index.html`、`src/main.ts`、`src/placeholderScene.ts`、`test/placeholder.test.ts`；建議另擁有 `public/assets/vfx/`、`public/assets/audio/` | 渲染器、單一動態鎖定鏡頭、VFX／SFX、選單與 HUD、遊戲流程、彙整 `LICENSES.md` |
+| 整合驗收、手感效能調校與測試 | 建議 `test/e2e/`、`docs/qa/` | 端對端驗收、手感／AI／效能調校（修改他人檔案前先與擁有者協調） |
+
+補充：
+
+- `src/placeholderScene.ts` 與 `test/placeholder.test.ts` 只是架構階段的佔位內容，整合工作緒可以整組刪除或改寫。
+- 各工作緒可以在自己的目錄內自由定義私有型別；只有**跨工作緒共用**的型別才放進 `src/types/`。
+- 精確幀數據（發生／持續／硬直／傷害／判定形狀）屬於核心，放在 `src/core/`，以 `MoveId` 當鍵；不要寫回 `src/data/roster.ts`。
+
+## 2. 依賴方向
+
+```mermaid
+flowchart LR
+  types[src/types 契約] --> data[src/data 靜態資料]
+  types --> core[src/core / src/ai]
+  data --> core
+  types --> input[src/input]
+  types --> chars[src/assets/characters]
+  data --> chars
+  types --> stages[src/stages]
+  data --> stages
+  core --> game[src/game / render / vfx / audio / ui]
+  input --> game
+  chars --> game
+  stages --> game
+  data --> game
+```
+
+| 模組 | 可以引用 | 禁止 |
+| --- | --- | --- |
+| `src/types/combat.ts`、`input.ts` | 彼此之間只能 `import type` | `three`、DOM、任何執行期模組 |
+| `src/types/assets.ts`、`stage.ts` | `import type` 自 `three` 與其他契約檔 | 執行期 `three`（smoke test 會驗證） |
+| `src/data/` | `src/types/` | `three`、DOM |
+| `src/core/`、`src/ai/` | `src/types/`、`src/data/` | `three`、DOM、`Math.random`、`Date.now`（必須是決定性、可在 Node 直接測試） |
+| `src/input/` | `src/types/`；DOM（`KeyboardEvent`、`navigator.getGamepads`） | `three`、`src/core/` 內部 |
+| `src/assets/characters/`、`src/stages/` | `three`、`three/examples/jsm/*`、`src/types/`、`src/data/` | `src/core/`、`src/game/`；互相引用 |
+| 整合層（`src/game/` 等） | 全部 | — |
+
+## 3. 全專案慣例
+
+### 3.1 空間
+
+- 1 單位 = 1 公尺；右手座標系，+Y 向上；戰鬥地面在 y = 0 的 XZ 平面，場地中心是原點。
+- 面向：`facingYaw`（弧度）繞 +Y，yaw = 0 面向 +Z。
+  - `facingYaw` 可直接指定給 `Object3D.rotation.y`。
+  - 前方向量 `(sin yaw, 0, cos yaw)` 一律用 `forwardFromYaw(yaw)` 取得；方向轉 yaw 一律用 `yawFromDirection(dx, dz)`。
+  - 鏡頭水平前方 `(fx, fz)` 轉成 `SimulationInput.viewYaw` 時，只能用 `yawFromDirection(fx, fz)`，禁止另寫一套 `atan2`／`sin`／`cos` 換算（佔位鏡頭朝 -Z，`viewYaw = π`）。
+- 角色模型：腳底原點 y = 0，面向 +Z（glTF 慣例），解剖學右側在 -X；站高約 1.75m（±0.08m），受擊膠囊半徑 0.4m（`CHARACTER_SCALE`）。
+- 競技場（`ARENA_GEOMETRY`，4 張場地完全相同）：
+  - r ≤ 12m：平坦戰鬥區。角色腳底原點的水平距離不得超過 12m。
+  - 12–12.8m：邊界緩衝帶，只能放地面標示（≤ 5cm）。
+  - r ≥ 12.8m：才可以放裝飾與建築結構。
+  - 出生點：P1 在 (-3.5, 0, 0)、面向 +X；P2 在 (+3.5, 0, 0)、面向 -X。
+- 鏡頭淨空（`CAMERA_CLEARANCE`）：
+  - 鏡頭水平距離 ≤ 20m，高度在 1–8m 之間。
+  - 12.8–20m 環帶內的物件高度 ≤ 1.2m；更高的物件必須設 `userData.cameraOccluder = true` 並使用可淡出的材質。
+  - r ≤ 20m 的上方，吊掛物底面高度 ≥ 9m。
+  - 整合層的鏡頭在角色靠邊時，應選擇朝場地中心那一側取景。
+
+### 3.2 時間與模擬
+
+- 核心固定 60 Hz（`SIMULATION_HZ`），所有時間欄位都以「幀」為單位。
+- 頓幀（hitstop）期間，`ActionProgress.frame` 不前進。
+- KO 慢動作：核心仍以固定 tick 前進，只輸出 `MatchState.timeScale` 和 `slow_motion` 事件；由整合層縮放每個渲染幀推進的 tick 數。
+- 決定性：核心與 AI 只能使用 `MatchConfig.seed` 衍生的亂數。
+
+### 3.3 輸入
+
+- 真人與 AI 都輸出 `PlayerInputState`，內容為邏輯按鍵加上邊緣觸發。
+- 移動軸是**螢幕相對**的（x+ 右、y+ 上）。核心依 `SimulationInput.viewYaw`，用 `screenMoveToWorld` 轉成世界方向。
+- 鍵盤使用 `KeyboardEvent.code`。預設鍵位見 `DEFAULT_KEYBOARD_LAYOUTS`：
+  - 單人（PvE）：WASD + J K L / U I O / ; + Space / 左 Shift
+  - 雙人 P1：WASD + R T Y / F G H / B + Space / 左 Shift
+  - 雙人 P2：方向鍵 + I O P / K L ; / , . /
+  - 雙人兩區互不重疊（有測試驗證）。
+- 手把使用 W3C standard mapping（`DEFAULT_GAMEPAD_LAYOUT`）。搖桿上推的原始值為負，轉成 `MoveAxes` 一律乘上 `moveAxisSign`（預設 `{ x: 1, y: -1 }`），輸入實作不要自行決定正負。按鍵配置：X 輕、Y 重、A 跳、B 衝刺、RB 防禦、LB / LT / RT 技能一～三、R3 必殺、Start 暫停。
+
+### 3.4 渲染與素材
+
+- 渲染器設定由整合層負責（`RENDER_CONVENTIONS`）：
+  - sRGB 輸出、ACES Filmic 色調映射、曝光 1.0、物理光照單位。
+  - `PCFShadowMap`：r188 已移除 `PCFSoftShadowMap`，使用會出現 Console 警告。
+  - pixel ratio ≤ 2。
+- 唯一的陰影光源由場地提供。
+- 素材網址以 `import.meta.env.BASE_URL + 'assets/...'` 組成，不要以 `/` 開頭（建置使用相對 `base: './'`）。
+- 貼圖色彩空間：baseColor / emissive 為 sRGB，normal / ORM 為線性。
+
+## 4. 契約摘要（`src/types/`）
+
+| 檔案 | 內容 |
+| --- | --- |
+| `combat.ts` | `FighterId`、`StageId`、`ActionState`（20 種）、`AttackActionState`、`MoveId`（`chef:skill_1` 格式）、`GameMode`、`AIDifficulty`、`PlayerSlot`；`FighterState`（位置、速度、面向、血量、氣量、防禦值、動作進度、頓幀、硬直、無敵、狀態效果、職業機制、地面區域、投射物、連段）；BO3 `MatchConfig` / `MatchState` / `RoundResult`；28 種 `CombatEvent`（皆附 tick，打擊類附 `ImpactFeedback`：強度、頓幀、鏡頭震動）；`MoveSpec` / `FighterCombatProfile`；建議 facade `CombatSimulation`、`PveController`、`SimulationInput` |
+| `input.ts` | `InputButton`、`PlayerInputState`、`MoveAxes`、`KeyboardLayout`（solo / split_p1 / split_p2）、`GamepadLayout`、`PlayerInputSource`、`InputConfig`、`PlayerInputProvider`、`neutralInput`、`screenMoveToWorld` |
+| `assets.ts` | `CHARACTER_SCALE`、`RENDER_CONVENTIONS`、`QualityTier`；8 個 `SocketName`；`AnimationClipBinding`（根位移必須 in-place）、`AnimationDrive`（normalized / timestep）、`RigPlayState`、`RigVisualFlags`、`CharacterRigInstance`、`LoadCharacterRig`、`CharacterAssetContract`、`CHARACTER_PERF_BUDGET`、`CharacterVisualSpec` |
+| `stage.ts` | `ARENA_GEOMETRY`、`CAMERA_CLEARANCE`、`OCCLUDER_USERDATA_KEY`、`StageSceneContract`、`StageSceneInstance`（root / envMap / background / fog / exposure / update / onCombatEvent? / dispose）、`CreateStageScene`、`STAGE_PERF_BUDGET`、`StageVisualSpec` |
+
+效能預算（目標：一般筆電、同屏 2 角色 + 1 場地、60 FPS）：
+
+| 項目 | 單角色（含道具） | 單場地（不含角色與 VFX） |
+| --- | --- | --- |
+| 三角面 | ≤ 40,000 | ≤ 250,000 |
+| Draw call | ≤ 8 | ≤ 120 |
+| 材質 / 骨骼 | ≤ 6 / ≤ 100（每頂點 ≤ 4 權重） | — |
+| 貼圖邊長 | ≤ 2048 | ≤ 2048 |
+| 動態光源 | — | ≤ 4（含主光；陰影光 ≤ 1，陰影貼圖 ≤ 2048） |
+| 環境粒子 | — | ≤ 1,500 |
+| 檔案大小 | ≤ 12 MB | ≤ 40 MB |
+
+## 5. 執行期資料流（整合層實作）
+
+```mermaid
+sequenceDiagram
+  participant RAF as 渲染迴圈 (rAF)
+  participant IN as src/input + src/ai
+  participant SIM as CombatSimulation (src/core)
+  participant FX as VFX / SFX / 鏡頭 / HUD / stage.onCombatEvent
+  participant RIG as CharacterRigInstance ×2
+  participant ST as StageSceneInstance
+  RAF->>RAF: accumulator += dt × state.timeScale
+  loop 每滿 1/60 秒
+    RAF->>IN: poll(tick) / decide(state, slot, viewYaw)
+    RAF->>SIM: step({ tick, players, viewYaw })
+    SIM-->>FX: CombatEvent[]
+  end
+  RAF->>RIG: root.position / rotation.y ← FighterState（可插值）
+  RAF->>RIG: playState(RigPlayState, dt) + setVisualFlags(...)
+  RAF->>ST: update(dt)
+  RAF->>RAF: 更新鎖定鏡頭 → renderer.render
+```
+
+`FighterState` 轉成 `RigPlayState` 的規則：
+
+- `action = state.action.state`，`actionInstance = state.action.instanceId`。
+- 循環動作（`state.action.loop`）用 `{ mode: 'timestep', timeScale: hitstop.remainingFrames > 0 ? 0 : 1 }`；其餘動作用 `{ mode: 'normalized', progress: state.action.normalized }`。
+- `locomotion.forward = vx·sin(yaw) + vz·cos(yaw)`，`locomotion.right = −vx·cos(yaw) + vz·sin(yaw)`。
+- 鏡像戰（雙方同角色）時，P2 以 `variant: 'alternate'` 載入。
+
+## 6. 素材、壓縮與授權
+
+- 所有第三方素材只能使用 CC0 或可合法再散布的授權，下載後放進 `public/assets/` 離線打包。
+- 授權紀錄：
+  - 角色素材記在 `licenses/characters.md`，場地素材記在 `licenses/stages.md`。
+  - 每個條目需包含：ID、名稱、作者、來源網址、授權、使用檔案、修改說明。
+  - 整合工作緒負責彙整到根目錄的 `LICENSES.md`；VFX／音效素材由整合工作緒直接記錄。
+- 壓縮建議：
+  - 不使用 `EXT_meshopt_compression`、Draco、KTX2 等需要 WebAssembly 解碼器的壓縮：網頁預覽的 Content-Security-Policy 禁止 WebAssembly（script-src 無 `wasm-unsafe-eval`）、`connect-src` 只允許 `'self'`、`worker-src 'none'`。GLB 內嵌貼圖需用 `TextureLoader`（`<img>` 載入 blob:），不可用 `ImageBitmapLoader`（`fetch(blob:)` 會被擋）。`test/game/previewCsp.test.ts` 鎖定這些規則。
+  - 網頁預覽代理對同時進行中的請求設上限（≥ 12 回 429）。所有走網路的素材載入一律經 `src/assets/requestQueue.ts` 的 `assetRequestQueue`（同時最多 6 個、失敗退避重試 4 次），不要自行建立 `TextureLoader`／`FileLoader` 直接發請求。
+  - 若使用 KTX2 或 Draco，解碼器檔案放在 `public/assets/decoders/`，由角色資產工作緒擁有，場地共用。
+  - 嚴禁從 CDN 載入解碼器。
+
+## 7. 測試約定
+
+- Vitest 以 Node 環境執行 `test/**/*.test.ts`，不使用 DOM。`@types/node` 已安裝，可以用 `node:fs` 讀取 `public/assets/` 驗證 GLB 與預算。
+- 各工作緒的測試只放在自己的 `test/<area>/` 目錄；核心的輸入與 AI 測試也放在 `test/core/`。
+- `test/smoke.test.ts` 守護共用契約：ID、陣容與場地資料的完整性、競技場幾何、鍵位不重疊、座標輔助函式，以及契約檔不得在執行期依賴 `three`。
+- 測試不得連網，也不得依賴執行時間或亂數；需要亂數時固定 seed。
+
+## 8. 契約與共用設定的變更流程
+
+1. 修改 `src/types/` 或 `src/data/`：傳訊給「專案建置與共用架構契約」工作緒，附上提案（欄位、原因、受影響的工作緒）。
+   - 優先採用**可加不可改**的方式：新增選用欄位或新增 union 成員。
+   - 重新命名或移除屬於破壞性變更，需要事先通知所有受影響的工作緒。
+2. 新增 npm 依賴：同樣向本工作緒提出。若本工作緒無法回應，請求方可以自行以**單一 commit、只動 `package.json` 和 `package-lock.json`** 的方式加入，並通知所有工作緒。`scripts` 區段仍由本工作緒維護。
+3. 本工作緒套用變更後，會重跑 `npm run typecheck`、`npm test`、`npm run build`，再分享到專案資料夾並通知相關工作緒。
+
+## 9. 已知風險與下游注意事項
+
+- **鍵盤鬼鍵**：部分筆電鍵盤同時按 4 鍵以上會漏鍵。操作教學應建議雙人對戰時至少一方使用手把；UI 可以提供改鍵。
+- **手把必殺鍵在 R3**：standard mapping 的 8 個主要按鍵都已用完。如果手感不佳，可以改用組合鍵，但需要擴充 `GamepadLayout`，屬於契約變更。
+- **空中攻擊與投技**：`ActionState` 沒有空中專用狀態。核心可以用「`grounded = false` 加上攻擊狀態」表示空中攻擊；首版不含投技。
+- **寫實比例 vs. 鏡頭淨空**：廚房與手術室的頂棚和吊掛物需要拉高到 9m 以上，或在鏡頭環帶外改用暗部、虛空處理。
+- **同角色雙實例**：角色載入必須支援同一 GLB 建立兩個獨立實例（例如 `SkeletonUtils.clone`），以及 alternate 材質。

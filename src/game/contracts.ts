@@ -1,0 +1,369 @@
+/**
+ * 整合層跨模組契約（本工作緒私有，不屬於 src/types/ 共用契約）。
+ *
+ * 模組與擁有者：
+ * - src/render/、src/vfx/、src/audio/ → 渲染特效工程師（實作下方 CreateGameRenderer、CreateBattleView、
+ *   CreateShowroomView、CreateVfxSystem、CreateAudioSystem）
+ * - src/ui/、src/styles/ → 介面流程工程師（實作 CreateGameUi）
+ * - src/game/、src/main.ts、index.html、LICENSES.md → 整合架構師（主迴圈、流程狀態機、資源生命週期）
+ *
+ * 依賴方向：game → render / vfx / audio / ui；render → vfx；ui 與 render / audio 互不 import（一律經 game 轉接）。
+ * 上游只透過三個 index 引用：src/core/index.ts、src/input/index.ts、src/ai/index.ts、
+ * src/assets/characters/index.ts、src/stages/index.ts（唯讀，不得修改上游檔案）。
+ * 實作計畫與每幀順序見同目錄 PLAN.md。
+ */
+
+import type { Camera, Object3D, PerspectiveCamera, Scene, WebGLRenderer } from 'three';
+import type {
+  AIDifficulty,
+  AttackActionState,
+  CombatEvent,
+  DeepReadonly,
+  FighterId,
+  GameMode,
+  MatchState,
+  PlayerSlot,
+  RoundResult,
+  StageId,
+} from '../types/combat';
+import type { CharacterVariant, QualityTier } from '../types/assets';
+import type { KeyboardLayoutId } from '../types/input';
+import type { StageSceneInstance } from '../types/stage';
+import type { CharacterRigInstanceExt } from '../assets/characters';
+
+// ---------------------------------------------------------------------------
+// 設定（game 持有並存 localStorage；UI 修改經 UiIntent 回報）
+// ---------------------------------------------------------------------------
+
+export interface GameSettings {
+  /** 主音量 0–1。 */
+  masterVolume: number;
+  muted: boolean;
+  /** 畫質；下一場戰鬥載入時生效。 */
+  quality: QualityTier;
+  /** 手把指派：p1_first = 第 1 支手把給 P1（PvP 第 2 支給 P2）；p2_first 反之。 */
+  gamepadOrder: 'p1_first' | 'p2_first';
+}
+
+export const DEFAULT_GAME_SETTINGS: Readonly<GameSettings> = {
+  masterVolume: 0.8,
+  muted: false,
+  quality: 'medium',
+  gamepadOrder: 'p1_first',
+};
+
+// ---------------------------------------------------------------------------
+// 渲染器（src/render/renderer.ts）— 全程只有一個 WebGLRenderer / canvas
+// ---------------------------------------------------------------------------
+
+export interface GameRenderer {
+  readonly renderer: WebGLRenderer;
+  readonly canvas: HTMLCanvasElement;
+  /** 目前畫布 CSS 寬 / 高。 */
+  readonly aspect: number;
+  /** 依 RENDER_CONVENTIONS 與畫質調整 pixel ratio（≤ 2）、陰影貼圖大小。 */
+  setQuality(quality: QualityTier): void;
+  /** 畫布尺寸改變時通知（內部用 ResizeObserver）；回傳取消函式。 */
+  onResize(listener: (width: number, height: number, aspect: number) => void): () => void;
+  /**
+   * 套用或清除場地環境：scene.environment / background / fog，
+   * renderer.toneMappingExposure = RENDER_CONVENTIONS.toneMappingExposure × stage.exposure。
+   * 傳 null：三者設回 null、曝光回基準值。
+   */
+  applyStage(scene: Scene, stage: StageSceneInstance | null): void;
+  render(scene: Scene, camera: Camera): void;
+  /** 清成背景色（選單畫面沒有 3D 內容時）。 */
+  clear(): void;
+  dispose(): void;
+}
+
+/** 無法建立 WebGL 時丟出 Error（game 顯示 fatal 訊息）。 */
+export type CreateGameRenderer = (container: HTMLElement, options: { quality: QualityTier }) => GameRenderer;
+
+// ---------------------------------------------------------------------------
+// 戰鬥畫面（src/render/battleView.ts + camera.ts + fighterView.ts + occlusion.ts，內含 VFX）
+// ---------------------------------------------------------------------------
+
+/** 角色姿態（插值用快照）。 */
+export interface FighterPose {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+}
+
+/** game 每個渲染幀交給 BattleView 的資料。 */
+export interface BattleFrame {
+  /** 核心即時狀態（唯讀；core 會原地修改，不要保存參照跨幀比較）。 */
+  readonly state: DeepReadonly<MatchState>;
+  /** 本渲染幀最後一次 step 之前的雙方姿態；插值 = lerp(prevPoses, state, alpha)，yaw 走最短角。 */
+  readonly prevPoses: readonly [FighterPose, FighterPose];
+  /** 0–1：accumulator / FIXED_TIMESTEP_SECONDS。 */
+  readonly alpha: number;
+  /** 真實渲染幀秒數（已夾限 ≤ 0.1）；暫停時 0。用於 rig 淡入淡出、鏡頭平滑。 */
+  readonly dt: number;
+  /** 呈現秒數 = dt × state.timeScale（KO 慢動作 < dt）；暫停時 0。用於粒子、場地動態、rig timestep。 */
+  readonly scaledDt: number;
+  /** 本渲染幀內所有 step 產生的事件（依 tick 先後）。暫停時為空。 */
+  readonly events: readonly CombatEvent[];
+  readonly paused: boolean;
+}
+
+export interface BattleViewOptions {
+  gameRenderer: GameRenderer;
+  stage: StageSceneInstance;
+  /** 依 PlayerSlot 索引；鏡像戰 P2 已以 variant 'alternate' 載入。 */
+  rigs: readonly [CharacterRigInstanceExt, CharacterRigInstanceExt];
+  quality: QualityTier;
+  initialState: DeepReadonly<MatchState>;
+}
+
+export interface BattleView {
+  readonly scene: Scene;
+  readonly camera: PerspectiveCamera;
+  /**
+   * 送入 SimulationInput.viewYaw 的值：yawFromDirection(玩法鏡頭水平前方)。
+   * 必殺技演出、KO 特寫等運鏡期間凍結為進入演出前的玩法鏡頭朝向，避免操作方向突變。
+   */
+  readonly inputYaw: number;
+  /**
+   * 每個渲染幀呼叫一次（順序見 PLAN.md §3）：事件分派（鏡頭、VFX、rig.pulseReaction、stage.onCombatEvent）
+   * → 姿態插值 → setVisualFlags → playState → stage.update → VFX.update → 遮擋淡出 → 鏡頭更新。
+   */
+  update(frame: BattleFrame): void;
+  render(): void;
+  /** round_intro 開始（含再戰 reset 後）：清除 VFX 與暫態、鏡頭立即對準雙方（不平滑）。 */
+  resetRound(state: DeepReadonly<MatchState>): void;
+  /**
+   * 只釋放 view 自建資源（VFX 池、輔助物件、遮擋材質還原）；從 scene 移除 stage.root 與 rig.root，
+   * 並 gameRenderer.applyStage(scene, null)。不 dispose stage 與 rigs（由 game 的 BattleSession 釋放）。可重複呼叫。
+   */
+  dispose(): void;
+}
+
+export type CreateBattleView = (options: BattleViewOptions) => BattleView;
+
+// ---------------------------------------------------------------------------
+// 選角 3D 展示台（src/render/showroom.ts）
+// ---------------------------------------------------------------------------
+
+/** 展示台試演：idle 循環、victory、或指定攻擊招式（播一次後回 idle，供出招表預覽）。 */
+export type ShowroomPose = 'idle' | 'victory' | AttackActionState;
+
+export interface FighterPreview {
+  fighterId: FighterId;
+  variant: CharacterVariant;
+  pose?: ShowroomPose;
+}
+
+export interface ShowroomView {
+  /**
+   * 顯示 0–2 位角色（PvE 只用 [0]；PvP 雙人同時選，P1 左、P2 右）。
+   * 內部以 loadCharacterRig 載入並快取；同一欄換角時 dispose 舊實例；過期的非同步載入結果必須丟棄並 dispose。
+   */
+  setFighters(selection: readonly [FighterPreview | null, FighterPreview | null]): void;
+  /** 只改某欄的試演動作（不重新載入 rig）。 */
+  setPose(slot: PlayerSlot, pose: ShowroomPose): void;
+  update(dt: number): void;
+  render(): void;
+  /** 釋放所有 rig、燈光、環境貼圖與幾何。可重複呼叫。 */
+  dispose(): void;
+}
+
+export type CreateShowroomView = (options: { gameRenderer: GameRenderer; quality: QualityTier }) => ShowroomView;
+
+// ---------------------------------------------------------------------------
+// VFX（src/vfx/）— 由 BattleView 建立與驅動
+// ---------------------------------------------------------------------------
+
+export interface VfxContext {
+  readonly state: DeepReadonly<MatchState>;
+  readonly rigs: readonly [CharacterRigInstanceExt, CharacterRigInstanceExt];
+  readonly camera: PerspectiveCamera;
+}
+
+export interface VfxStats {
+  activeParticles: number;
+  pooledObjects: number;
+}
+
+export interface VfxSystem {
+  /** 加入戰鬥 scene 的根節點。 */
+  readonly root: Object3D;
+  handleEvent(event: CombatEvent, context: VfxContext): void;
+  /**
+   * dt = BattleFrame.scaledDt。地面區域（熱油池、濃煙）與投射物（油花、水柱、水龍）
+   * 建議每幀依 state.fighters[i].zones / projectiles 的 id 對帳生成／回收，而非只靠事件。
+   */
+  update(context: VfxContext, dt: number): void;
+  /** 回合切換：全部效果立即回收到池。 */
+  clear(): void;
+  readonly stats: VfxStats;
+  dispose(): void;
+}
+
+export type CreateVfxSystem = (options: { quality: QualityTier }) => VfxSystem;
+
+// ---------------------------------------------------------------------------
+// 音效（src/audio/）— Web Audio 程序化合成，全程一個實例
+// ---------------------------------------------------------------------------
+
+export type UiSoundCue = 'hover' | 'confirm' | 'back' | 'pause' | 'resume' | 'error';
+
+export interface AudioSettings {
+  masterVolume: number;
+  muted: boolean;
+}
+
+export interface AudioSystem {
+  /** 在使用者第一次點擊／按鍵時呼叫（autoplay 政策）；可重複呼叫。 */
+  unlock(): void;
+  readonly settings: Readonly<AudioSettings>;
+  setSettings(settings: Partial<AudioSettings>): void;
+  playUi(cue: UiSoundCue): void;
+  /**
+   * 戰鬥事件 → SFX：打擊（依 strength）、格擋、破防、4 職業招式（依 moveId / projectile / zone kind）、
+   * 回合宣告／FIGHT／KO／時間到／勝負的程序化提示音（不做真人語音）。
+   */
+  handleEvents(events: readonly CombatEvent[], state: DeepReadonly<MatchState>): void;
+  /** KO 慢動作：依倍率壓低音高或加低通。1 = 正常。 */
+  setTimeScale(scale: number): void;
+  /** 場地環境音（低音量循環）；null 停止。 */
+  setAmbience(stageId: StageId | null): void;
+  /** 暫停時淡出環境音並停止新的戰鬥音。 */
+  setPaused(paused: boolean): void;
+  dispose(): void;
+}
+
+/** 環境沒有 AudioContext（Node 測試、舊瀏覽器）時必須回傳安全的 no-op 實作，不得丟錯。 */
+export type CreateAudioSystem = (initial: AudioSettings) => AudioSystem;
+
+// ---------------------------------------------------------------------------
+// UI（src/ui/、src/styles/）— DOM 疊在 canvas 上；不 import render / audio / game 實作
+// ---------------------------------------------------------------------------
+
+export interface PlayerBindingInfo {
+  controller: 'human' | 'ai';
+  /** 鍵盤分區；AI 為 null。 */
+  keyboardLayoutId: KeyboardLayoutId | null;
+  /** 合併使用的手把 index；沒有接手把時為 null。 */
+  gamepadIndex: number | null;
+  /** 例：「鍵盤左區＋手把 1」「CPU（進階）」。 */
+  label: string;
+}
+
+export interface InputStatus {
+  /** 目前連線中的手把（navigator.getGamepads 的非 null 項）。 */
+  gamepads: readonly { index: number; id: string }[];
+  /** 依目前模式（或選單中預設 PvE）推算的雙方輸入來源。 */
+  players: readonly [PlayerBindingInfo, PlayerBindingInfo];
+}
+
+export interface MatchSummaryPlayer {
+  fighterId: FighterId;
+  controller: 'human' | 'ai';
+  roundWins: number;
+  maxCombo: number;
+  damageDealt: number;
+}
+
+export interface MatchSummary {
+  mode: GameMode;
+  aiDifficulty: AIDifficulty | null;
+  stageId: StageId;
+  /** null = 平手。 */
+  winner: PlayerSlot | null;
+  players: readonly [MatchSummaryPlayer, MatchSummaryPlayer];
+  results: readonly RoundResult[];
+}
+
+/** game 指示 UI 顯示的畫面（帶入畫面需要的資料）。 */
+export type ScreenModel =
+  | { readonly id: 'title' }
+  | { readonly id: 'mode_select' }
+  | {
+      readonly id: 'character_select';
+      readonly mode: GameMode;
+      readonly aiDifficulty: AIDifficulty | null;
+      /** 初始選擇（重新選角時帶回上一場）；PvE 的 [1] 是 CPU 對手。 */
+      readonly selection: readonly [FighterId | null, FighterId | null];
+    }
+  | {
+      readonly id: 'stage_select';
+      readonly mode: GameMode;
+      readonly fighters: readonly [FighterId, FighterId];
+      readonly selected: StageId | null;
+    }
+  | { readonly id: 'loading'; readonly label: string }
+  | {
+      readonly id: 'battle';
+      readonly mode: GameMode;
+      readonly aiDifficulty: AIDifficulty | null;
+      readonly fighters: readonly [FighterId, FighterId];
+      readonly stageId: StageId;
+    }
+  | { readonly id: 'result'; readonly summary: MatchSummary };
+
+export type ScreenId = ScreenModel['id'];
+
+/** 戰鬥中由 game 依核心事件推送的宣告（UI 做大字演出）。 */
+export type Announcement =
+  | { readonly kind: 'round'; readonly round: number; readonly final: boolean }
+  | { readonly kind: 'fight' }
+  | { readonly kind: 'ko'; readonly winner: PlayerSlot | null }
+  | { readonly kind: 'time_up' }
+  | { readonly kind: 'round_winner'; readonly winner: PlayerSlot | null; readonly round: number }
+  | { readonly kind: 'match_winner'; readonly winner: PlayerSlot | null };
+
+/** battle 畫面每個渲染幀的 HUD 資料。延遲扣血條、連段淡出等動畫由 UI 自行以 dt 推進。 */
+export interface HudModel {
+  readonly state: DeepReadonly<MatchState>;
+  readonly dt: number;
+  readonly paused: boolean;
+}
+
+/** UI → game 的意圖。UI 不自行切換畫面，一律等 game 呼叫 show()。 */
+export type UiIntent =
+  | { readonly type: 'open_mode_select' }
+  | { readonly type: 'select_mode'; readonly mode: GameMode; readonly aiDifficulty: AIDifficulty | null }
+  /** 選角游標移動或試演招式時更新 3D 展示台。 */
+  | { readonly type: 'preview_fighters'; readonly selection: readonly [FighterPreview | null, FighterPreview | null] }
+  | { readonly type: 'confirm_fighters'; readonly fighters: readonly [FighterId, FighterId] }
+  | { readonly type: 'confirm_stage'; readonly stageId: StageId }
+  /** 回上一個畫面（stage_select → character_select → mode_select → title）。 */
+  | { readonly type: 'back' }
+  | { readonly type: 'pause' }
+  | { readonly type: 'resume' }
+  /** 同角色同場地再戰一場（結算或暫停選單）。 */
+  | { readonly type: 'rematch' }
+  /** 重新選角（之後接場地選擇）。 */
+  | { readonly type: 'reselect_fighters' }
+  /** 保留角色、只換場地。 */
+  | { readonly type: 'reselect_stage' }
+  | { readonly type: 'to_title' }
+  | { readonly type: 'update_settings'; readonly settings: Partial<GameSettings> }
+  | { readonly type: 'ui_sound'; readonly cue: UiSoundCue };
+
+export interface GameUiHandlers {
+  onIntent(intent: UiIntent): void;
+}
+
+export interface GameUi {
+  readonly root: HTMLElement;
+  show(screen: ScreenModel): void;
+  /** 只在 battle 畫面呼叫。 */
+  updateHud(hud: HudModel): void;
+  announce(announcement: Announcement): void;
+  /** 戰鬥暫停選單開關（Esc／手把 Start 由 game 偵測後呼叫）。 */
+  setPaused(paused: boolean): void;
+  /** loading 畫面進度 0–1。 */
+  setLoading(progress: number, label?: string): void;
+  setSettings(settings: Readonly<GameSettings>): void;
+  /** 手把連線變化時呼叫（任何畫面）；battle 畫面顯示連線提示。 */
+  setInputStatus(status: InputStatus): void;
+  /** 顯示無法恢復的錯誤（WebGL 失敗、素材載入失敗），提供返回標題。 */
+  showError(message: string): void;
+  dispose(): void;
+}
+
+export type CreateGameUi = (container: HTMLElement, handlers: GameUiHandlers) => GameUi;

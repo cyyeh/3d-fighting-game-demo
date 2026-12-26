@@ -1,0 +1,92 @@
+import { describe, expect, it } from 'vitest';
+import { ATTACK_ACTION_STATES, COMBAT_BASELINE, FIGHTER_IDS } from '../../src/types/combat';
+import { DEFAULT_GAMEPAD_LAYOUT, DEFAULT_KEYBOARD_LAYOUTS, STANDARD_GAMEPAD_BUTTON } from '../../src/types/input';
+import {
+  buildControlBindingRows,
+  buildFighterMoveRows,
+  formatCooldownSeconds,
+  formatGamepadButton,
+  formatKeyCode,
+  formatKeyList,
+  formatRoundEndReason,
+  formatRoundTimer,
+  getKeyHintForButton,
+} from '../../src/ui/format';
+
+describe('ui/format', () => {
+  it('formats KeyboardEvent.code into concise readable labels', () => {
+    expect(formatKeyCode('KeyW')).toBe('W');
+    expect(formatKeyCode('Digit1')).toBe('1');
+    expect(formatKeyCode('ArrowUp')).toBe('↑');
+    expect(formatKeyCode('Space')).toBe('空白鍵');
+    expect(formatKeyCode('ShiftLeft')).toBe('左 Shift');
+    expect(formatKeyCode('Semicolon')).toBe(';');
+    expect(formatKeyCode('Comma')).toBe(',');
+    expect(formatKeyCode('Period')).toBe('.');
+    expect(formatKeyCode('Slash')).toBe('/');
+    expect(formatKeyList(['KeyF', 'KeyJ'])).toBe('F / J');
+    expect(formatKeyList([])).toBe('—');
+  });
+
+  it('formats standard gamepad button indices consistently with contract', () => {
+    expect(formatGamepadButton(STANDARD_GAMEPAD_BUTTON.X)).toContain('X');
+    expect(formatGamepadButton(STANDARD_GAMEPAD_BUTTON.RS)).toBe('R3');
+    expect(formatGamepadButton(STANDARD_GAMEPAD_BUTTON.START)).toBe('Start');
+    expect(formatGamepadButton(99)).toBe('Btn 99');
+  });
+
+  it('builds complete control rows aligned with DEFAULT_KEYBOARD_LAYOUTS and DEFAULT_GAMEPAD_LAYOUT', () => {
+    const rows = buildControlBindingRows();
+    // 1 movement + 9 combat buttons + 1 pause = 11 rows
+    expect(rows.length).toBe(11);
+
+    const ultimateRow = rows.find((r) => r.action.includes('必殺技'));
+    expect(ultimateRow).toBeDefined();
+    expect(ultimateRow?.solo).toBe(formatKeyList(DEFAULT_KEYBOARD_LAYOUTS.solo.buttons.ultimate));
+    expect(ultimateRow?.splitP1).toBe(formatKeyList(DEFAULT_KEYBOARD_LAYOUTS.split_p1.buttons.ultimate));
+    expect(ultimateRow?.splitP2).toBe(formatKeyList(DEFAULT_KEYBOARD_LAYOUTS.split_p2.buttons.ultimate));
+    expect(ultimateRow?.gamepad).toBe(formatGamepadButton(DEFAULT_GAMEPAD_LAYOUT.buttons.ultimate[0] ?? 11));
+  });
+
+  it('produces keyboard and gamepad hints for combat buttons', () => {
+    expect(getKeyHintForButton('ultimate', 'solo', false)).toBe(';');
+    expect(getKeyHintForButton('ultimate', 'split_p1', false)).toBe('B');
+    expect(getKeyHintForButton('ultimate', 'split_p2', false)).toBe(',');
+    expect(getKeyHintForButton('ultimate', 'solo', true)).toBe('; · R3');
+    expect(getKeyHintForButton('ultimate', null, true)).toBe('R3');
+  });
+
+  it('formats round timer frames with ceil rounding and urgent threshold at 10s', () => {
+    expect(formatRoundTimer(3600)).toEqual({ seconds: 60, text: '60', urgent: false });
+    expect(formatRoundTimer(601)).toEqual({ seconds: 11, text: '11', urgent: false });
+    expect(formatRoundTimer(600)).toEqual({ seconds: 10, text: '10', urgent: true });
+    expect(formatRoundTimer(1)).toEqual({ seconds: 1, text: '01', urgent: true });
+    expect(formatRoundTimer(0)).toEqual({ seconds: 0, text: '00', urgent: true });
+    expect(formatRoundTimer(-12)).toEqual({ seconds: 0, text: '00', urgent: true });
+    expect(formatRoundTimer(Number.NaN)).toEqual({ seconds: 0, text: '00', urgent: true });
+  });
+
+  it('formats cooldown seconds and round end reasons', () => {
+    expect(formatCooldownSeconds(300)).toBe('5.0s');
+    expect(formatCooldownSeconds(90)).toBe('1.5s');
+    expect(formatCooldownSeconds(-10)).toBe('0.0s');
+    expect(formatRoundEndReason('ko')).toBe('K.O.');
+    expect(formatRoundEndReason('double_ko')).toContain('K.O.');
+    expect(formatRoundEndReason('timeout')).toContain('時間');
+  });
+
+  it('builds 8 move rows with core frame data for all 4 fighters', () => {
+    for (const fighterId of FIGHTER_IDS) {
+      const rows = buildFighterMoveRows(fighterId, 'solo', false);
+      expect(rows.length).toBe(ATTACK_ACTION_STATES.length);
+      for (const row of rows) {
+        expect(row.name.length).toBeGreaterThan(0);
+        expect(row.startupFrames).toBeGreaterThan(0);
+        expect(row.totalFrames).toBeGreaterThanOrEqual(row.startupFrames);
+        if (row.isUltimate) {
+          expect(row.meterCost).toBe(COMBAT_BASELINE.ultimateMeterCost);
+        }
+      }
+    }
+  });
+});
