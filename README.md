@@ -6,6 +6,9 @@
 >
 > 從需求釐清、架構契約、核心戰鬥引擎、3D 角色與場地資產管線、渲染特效與 UI 整合、自動化端對端驗收，到 GitHub 開源發布與 GitHub Pages 部署，全部在 Harness Relay 的同一個專案中完成。專案目標被拆成多個相依的工作緒，各由一組 AI 代理在獨立的 git worktree 中平行開發，完成後再把成果分享回同一個專案資料夾。
 
+**線上遊玩（GitHub Pages）**：<https://cyyeh.github.io/3d-fighting-game-demo/>，用支援 WebGL 2 的桌機瀏覽器開啟就能玩，不需安裝。  
+**原始碼**：<https://github.com/cyyeh/3d-fighting-game-demo>
+
 一款純前端瀏覽器原生 **3D 寫實職業競技場格鬥網頁遊戲**，採用 Three.js（WebGL 2）、TypeScript 與 Vite 開發，無須後端伺服器或外部 CDN，所有 3D 模型、骨骼動畫、PBR 貼圖、解碼器與合成音效皆完整離線打包，建置後可直接於網頁預覽開啟遊玩。
 
 ## 遊戲特色
@@ -67,7 +70,7 @@ docker run --rm -p 4173:4173 3d-fighting-game-demo
 
 ### 線上部署（GitHub Pages）
 
-推送到 `main` 時，[`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml) 會自動建置並部署到 GitHub Pages（也可在 Actions 頁面手動觸發 `workflow_dispatch`）：
+目前的線上網址是 <https://cyyeh.github.io/3d-fighting-game-demo/>。推送到 `main` 時，[`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml) 會自動建置並部署到 GitHub Pages（也可在 Actions 頁面手動觸發 `workflow_dispatch`）：
 
 1. 以 Node.js 22 執行 `npm ci --include=dev`（即使環境設有 `NODE_ENV=production` 也會安裝 Vite 與 TypeScript）。
 2. 依序執行 `npm run typecheck`、`npm test`、`npm run build`，任一步失敗就不部署。
