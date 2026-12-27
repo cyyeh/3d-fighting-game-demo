@@ -1,25 +1,28 @@
 #!/usr/bin/env node
 /**
- * 行動裝置端對端驗收（Playwright + Chromium WebGL，對 `vite preview` 的生產建置執行）。
+ * 行動裝置端對端驗收（Playwright + Chromium／可選 WebKit WebGL，對 `vite preview` 的生產建置執行）。
  *
- * 以 CDP Input.dispatchTouchEvent 送出真實多點觸控事件（瀏覽器自行產生 pointerdown/move/up/cancel，
- * 每指獨立 pointerId），涵蓋：
- *   - 手機橫向（iPhone 13 844×390、DPR 3、isMobile、hasTouch，模擬瀏海安全區）：行動低畫質與 DPR 預算、
- *     標題 → 模式 → 選角（3D 展示台實際可見、切角、試演）→ 場地 → BO3；360° 搖桿位移、9 鍵、
- *     多指同時移動＋攻擊、pointercancel／暫停／blur 防卡鍵、精簡 HUD 與觸控區不重疊、防縮放、
- *     暫停選單與系統設定觸控開關（自動／開啟／關閉）。
- *   - 手機直向（390×844）：橫屏引導、選單可略過不卡死、對戰中轉直向自動暫停並清空觸控、轉回橫向恢復操作。
+ * Chromium 以 CDP Input.dispatchTouchEvent 送出真實多點觸控與捏合手勢；WebKit（--engine=webkit）無 CDP，
+ * 改以合成 PointerEvent(pointerType=touch) 與 zoomGuard 事件驗證。涵蓋：
+ *   - 手機橫向（iPhone 13 844×390、DPR 3、安全區）：行動低畫質（DPR 1.0、陰影 512、零 normal 貼圖）、
+ *     標題 → 模式 → 選角（3D 展示台可見、切角、試演）→ 場地（操作列不透字、卡片不裁切）→ BO3 與結算（頂部不裁切）；
+ *     開局右側對手構圖不被 9 鍵遮擋、無 backdrop-filter、防捏合／雙擊縮放、旋轉×2＋網址列伸縮對齊、
+ *     WebGL context 遺失→恢復反射復原與零 INVALID_OPERATION、360° 搖桿、9 鍵、多指與中斷防卡鍵、各場地效能。
+ *   - 超矮橫屏（780×320，模擬 iOS Chrome／Safari 網址列＋工具列壓縮高度）：全流程零重疊／零裁切、
+ *     開局構圖、防縮放、旋轉與網址列伸縮復原、context 恢復、多指觸控與倉庫場地效能。
+ *   - 手機直向（390×844）：橫屏引導、選單可略過、直向選場地卡片不截字、對戰中轉直向自動暫停並清空觸控。
  *   - 平板（iPad 1180×820、Android 平板 1024×768）：選角 3D 展示台、觸控覆層與對戰構圖。
  *
  * 用法：
- *   npm run build && npm run e2e:mobile               完整行動驗收（含手機橫向 BO3）
- *   npm run e2e:mobile -- --quick                     快速（不打滿 BO3）
- *   npm run e2e:mobile -- --only=landscape,portrait   只跑指定裝置（landscape / portrait / tablet / tablet-android）
+ *   npm run build && npm run e2e:mobile                 完整行動驗收（含 844×390 BO3、780×320、直向與平板）
+ *   npm run e2e:mobile -- --quick                       快速（不打滿 BO3）
+ *   npm run e2e:mobile -- --only=landscape,short        只跑指定裝置（landscape / short / portrait / tablet / tablet-android）
+ *   npm run e2e:mobile -- --engine=webkit               以 WebKit 執行（選配；主機未安裝時誠實標記未覆蓋）
  *   npm run e2e:mobile -- --headed | --swiftshader | --no-csp | --no-proxy   同 e2e/acceptance.mjs
- *   E2E_MOBILE_PORT=4320                              預覽埠
+ *   E2E_MOBILE_PORT=4320                                預覽埠
  *
- * 產物：e2e/artifacts/mobile/report.json 與各階段截圖。
- * 結束碼：0 = 全部檢核通過；1 = 有檢核失敗或 Console 致命錯誤／未捕獲例外／404／429／外部請求。
+ * 產物：e2e/artifacts/mobile/report.json（WebKit 輸出至 e2e/artifacts/mobile-webkit/report.json）與各階段截圖。
+ * 結束碼：0 = 全部檢核通過；1 = 有檢核失敗或 Console 致命錯誤／未捕獲例外／404／429／外部請求／INVALID_OPERATION。
  */
 
 import { spawn } from 'node:child_process';
@@ -27,18 +30,19 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright';
+import { chromium, webkit } from 'playwright';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ARGV = process.argv.slice(2);
 const ARGS = new Set(ARGV);
 const QUICK = ARGS.has('--quick');
 const HEADED = ARGS.has('--headed');
+const ENGINE = (ARGV.find((a) => a.startsWith('--engine=')) ?? '--engine=chromium').slice('--engine='.length);
 const ONLY = (ARGV.find((a) => a.startsWith('--only=')) ?? '').slice('--only='.length).split(',').filter(Boolean);
 const GPU_MODE = ARGS.has('--swiftshader') ? 'swiftshader' : (process.env.E2E_GPU ?? 'auto');
-const PORT = Number(process.env.E2E_MOBILE_PORT ?? 4320);
+const PORT = Number(process.env.E2E_MOBILE_PORT ?? (ENGINE === 'webkit' ? 4322 : 4320));
 const ORIGIN = `http://127.0.0.1:${PORT}`;
-const ART = path.join(ROOT, 'e2e', 'artifacts', 'mobile');
+const ART = path.join(ROOT, 'e2e', 'artifacts', ENGINE === 'webkit' ? 'mobile-webkit' : 'mobile');
 
 // 與 e2e/acceptance.mjs 相同：Harness Relay 網頁預覽代理的 CSP（無 wasm-unsafe-eval、禁止 worker）與併發 429 模擬。
 const PREVIEW_CSP =
@@ -65,6 +69,13 @@ const DEVICES = {
     deviceScaleFactor: 3,
     userAgent: IPHONE_UA,
     // iPhone 13 橫向：左右瀏海 47px、底部 Home 指示條 21px
+    safeArea: { top: 0, left: 47, bottom: 21, right: 47 },
+  },
+  short: {
+    label: 'iPhone 超矮橫屏 780×320',
+    viewport: { width: 780, height: 320 },
+    deviceScaleFactor: 3,
+    userAgent: IPHONE_UA,
     safeArea: { top: 0, left: 47, bottom: 21, right: 47 },
   },
   portrait: {
@@ -99,7 +110,7 @@ const STAGES = {
 };
 const TOUCH_BUTTONS = ['light', 'heavy', 'guard', 'jump', 'dash', 'skill_1', 'skill_2', 'skill_3', 'ultimate'];
 /** 行動 low 畫質的 DPR 上限與陰影貼圖（src/render/renderer.ts MOBILE_PROFILES.low）。 */
-const MOBILE_LOW_BUDGET = { maxPixelRatio: 1.25, shadowMapSize: 512 };
+const MOBILE_LOW_BUDGET = { maxPixelRatio: 1, shadowMapSize: 512 };
 
 // ---------------------------------------------------------------------------
 // 檢核紀錄
@@ -170,6 +181,11 @@ async function probeRenderer(browser) {
 }
 
 async function launchBrowser() {
+  if (ENGINE === 'webkit') {
+    const browser = await webkit.launch({ headless: !HEADED });
+    const renderer = await probeRenderer(browser);
+    return { browser, renderer, gpu: Boolean(renderer && !/swiftshader|llvmpipe/i.test(renderer)) };
+  }
   if (GPU_MODE !== 'swiftshader') {
     try {
       const browser = await chromium.launch({ headless: !HEADED, args: [...GPU_ARGS, ...COMMON_ARGS] });
@@ -236,12 +252,12 @@ function pageInstrumentation() {
 // 單一裝置工作階段
 // ---------------------------------------------------------------------------
 
-const issues = { consoleErrors: [], consoleWarnings: [], pageErrors: [], requestFailed: [], badStatus: [], external: [] };
+const issues = { consoleErrors: [], consoleWarnings: [], pageErrors: [], requestFailed: [], badStatus: [], external: [], normalTextures: [] };
 
 async function openDevice(browser, id) {
   const dev = DEVICES[id];
   currentDevice = dev.label;
-  log(`=== 裝置：${dev.label}（${dev.viewport.width}×${dev.viewport.height}，DPR ${dev.deviceScaleFactor}）===`);
+  log(`=== 裝置：${dev.label}（${dev.viewport.width}×${dev.viewport.height}，DPR ${dev.deviceScaleFactor}，引擎 ${ENGINE}）===`);
   const context = await browser.newContext({
     viewport: dev.viewport,
     screen: dev.viewport,
@@ -257,8 +273,10 @@ async function openDevice(browser, id) {
     await context.route('**/*', async (route) => {
       const request = route.request();
       const url = new URL(request.url());
-      if (url.origin !== ORIGIN) return route.continue();
+      // blob:/data: 與頁面同源但不可經 route.fetch 代理（WebKit 會回 Blocked by Web Inspector）
+      if (url.protocol === 'blob:' || url.protocol === 'data:' || url.origin !== ORIGIN) return route.continue();
       const isDocument = request.resourceType() === 'document';
+      if (/normal/i.test(url.pathname)) issues.normalTextures.push(`[${dev.label}] ${url.pathname}`);
       if (EMULATE_PROXY) {
         proxyStats.requests += 1;
         if (inflight >= PROXY_MAX_INFLIGHT) {
@@ -282,7 +300,7 @@ async function openDevice(browser, id) {
     });
   }
   const page = await context.newPage();
-  const cdp = await context.newCDPSession(page);
+  const cdp = ENGINE === 'chromium' ? await context.newCDPSession(page) : null;
   const tag = dev.label;
   page.on('console', (m) => {
     const entry = `[${tag}] ${m.type()}: ${m.text()}`;
@@ -301,7 +319,7 @@ async function openDevice(browser, id) {
   });
 
   let safeAreaEmulated = false;
-  if (dev.safeArea) {
+  if (cdp && dev.safeArea) {
     try {
       await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: dev.safeArea });
       safeAreaEmulated = true;
@@ -364,7 +382,7 @@ class Session {
     await this.page.screenshot({ path: path.join(ART, `${this.id}-${name}.png`) });
   }
 
-  // ---- CDP 多點觸控 ----
+  // ---- 多點觸控：Chromium 走 CDP 真實觸控；WebKit 無 CDP 改以合成 PointerEvent(pointerType=touch) ----
 
   async #dispatch(type) {
     const touchPoints = [...this.points.entries()].map(([id, p]) => ({ x: p.x, y: p.y, id, radiusX: 6, radiusY: 6, force: 1 }));
@@ -373,12 +391,50 @@ class Session {
 
   async touchStart(id, x, y) {
     this.points.set(id, { x, y });
-    await this.#dispatch('touchStart');
+    if (this.cdp) return this.#dispatch('touchStart');
+    await this.page.evaluate(
+      ({ id: pid, x: px, y: py, count }) => {
+        const target = document.elementFromPoint(px, py) ?? document.body;
+        (window.__e2eWkTargets ??= {})[pid] = target;
+        target.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            pointerId: 100 + pid,
+            pointerType: 'touch',
+            isPrimary: count === 1,
+            clientX: px,
+            clientY: py,
+            buttons: 1,
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+          }),
+        );
+      },
+      { id, x, y, count: this.points.size },
+    );
   }
 
   async touchMove(id, x, y) {
     this.points.set(id, { x, y });
-    await this.#dispatch('touchMove');
+    if (this.cdp) return this.#dispatch('touchMove');
+    await this.page.evaluate(
+      ({ id: pid, x: px, y: py }) => {
+        const target = window.__e2eWkTargets?.[pid] ?? document.body;
+        target.dispatchEvent(
+          new PointerEvent('pointermove', {
+            pointerId: 100 + pid,
+            pointerType: 'touch',
+            clientX: px,
+            clientY: py,
+            buttons: 1,
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+          }),
+        );
+      },
+      { id, x, y },
+    );
   }
 
   /** CDP 的 touchEnd 只放開列出的觸控點（其餘仍按著），因此只帶這一指。 */
@@ -386,13 +442,52 @@ class Session {
     const p = this.points.get(id);
     if (!p) return;
     this.points.delete(id);
-    await this.cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [{ x: p.x, y: p.y, id, radiusX: 6, radiusY: 6, force: 1 }] });
+    if (this.cdp) {
+      await this.cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [{ x: p.x, y: p.y, id, radiusX: 6, radiusY: 6, force: 1 }] });
+      return;
+    }
+    await this.page.evaluate(
+      ({ id: pid, x: px, y: py }) => {
+        const target = window.__e2eWkTargets?.[pid] ?? document.body;
+        target.dispatchEvent(
+          new PointerEvent('pointerup', {
+            pointerId: 100 + pid,
+            pointerType: 'touch',
+            clientX: px,
+            clientY: py,
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+          }),
+        );
+        if (window.__e2eWkTargets) delete window.__e2eWkTargets[pid];
+      },
+      { id, x: p.x, y: p.y },
+    );
   }
 
   /** touchCancel：瀏覽器對全部進行中的指頭送 pointercancel（模擬系統手勢／來電中斷）。 */
   async touchCancel() {
+    const ids = [...this.points.keys()];
     this.points.clear();
-    await this.cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+    if (this.cdp) {
+      await this.cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+      return;
+    }
+    await this.page.evaluate((activeIds) => {
+      for (const pid of activeIds) {
+        const target = window.__e2eWkTargets?.[pid];
+        target?.dispatchEvent(
+          new PointerEvent('pointercancel', {
+            pointerId: 100 + pid,
+            pointerType: 'touch',
+            bubbles: true,
+            composed: true,
+          }),
+        );
+        if (window.__e2eWkTargets) delete window.__e2eWkTargets[pid];
+      }
+    }, ids);
   }
 
   async releaseAll() {
@@ -523,6 +618,321 @@ function lumDiff(a, b) {
   return Math.round((sum / Math.max(1, n)) * 10) / 10;
 }
 
+/** 行動端全畫面不得套用疊在 WebGL 上方的 backdrop-filter / -webkit-backdrop-filter。 */
+async function checkZeroBackdropFilter(s, label) {
+  const offenders = await s.page.evaluate(() =>
+    [...document.querySelectorAll('*')]
+      .filter((n) => {
+        const st = getComputedStyle(n);
+        if (st.display === 'none' || st.visibility === 'hidden') return false;
+        return (st.backdropFilter && st.backdropFilter !== 'none') || (st.webkitBackdropFilter && st.webkitBackdropFilter !== 'none');
+      })
+      .map((n) => n.className || n.tagName)
+      .slice(0, 8),
+  );
+  check(`${label}：行動端零 backdrop-filter`, offenders.length === 0, offenders);
+}
+
+/** 防雙擊與防雙指捏合縮放檢核（visualViewport.scale = 1、視口偏移 0）。 */
+async function checkAntiZoom(s, label, tapPoint, pinchPoint = { x: s.dev.viewport.width * 0.5, y: s.dev.viewport.height * 0.5 }) {
+  await s.page.touchscreen.tap(Math.round(tapPoint.x), Math.round(tapPoint.y));
+  await sleep(60);
+  await s.page.touchscreen.tap(Math.round(tapPoint.x), Math.round(tapPoint.y));
+  await sleep(400);
+  const afterTap = await s.page.evaluate(() => ({
+    scale: window.visualViewport?.scale ?? 1,
+    ox: window.visualViewport?.offsetLeft ?? 0,
+    oy: window.visualViewport?.offsetTop ?? 0,
+    sx: window.scrollX,
+    sy: window.scrollY,
+  }));
+  check(
+    `${label}：雙擊不觸發縮放與視口偏移（scale=1、offset=0）`,
+    Math.abs(afterTap.scale - 1) < 0.01 && Math.abs(afterTap.ox) < 1 && Math.abs(afterTap.oy) < 1 && afterTap.sx === 0 && afterTap.sy === 0,
+    afterTap,
+  );
+  if (s.cdp) {
+    let pinchError = null;
+    try {
+      await s.cdp.send('Input.synthesizePinchGesture', {
+        x: Math.round(pinchPoint.x),
+        y: Math.round(pinchPoint.y),
+        scaleFactor: 2.5,
+        relativeSpeed: 800,
+        gestureSourceType: 'touch',
+      });
+    } catch (err) {
+      pinchError = String(err?.message ?? err).split('\n')[0];
+    }
+    await sleep(400);
+    const afterPinch = await s.page.evaluate(() => ({
+      scale: window.visualViewport?.scale ?? 1,
+      ox: window.visualViewport?.offsetLeft ?? 0,
+      oy: window.visualViewport?.offsetTop ?? 0,
+      sx: window.scrollX,
+      sy: window.scrollY,
+    }));
+    check(
+      `${label}：雙指捏合 ×2.5 不觸發縮放與視口偏移（scale=1、offset=0）`,
+      pinchError === null &&
+        Math.abs(afterPinch.scale - 1) < 0.01 &&
+        Math.abs(afterPinch.ox) < 1 &&
+        Math.abs(afterPinch.oy) < 1 &&
+        afterPinch.sx === 0 &&
+        afterPinch.sy === 0,
+      pinchError ? { pinchError, ...afterPinch } : afterPinch,
+    );
+  } else {
+    const guard = await s.page.evaluate(() => {
+      const fire = (type, touchesLen) => {
+        const e = new Event(type, { bubbles: true, cancelable: true });
+        if (touchesLen !== null) Object.defineProperty(e, 'touches', { value: { length: touchesLen } });
+        document.body.dispatchEvent(e);
+        return e.defaultPrevented;
+      };
+      return {
+        gestureStart: fire('gesturestart', null),
+        gestureChange: fire('gesturechange', null),
+        twoStart: fire('touchstart', 2),
+        twoMove: fire('touchmove', 2),
+        oneStart: fire('touchstart', 1),
+        scale: window.visualViewport?.scale ?? 1,
+        ox: window.visualViewport?.offsetLeft ?? 0,
+        oy: window.visualViewport?.offsetTop ?? 0,
+      };
+    });
+    check(
+      `${label}：WebKit zoomGuard 攔截 gesture* 與雙指觸控、放行單指且 scale=1`,
+      guard.gestureStart && guard.gestureChange && guard.twoStart && guard.twoMove && !guard.oneStart && Math.abs(guard.scale - 1) < 0.01 && Math.abs(guard.ox) < 1 && Math.abs(guard.oy) < 1,
+      guard,
+    );
+  }
+}
+
+/** D3/D4 回歸：選場地操作列不透明且與詳情文字零疊合；場地卡片無攔腰裁切。 */
+async function checkStageSelectUi(s) {
+  const audit = await s.page.evaluate(() => {
+    const actions = document.querySelector('.ui-stage-actions');
+    const bg = actions ? getComputedStyle(actions).backgroundColor : '';
+    const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+    const alpha = m ? (m[4] === undefined ? 1 : Number(m[4])) : 0;
+    const textHits = [];
+    for (const label of ['隨機場地', '進入競技場開戰']) {
+      const btn = [...document.querySelectorAll('.ui-stage-actions button')].find((b) => b.textContent.trim() === label);
+      if (!btn) continue;
+      const r = btn.getBoundingClientRect();
+      for (const y of [r.top + 3, r.top + r.height / 2, r.bottom - 3]) {
+        for (const x of [r.left + 8, r.left + r.width / 2, r.right - 8]) {
+          for (const el of document.elementsFromPoint(x, y)) {
+            if (el.closest('.ui-stage-detail-body')) {
+              textHits.push(`${label}@(${Math.round(x)},${Math.round(y)})→${el.className || el.tagName}`);
+              break;
+            }
+          }
+        }
+      }
+    }
+    const clippedCards = [...document.querySelectorAll('.ui-stage-card')]
+      .filter((c) => c.clientHeight > 0 && c.scrollHeight > c.clientHeight + 2)
+      .map((c) => `${c.textContent.trim().slice(0, 14)} ${c.clientHeight}/${c.scrollHeight}`);
+    return { bg, alpha, textHits: textHits.slice(0, 6), clippedCards };
+  });
+  check(
+    '選場地（D3 回歸）：底部操作列實色不透明且按鈕區 elementsFromPoint 零命中詳情文字',
+    audit.alpha >= 0.98 && audit.textHits.length === 0,
+    audit,
+  );
+  check('選場地（D4 回歸）：4 張場地卡無內容裁切（scrollHeight ≤ clientHeight）', audit.clippedCards.length === 0, audit.clippedCards);
+}
+
+/** 開局右側對手構圖檢核：P2 胸口投影 X 嚴格位於右側 9 鍵叢集左緣以左（不被按鍵遮擋）。 */
+async function checkOpeningFraming(s, stageId) {
+  const snap = await s.waitFor(
+    (x) => x.screen === 'battle' && (x.phase === 'round_intro' || x.phase === 'fighting') && !x.paused && x.fighterDetail?.[1]?.chestScreen != null,
+    'opening framing ready',
+    25000,
+    50,
+  );
+  await sleep(120);
+  const fresh = await s.snap();
+  const cluster = await s.page.evaluate(() => {
+    const btns = [...document.querySelectorAll('.ui-touch-btn')].filter((n) => n.getBoundingClientRect().width > 0);
+    const stick = document.querySelector('.ui-touch-stick-base')?.getBoundingClientRect();
+    return {
+      padLeft: btns.length ? Math.round(Math.min(...btns.map((n) => n.getBoundingClientRect().left)) * 10) / 10 : null,
+      stickRight: stick ? Math.round(stick.right * 10) / 10 : null,
+      vw: innerWidth,
+      vh: innerHeight,
+    };
+  });
+  const p1 = fresh.fighterDetail?.[0]?.chestScreen ?? snap.fighterDetail[0].chestScreen;
+  const p2 = fresh.fighterDetail?.[1]?.chestScreen ?? snap.fighterDetail[1].chestScreen;
+  const info = { stageId, viewport: `${cluster.vw}×${cluster.vh}`, p1ChestX: p1?.x, p2ChestX: p2?.x, padLeft: cluster.padLeft, stickRight: cluster.stickRight };
+  perf[`${s.id}-opening-${stageId}`] = info;
+  check(
+    `開局構圖（${stageId}）：右側對手胸口（x=${p2?.x}）位於 9 鍵叢集左緣（x=${cluster.padLeft}）以左且雙方完整入鏡`,
+    Boolean(p1?.inFront && p2?.inFront && cluster.padLeft !== null && p2.x < cluster.padLeft && p1.x > 0 && p1.x < p2.x && p2.y > 0 && p2.y < cluster.vh),
+    info,
+  );
+}
+
+/** 對戰中直↔橫旋轉 ×2 與網址列伸縮後畫布／容器／UI／visualViewport 對齊檢核。 */
+async function checkRotationAndToolbarAlignment(s, landVp, portVp, stageId) {
+  const readAlign = () =>
+    s.page.evaluate(() => {
+      const host = document.querySelector('#stage-host').getBoundingClientRect();
+      const canvas = document.querySelector('#stage-host canvas');
+      const cr = canvas.getBoundingClientRect();
+      const ui = document.querySelector('.ui-root')?.getBoundingClientRect();
+      const cs = getComputedStyle(document.documentElement);
+      return {
+        inner: [innerWidth, innerHeight],
+        vv: [visualViewport?.width ?? innerWidth, visualViewport?.height ?? innerHeight, visualViewport?.offsetLeft ?? 0, visualViewport?.offsetTop ?? 0, visualViewport?.scale ?? 1],
+        scroll: [scrollX, scrollY],
+        host: [host.left, host.top, host.width, host.height].map(Math.round),
+        canvas: [cr.left, cr.top, cr.width, cr.height].map(Math.round),
+        buf: [canvas.width, canvas.height],
+        ui: ui ? [ui.left, ui.top, ui.width, ui.height].map(Math.round) : null,
+        vars: ['--app-vv-width', '--app-vv-height', '--app-vv-left', '--app-vv-top'].map((k) => cs.getPropertyValue(k).trim()),
+      };
+    });
+  const isAligned = (a, w, h, pr) =>
+    a.host.join() === `0,0,${w},${h}` &&
+    a.canvas.join() === `0,0,${w},${h}` &&
+    (!a.ui || a.ui.join() === `0,0,${w},${h}`) &&
+    Math.abs(a.buf[0] - Math.round(w * pr)) <= 2 &&
+    Math.abs(a.buf[1] - Math.round(h * pr)) <= 2 &&
+    a.vars[0] === `${w}px` &&
+    a.vars[1] === `${h}px` &&
+    Math.abs(a.vv[2]) < 1 &&
+    Math.abs(a.vv[3]) < 1 &&
+    a.scroll[0] === 0 &&
+    a.scroll[1] === 0 &&
+    Math.abs(a.vv[4] - 1) < 0.01;
+
+  const pr = (await s.snap()).render.pixelRatio;
+  const steps = [];
+  for (let r = 0; r < 2; r += 1) {
+    await s.page.setViewportSize(portVp);
+    await sleep(750);
+    const ap = await readAlign();
+    steps.push({ step: `portrait#${r}`, ok: isAligned(ap, portVp.width, portVp.height, pr), host: ap.host, canvas: ap.canvas, buf: ap.buf, vars: ap.vars, vv: ap.vv });
+    await s.page.setViewportSize(landVp);
+    await sleep(800);
+    const al = await readAlign();
+    steps.push({ step: `landscape#${r}`, ok: isAligned(al, landVp.width, landVp.height, pr), host: al.host, canvas: al.canvas, buf: al.buf, vars: al.vars, vv: al.vv });
+  }
+  check(`${stageId} 旋轉復原 ×2：畫布、容器、UI 與 --app-vv-* 對齊視口、偏移 0、scale 1`, steps.every((x) => x.ok), steps);
+
+  const shrinkVp = { width: landVp.width, height: landVp.height - 70 };
+  await s.page.setViewportSize(shrinkVp);
+  await sleep(650);
+  const as = await readAlign();
+  await s.page.setViewportSize(landVp);
+  await sleep(650);
+  const ar = await readAlign();
+  check(
+    `${stageId} 網址列伸縮（高 ${landVp.height}→${shrinkVp.height}→${landVp.height}）：畫布與容器對齊`,
+    isAligned(as, shrinkVp.width, shrinkVp.height, pr) && isAligned(ar, landVp.width, landVp.height, pr),
+    { shrink: { host: as.host, canvas: as.canvas, vars: as.vars }, restore: { host: ar.host, canvas: ar.canvas, vars: ar.vars } },
+  );
+
+  // 轉回橫向後若處於暫停，點擊繼續並驗證搖桿可移動
+  const afterRot = await s.snap();
+  if (afterRot.paused) {
+    await s.tapButton('繼續對戰', '.ui-pause-overlay');
+    await s.waitFor((x) => !x.paused && x.touch.live, 'resume after rotate', 5000);
+  }
+  const rotDirs = [[0, -1], [-1, 0], [0, 1], [1, 0]];
+  let moved = 0;
+  for (let i = 0; i < rotDirs.length && moved <= 0.5; i += 1) {
+    await waitActionable(s);
+    const [ux, uy] = rotDirs[i];
+    moved = Math.max(moved, (await pushStick(s, ux, uy, 600)).dist);
+  }
+  check(`${stageId} 旋轉復原後搖桿仍可正常移動（> 0.5 m）`, moved > 0.5, `${moved.toFixed(2)} m`);
+}
+
+/** D1 回歸：WebGL context 遺失→恢復後場地環境反射亮度一致、操作正常且全程零 INVALID_OPERATION。 */
+async function checkWebglContextRecovery(s, stageId) {
+  const hasExt = await s.page.evaluate(() => Boolean(document.querySelector('#stage-host canvas')?.getContext('webgl2')?.getExtension('WEBGL_lose_context')));
+  if (!hasExt) {
+    check(`${stageId} WebGL context 遺失／恢復（WEBGL_lose_context 擴充可用）`, false, 'WEBGL_lose_context 擴充不可用');
+    return;
+  }
+  if (!(await s.snap()).paused) {
+    await s.tap(s.page.locator('.hud-pause-trigger'));
+    await s.waitFor((x) => x.paused, 'paused for ctx recovery', 5000);
+  }
+  await sleep(300);
+  const hideUi = await s.page.addStyleTag({ content: '#ui-host{visibility:hidden!important}' });
+  await sleep(250);
+  const full = { left: 0, top: 0, width: s.dev.viewport.width, height: s.dev.viewport.height };
+  const before = await regionStats(s, full);
+  await s.page.evaluate(() => {
+    const gl = document.querySelector('#stage-host canvas').getContext('webgl2');
+    window.__e2eLoseCtx = gl.getExtension('WEBGL_lose_context');
+    window.__e2eLoseCtx.loseContext();
+  });
+  const lost = await s.waitFor((x) => x.contextLost === true, 'contextLost=true', 5000).catch(() => null);
+  await sleep(500);
+  await s.page.evaluate(() => window.__e2eLoseCtx.restoreContext());
+  const restored = await s.waitFor((x) => x.contextLost === false, 'contextLost=false', 10000).catch(() => null);
+  await sleep(1600);
+  const after = await regionStats(s, full);
+  await hideUi.evaluate((n) => n.remove());
+  const diff = lumDiff(before, after);
+  const meanRelDiff = Math.abs(after.mean - before.mean) / Math.max(1, before.mean);
+  perf[`${s.id}-ctx-${stageId}`] = { lost: Boolean(lost), restored: Boolean(restored), before: { mean: before.mean, std: before.std }, after: { mean: after.mean, std: after.std }, diff };
+  check(
+    `${stageId} WebGL context 遺失→恢復：場地反射與曝光復原（diff < 6、平均亮度差 < 8%）`,
+    Boolean(lost && restored && diff < 6 && meanRelDiff < 0.08),
+    perf[`${s.id}-ctx-${stageId}`],
+  );
+  await s.tapButton('繼續對戰', '.ui-pause-overlay');
+  await s.waitFor((x) => !x.paused && x.touch.live, 'resume after ctx recovery', 8000);
+  const ctxDirs = [[-1, 0], [0, -1], [0, 1], [1, 0]];
+  let moved = 0;
+  for (let i = 0; i < ctxDirs.length && moved <= 0.5; i += 1) {
+    await waitActionable(s);
+    const [ux, uy] = ctxDirs[i];
+    moved = Math.max(moved, (await pushStick(s, ux, uy, 600)).dist);
+  }
+  check(`${stageId} context 恢復後搖桿操作正常（> 0.5 m）`, moved > 0.5, `${moved.toFixed(2)} m`);
+}
+
+/** D2 回歸：結算畫面在 scrollTop=0 時頂部元素完全不被裁切（top ≥ 0），且 4 顆操作鈕免捲動可點。 */
+async function checkResultScreenLayout(s, label) {
+  await checkZeroBackdropFilter(s, label);
+  const audit = await s.page.evaluate(() => {
+    const screen = document.querySelector('.ui-screen-result');
+    if (!screen) return null;
+    screen.scrollTop = 0;
+    const above = [...screen.querySelectorAll('*')]
+      .filter((n) => n.getClientRects().length > 0 && n.childElementCount === 0 && n.textContent.trim())
+      .filter((n) => n.getBoundingClientRect().top < -1)
+      .map((n) => `${n.className}「${n.textContent.trim().slice(0, 14)}」top=${Math.round(n.getBoundingClientRect().top)}`);
+    const panel = document.querySelector('.ui-result-panel')?.getBoundingClientRect();
+    const st = getComputedStyle(screen);
+    return {
+      vw: innerWidth,
+      vh: innerHeight,
+      scrollW: document.documentElement.scrollWidth,
+      justify: st.justifyContent,
+      panelTop: panel ? Math.round(panel.top) : null,
+      above,
+    };
+  });
+  check(
+    `${label}（D2 回歸）：頂部不裁切（scrollTop=0 所有文字 top ≥ 0、面板 top ≥ 0）`,
+    Boolean(audit && audit.above.length === 0 && audit.panelTop !== null && audit.panelTop >= 0 && audit.scrollW <= audit.vw + 1),
+    audit,
+  );
+  for (const name of ['再戰一場', '重新選角', '更換場地', '返回標題']) {
+    await checkCtaReachable(s, label, name);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 情境：標題、裝置預設、安全區、防縮放、系統設定觸控開關
 // ---------------------------------------------------------------------------
@@ -562,19 +972,15 @@ async function scenarioBoot(s, { expectPortraitPrompt = false } = {}) {
     };
   });
   check(
-    '防誤觸縮放：viewport-fit=cover、touch-action manipulation、user-select none、overscroll none',
-    /viewport-fit=cover/.test(zoom.meta) && zoom.htmlTouchAction === 'manipulation' && zoom.bodyUserSelect === 'none' && /none/.test(zoom.overscroll) && zoom.canvasTouchAction === 'none',
+    '防誤觸縮放：viewport-fit=cover、minimum/maximum-scale=1、user-scalable=no、touch-action manipulation、user-select none、overscroll none',
+    /viewport-fit=cover/.test(zoom.meta) && /maximum-scale=1/.test(zoom.meta) && /user-scalable=no/.test(zoom.meta) && zoom.htmlTouchAction === 'manipulation' && zoom.bodyUserSelect === 'none' && /none/.test(zoom.overscroll) && zoom.canvasTouchAction === 'none',
     zoom,
   );
+  await checkZeroBackdropFilter(s, '標題畫面');
   if (expectPortraitPrompt) return snap;
-  // 標題空白處快速點兩下不得觸發雙擊縮放
+  // 標題空白處防雙擊與防雙指捏合縮放檢核
   const vp = s.dev.viewport;
-  await s.page.touchscreen.tap(Math.round(vp.width * 0.5), Math.round(vp.height * 0.08));
-  await sleep(60);
-  await s.page.touchscreen.tap(Math.round(vp.width * 0.5), Math.round(vp.height * 0.08));
-  await sleep(400);
-  const scale = await s.page.evaluate(() => window.visualViewport?.scale ?? 1);
-  check('雙擊空白處不縮放（visualViewport.scale = 1）', Math.abs(scale - 1) < 0.01, String(scale));
+  await checkAntiZoom(s, '標題畫面', { x: vp.width * 0.5, y: vp.height * 0.08 });
 
   // 安全區
   if (s.safeAreaEmulated) {
@@ -699,18 +1105,22 @@ async function scenarioCharacterSelect(s, { inspectAll = true } = {}) {
       prev = now;
     }
     await s.screenshot('03-select-worker');
-    // 試演招式
+    // 試演招式（T4：短招播完快，於 180 ms 與 360 ms 兩點取樣最大變化量）
     const rows = s.page.locator('.ui-select-move-row');
     check('出招表 ≥ 8 招', (await rows.count()) >= 8, String(await rows.count()));
     const a = await regionStats(s, await s.rect('.ui-showroom-window'));
     await rows.nth(4).scrollIntoViewIfNeeded().catch(() => {});
     await s.tap(rows.nth(4));
-    await sleep(500);
+    await sleep(180);
+    const b1 = await regionStats(s, await s.rect('.ui-showroom-window'));
+    await sleep(180);
+    const b2 = await regionStats(s, await s.rect('.ui-showroom-window'));
     const previewing = await s.page.locator('.ui-select-move-row.is-previewing').count();
-    const b = await regionStats(s, await s.rect('.ui-showroom-window'));
-    check('觸控點擊招式於展示台試演（is-previewing 且畫面變化）', previewing >= 1 && lumDiff(a, b) > 1.5, { previewing, diff: lumDiff(a, b) });
+    const diffMax = Math.max(lumDiff(a, b1), lumDiff(a, b2));
+    check('觸控點擊招式於展示台試演（is-previewing 且畫面變化）', previewing >= 1 && diffMax > 1.2, { previewing, diff: diffMax });
     await s.screenshot('04-select-preview');
   }
+  await checkZeroBackdropFilter(s, '選角畫面');
 }
 
 /** 主要按鈕不需捲動即完整可見，且中心點未被其他元素遮住（真人手指點得到）。 */
@@ -735,6 +1145,8 @@ async function pickAndStart(s, p1, p2, stageId) {
   check('選場地：4 張場地卡', (await s.page.locator('.ui-stage-card').count()) === 4);
   await checkNoOverflow(s, '選場地畫面', ['.ui-stage-card', '.ui-btn']);
   await s.tap(s.page.locator('.ui-stage-card', { hasText: STAGES[stageId] }));
+  await checkStageSelectUi(s);
+  await checkZeroBackdropFilter(s, '選場地畫面');
   await checkCtaReachable(s, '選場地', '進入競技場開戰');
   const hero = await s.page.locator('.ui-stage-detail-hero').first().evaluate((n) => ({ h: Math.round(n.getBoundingClientRect().height), sh: n.scrollHeight }));
   check('選場地：詳情欄場地標題區未被壓扁裁切', hero.h + 1 >= hero.sh && hero.h >= 40, hero);
@@ -832,6 +1244,7 @@ async function checkBattleLayout(s) {
   const hudOutside = layout.hud.filter((h) => h.rect.left < -1 || h.rect.right > layout.vw + 1 || h.rect.top < -1 || h.rect.bottom > layout.vh + 1).map((h) => h.sel);
   check('HUD 元件完整落在視口內', hudOutside.length === 0, hudOutside.join(','));
   check('觸控暫停鈕 ≥ 44px 高且隱藏 Esc 字樣', layout.pause && layout.pause.height >= 44 && !layout.pauseKeyVisible, layout.pause && `${Math.round(layout.pause.width)}×${Math.round(layout.pause.height)}，Esc 顯示=${layout.pauseKeyVisible}`);
+  await checkZeroBackdropFilter(s, '對戰畫面');
   perf[`${s.id}-layout`] = {
     stickZone: layout.zone && [layout.zone.left, layout.zone.top, layout.zone.width, layout.zone.height].map(Math.round),
     button: layout.buttons[0] && [Math.round(layout.buttons[0].rect.width), Math.round(layout.buttons[0].rect.height)],
@@ -1267,8 +1680,15 @@ async function scenarioBo3(s) {
   check('滿氣時觸控「必殺」鍵發動必殺技', !ultReadySeen || result.ultimateFired, { ultReadySeen, attempts: result.ultimateAttempts, fired: result.ultimateFired });
   check('結算畫面隱藏觸控覆層', !(await s.visible('.ui-touch-overlay:not(.is-hidden)')) && !last.touch.live);
   await checkNoOverflow(s, '結算畫面', ['.ui-btn']);
-  for (const b of ['再戰一場', '重新選角', '更換場地', '返回標題']) check(`結算按鈕「${b}」可見`, await s.button(b).isVisible());
+  await checkResultScreenLayout(s, '結算畫面（844×390）');
   await s.screenshot('08-result');
+  // 驗證超矮橫屏 780×320 下的結算畫面（D2 回歸：頂部不被裁切且 4 顆操作鈕免捲動可點）
+  await s.page.setViewportSize(DEVICES.short.viewport);
+  await sleep(500);
+  await checkResultScreenLayout(s, '結算畫面（780×320）');
+  await s.screenshot('08b-result-780x320');
+  await s.page.setViewportSize(s.dev.viewport);
+  await sleep(400);
   perf[`${s.id}-bo3`] = { rounds: [...rounds], wins: last.roundWins, ultimate: { ready: ultReadySeen, fired: result.ultimateFired } };
   return last;
 }
@@ -1282,6 +1702,7 @@ async function measureBattlePerf(s, key, ms) {
   perf[key] = {
     ...frames,
     drawCallsAvg: Math.round(samples.reduce((a, r) => a + r.calls, 0) / Math.max(1, samples.length)),
+    drawCallsMax: Math.max(0, ...samples.map((r) => r.calls)),
     trianglesMax: Math.max(0, ...samples.map((r) => r.triangles)),
     pixelRatio: last.pixelRatio,
     shadowMapSize: last.shadowMapSize,
@@ -1290,6 +1711,14 @@ async function measureBattlePerf(s, key, ms) {
   };
   log(`效能 ${key}: ${JSON.stringify(perf[key])}`);
   return perf[key];
+}
+
+function checkStagePerf(label, stats) {
+  check(
+    `${label} 效能預算（FPS ≥ 30、p95 ≤ 34 ms、draw calls ≤ 80、三角面 ≤ 100k）`,
+    stats.avgFps >= 30 && stats.p95Ms <= 34 && stats.drawCallsAvg <= 80 && stats.trianglesMax <= 100000,
+    `${stats.avgFps} FPS，p95 ${stats.p95Ms} ms，calls ${stats.drawCallsAvg}/${stats.drawCallsMax}，tris ${stats.trianglesMax}`,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1309,32 +1738,37 @@ async function runLandscape(browser) {
     await s.screenshot('01b-mode');
     await scenarioCharacterSelect(s, { inspectAll: true });
     await pickAndStart(s, 'chef', 'firefighter', 'kitchen');
+    await checkOpeningFraming(s, 'kitchen');
     await s.waitFor((x) => x.phase === 'fighting', 'fighting', 20000);
     const snap = await s.snap();
     check('對戰中觸控啟用（touch.active && touch.live）', snap.touch.active && snap.touch.live, snap.touch);
     check('對戰中 DPR 仍符合行動預算', snap.render.pixelRatio <= MOBILE_LOW_BUDGET.maxPixelRatio && snap.render.shadowMapSize === MOBILE_LOW_BUDGET.shadowMapSize, snap.render);
     await checkBattleLayout(s);
     await s.screenshot('06-battle');
-    // 戰鬥覆層上雙指捏合不得縮放頁面
+    // 戰鬥覆層上雙擊與雙指捏合不得縮放或偏移視口
     const z = await s.rect('.ui-touch-overlay .ui-touch-stick-zone');
-    await s.cdp.send('Input.synthesizePinchGesture', { x: Math.round(z.left + z.width / 2), y: Math.round(z.top + z.height / 2), scaleFactor: 2, gestureSourceType: 'touch' }).catch(() => {});
-    await sleep(300);
-    check('戰鬥中雙指捏合不縮放頁面（visualViewport.scale = 1）', Math.abs((await s.page.evaluate(() => window.visualViewport?.scale ?? 1)) - 1) < 0.01);
+    await checkAntiZoom(s, '對戰中', { x: z.left + z.width / 2, y: z.top + z.height / 2 });
     await s.releaseAll();
     // 對 AI 的觸控冒煙（精準輸入驗證在後面的觸控實驗場：同機雙人、P2 不操作，排除 AI 干擾）
+    const pveDirs = [[-1, 0], [0, -1], [0, 1], [1, 0]];
     let movedPve = 0;
-    for (let i = 0; i < 4 && movedPve <= 0.6; i += 1) {
+    for (let i = 0; i < pveDirs.length && movedPve <= 0.6; i += 1) {
       await waitActionable(s);
-      movedPve = Math.max(movedPve, (await pushStick(s, 1, 0, 600)).dist);
+      const [ux, uy] = pveDirs[i];
+      movedPve = Math.max(movedPve, (await pushStick(s, ux, uy, 600)).dist);
     }
     check('PvE 對戰：觸控搖桿可移動 P1', movedPve > 0.6, `${movedPve.toFixed(2)} m`);
     await scenarioPause(s);
+    await checkWebglContextRecovery(s, 'kitchen');
+    await checkRotationAndToolbarAlignment(s, { width: 844, height: 390 }, { width: 390, height: 844 }, 'kitchen');
     const p = await measureBattlePerf(s, 'landscape-kitchen', QUICK ? 5000 : 10000);
-    check('行動橫向對戰幀率 ≥ 30 FPS（低畫質）', p.avgFps >= 30, `${p.avgFps} FPS，p95 ${p.p95Ms} ms`);
-    await s.cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
-    const t = await measureBattlePerf(s, 'landscape-kitchen-cpu4x', QUICK ? 4000 : 8000);
-    await s.cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
-    check('CPU 4× 降速（模擬中階手機）仍可運行 ≥ 20 FPS', t.avgFps >= 20, `${t.avgFps} FPS`);
+    checkStagePerf('行動橫向（廚房）', p);
+    if (s.cdp) {
+      await s.cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
+      const t = await measureBattlePerf(s, 'landscape-kitchen-cpu4x', QUICK ? 4000 : 8000);
+      await s.cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+      check('CPU 4× 降速（模擬中階手機）仍可運行 ≥ 20 FPS', t.avgFps >= 20, `${t.avgFps} FPS`);
+    }
     if (!QUICK) {
       // 從 0–0 重新開始以完整跑 BO3
       await s.tap(s.page.locator('.hud-pause-trigger'));
@@ -1347,11 +1781,12 @@ async function runLandscape(browser) {
       await s.tap(s.page.locator('.ui-stage-card', { hasText: STAGES.construction_site }));
       await s.tapButton('進入競技場開戰');
       await s.waitScreen('battle', 90000);
+      await checkOpeningFraming(s, 'construction_site');
       await s.waitFor((x) => x.phase === 'fighting', 'fighting', 20000);
       await checkBattleLayout(s);
       await s.screenshot('09-battle-construction');
       const p2 = await measureBattlePerf(s, 'landscape-construction', 6000);
-      check('行動橫向（高空鋼構工地）幀率 ≥ 30 FPS', p2.avgFps >= 30, `${p2.avgFps} FPS`);
+      checkStagePerf('行動橫向（高空鋼構工地）', p2);
     }
     // 設定觸控「關閉」→ 對戰中覆層隱藏；改回「自動」恢復
     await s.tap(s.page.locator('.hud-pause-trigger'));
@@ -1411,6 +1846,8 @@ async function runTouchLab(s) {
   await scenarioStick(s);
   await scenarioButtons(s);
   await scenarioMultiTouch(s);
+  const pOp = await measureBattlePerf(s, 'landscape-operating_room', QUICK ? 3000 : 5000);
+  checkStagePerf('行動橫向（手術室）', pOp);
   // 重置回合計時，再累積氣條驗證必殺
   await s.tap(s.page.locator('.hud-pause-trigger'));
   await s.waitFor((x) => x.paused, 'paused');
@@ -1467,6 +1904,61 @@ async function scenarioUltimate(s) {
   }
   check('滿氣按觸控「必殺」鍵發動必殺技（action=ultimate）', fired);
   await s.screenshot('10-ultimate');
+}
+
+async function runShort(browser) {
+  const s = await openDevice(browser, 'short');
+  try {
+    await scenarioBoot(s);
+    await checkNoOverflow(s, '超矮橫屏標題', ['.ui-title-actions button', '.ui-title-actions', 'h1']);
+    await s.tapButton('開始對戰');
+    await s.waitScreen('mode_select');
+    await checkNoOverflow(s, '超矮橫屏模式選擇', ['.ui-mode-card', '.ui-btn']);
+    await s.screenshot('01b-mode');
+    await scenarioCharacterSelect(s, { inspectAll: true });
+    await pickAndStart(s, 'firefighter', 'surgeon', 'warehouse');
+    await checkOpeningFraming(s, 'warehouse');
+    await s.waitFor((x) => x.phase === 'fighting', 'fighting', 20000);
+    const snap = await s.snap();
+    check('超矮橫屏對戰中觸控啟用且符合 low DPR 1.0／陰影 512', snap.touch.active && snap.touch.live && snap.render.pixelRatio <= MOBILE_LOW_BUDGET.maxPixelRatio && snap.render.shadowMapSize === MOBILE_LOW_BUDGET.shadowMapSize, snap.render);
+    await checkBattleLayout(s);
+    await s.screenshot('06-battle');
+    const z = await s.rect('.ui-touch-overlay .ui-touch-stick-zone');
+    await checkAntiZoom(s, '超矮橫屏對戰中', { x: z.left + z.width / 2, y: z.top + z.height / 2 });
+    await s.releaseAll();
+
+    const shortDirs = [[-1, 0], [0, -1], [0, 1], [1, 0]];
+    let moved = 0;
+    for (let i = 0; i < shortDirs.length && moved <= 0.6; i += 1) {
+      await waitActionable(s);
+      const [ux, uy] = shortDirs[i];
+      moved = Math.max(moved, (await pushStick(s, ux, uy, 600)).dist);
+    }
+    check('超矮橫屏：觸控搖桿可移動 P1', moved > 0.6, `${moved.toFixed(2)} m`);
+
+    // 暫停選單零溢位／零裁切與無 backdrop-filter
+    await s.tap(s.page.locator('.hud-pause-trigger'));
+    await s.waitFor((x) => x.paused, 'paused', 5000);
+    await checkNoOverflow(s, '超矮橫屏暫停選單', ['.ui-pause-card', '.ui-pause-actions button']);
+    await checkZeroBackdropFilter(s, '超矮橫屏暫停選單');
+    await s.screenshot('07-pause');
+    await checkWebglContextRecovery(s, 'warehouse');
+    await checkRotationAndToolbarAlignment(s, { width: 780, height: 320 }, { width: 320, height: 780 }, 'warehouse');
+
+    const pWh = await measureBattlePerf(s, 'short-warehouse', QUICK ? 4000 : 6000);
+    checkStagePerf('超矮橫屏（火場倉庫）', pWh);
+
+    await s.tap(s.page.locator('.hud-pause-trigger'));
+    await s.waitFor((x) => x.paused, 'paused', 5000);
+    await s.tapButton('返回標題', '.ui-pause-overlay');
+    await s.waitScreen('title');
+    await sleep(800);
+    const end = await s.snap();
+    check('超矮橫屏返回標題：three.js geometries／textures 已釋放（≤ 5）', !end.touch.live && end.render.geometries <= 5 && end.render.textures <= 5, end.render);
+  } finally {
+    await s.releaseAll().catch(() => {});
+    await s.close();
+  }
 }
 
 async function runPortrait(browser) {
@@ -1587,10 +2079,44 @@ async function runTablet(browser, id) {
 async function main() {
   mkdirSync(ART, { recursive: true });
   const server = await startPreview();
-  const { browser, renderer, gpu } = await launchBrowser();
-  log(`WebGL renderer：${renderer}（${gpu ? 'GPU' : '軟體算繪'}）；預覽 CSP：${APPLY_CSP ? '套用' : '未套用'}；預覽代理併發上限：${EMULATE_PROXY ? `${PROXY_MAX_INFLIGHT}（素材延遲 ${PROXY_ASSET_LATENCY_MS} ms）` : '未模擬'}`);
+  const cleanupServer = () => {
+    try {
+      server.kill();
+    } catch {
+      /* ignore */
+    }
+  };
+  process.once('SIGINT', () => {
+    cleanupServer();
+    process.exit(130);
+  });
+  process.once('SIGTERM', () => {
+    cleanupServer();
+    process.exit(143);
+  });
+
+  let launched;
+  try {
+    launched = await launchBrowser();
+  } catch (error) {
+    cleanupServer();
+    if (ENGINE === 'webkit') {
+      const msg = String(error?.message ?? error).split('\n')[0];
+      console.error(`[mobile] WebKit 不可用（未覆蓋）：${msg}`);
+      writeFileSync(
+        path.join(ART, 'report.json'),
+        JSON.stringify({ when: new Date().toISOString(), engine: 'webkit', available: false, reason: msg }, null, 2),
+      );
+      process.exitCode = 2;
+      return;
+    }
+    throw error;
+  }
+  const { browser, renderer, gpu } = launched;
+  log(`引擎：${ENGINE}；WebGL renderer：${renderer}（${gpu ? 'GPU' : '軟體算繪'}）；預覽 CSP：${APPLY_CSP ? '套用' : '未套用'}；預覽代理併發上限：${EMULATE_PROXY ? `${PROXY_MAX_INFLIGHT}（素材延遲 ${PROXY_ASSET_LATENCY_MS} ms）` : '未模擬'}`);
   const runs = {
     landscape: () => runLandscape(browser),
+    short: () => runShort(browser),
     portrait: () => runPortrait(browser),
     tablet: () => runTablet(browser, 'tablet'),
     'tablet-android': () => runTablet(browser, 'tablet-android'),
@@ -1613,16 +2139,20 @@ async function main() {
     }
   } finally {
     currentDevice = '';
+    const glInvalidOps = [...issues.consoleErrors, ...issues.consoleWarnings].filter((m) => /INVALID_OPERATION/i.test(m));
     check('全程零 Console error', issues.consoleErrors.length === 0, issues.consoleErrors.slice(0, 5).join(' | '));
+    check('全程零 WebGL INVALID_OPERATION 錯誤或警告（D1 回歸）', glInvalidOps.length === 0, glInvalidOps.slice(0, 5).join(' | '));
     check('全程零未捕獲例外（pageerror）', issues.pageErrors.length === 0, issues.pageErrors.slice(0, 3).join(' | '));
     check('全程零 404／HTTP ≥ 400', issues.badStatus.length === 0, issues.badStatus.slice(0, 5).join(' | '));
     check('全程零失敗請求', issues.requestFailed.length === 0, issues.requestFailed.slice(0, 5).join(' | '));
     check('全程零外部網路請求（僅同源）', issues.external.length === 0, issues.external.slice(0, 5).join(' | '));
+    check('low 畫質貼圖精簡：行動全程零 normal 貼圖載入', issues.normalTextures.length === 0, issues.normalTextures.slice(0, 5).join(' | '));
     if (EMULATE_PROXY) check(`同時進行中的請求不超過預覽代理上限（< ${PROXY_MAX_INFLIGHT}），零 429`, proxyStats.rejected429 === 0, proxyStats);
     for (const f of fatal) check('情境腳本無中斷', false, f);
     const failed = checks.filter((c) => !c.ok);
     const report = {
       when: new Date().toISOString(),
+      engine: ENGINE,
       mode: QUICK ? 'quick' : 'full',
       devices: selected.map((id) => ({ id, ...DEVICES[id] })),
       webglRenderer: renderer,
@@ -1636,10 +2166,10 @@ async function main() {
       timeline,
     };
     writeFileSync(path.join(ART, 'report.json'), JSON.stringify(report, null, 2));
-    console.log(`\n行動驗收結果：${report.summary.passed}/${report.summary.total} 通過（${report.durationSeconds}s）→ e2e/artifacts/mobile/report.json`);
+    console.log(`\n行動驗收結果（${ENGINE}）：${report.summary.passed}/${report.summary.total} 通過（${report.durationSeconds}s）→ ${path.relative(ROOT, path.join(ART, 'report.json'))}`);
     if (failed.length) console.log(`失敗項目：\n${failed.map((c) => `  - ${c.name} ${c.detail}`).join('\n')}`);
     await browser.close().catch(() => {});
-    server.kill();
+    cleanupServer();
     process.exitCode = failed.length === 0 ? 0 : 1;
   }
 }

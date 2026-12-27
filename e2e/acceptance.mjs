@@ -16,7 +16,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -780,7 +780,29 @@ async function scenarioLeakLoop(stageCycle) {
 async function main() {
   mkdirSync(ART, { recursive: true });
   const server = await startPreview();
-  const { browser, renderer, gpu } = await launchBrowser();
+  const cleanupServer = () => {
+    try {
+      server.kill();
+    } catch {
+      /* ignore */
+    }
+  };
+  process.once('SIGINT', () => {
+    cleanupServer();
+    process.exit(130);
+  });
+  process.once('SIGTERM', () => {
+    cleanupServer();
+    process.exit(143);
+  });
+  let launched;
+  try {
+    launched = await launchBrowser();
+  } catch (error) {
+    cleanupServer();
+    throw error;
+  }
+  const { browser, renderer, gpu } = launched;
   log(`WebGL renderer：${renderer}（${gpu ? 'GPU' : '軟體算繪'}）；預覽 CSP：${APPLY_CSP ? '套用' : '未套用'}；預覽代理併發上限：${EMULATE_PROXY ? `${PROXY_MAX_INFLIGHT}（素材延遲 ${PROXY_ASSET_LATENCY_MS} ms）` : '未模擬'}`);
   let fatal = null;
   try {
@@ -796,7 +818,7 @@ async function main() {
       await context.route('**/*', async (route) => {
         const request = route.request();
         const url = new URL(request.url());
-        if (url.origin !== ORIGIN) return route.continue();
+        if (url.protocol === 'blob:' || url.protocol === 'data:' || url.origin !== ORIGIN) return route.continue();
         const isDocument = request.resourceType() === 'document';
         if (EMULATE_PROXY) {
           proxyStats.requests += 1;
@@ -850,8 +872,37 @@ async function main() {
     });
     check('外部網域 Host 存取預覽回 200（非 403 Blocked request）', foreignHostStatus === 200, String(foreignHostStatus));
 
+    // 0b. 建置產物檢查：dist/assets/ 已拆出 three 獨立 chunk（與主程式分開快取）
+    const distAssetDir = path.join(ROOT, 'dist', 'assets');
+    const distFiles = existsSync(distAssetDir) ? readdirSync(distAssetDir) : [];
+    const threeChunk = distFiles.find((f) => /^three-[^.]+\.js$/.test(f));
+    const appChunk = distFiles.find((f) => /^index-[^.]+\.js$/.test(f));
+    const threeBytes = threeChunk ? statSync(path.join(distAssetDir, threeChunk)).size : 0;
+    const appBytes = appChunk ? statSync(path.join(distAssetDir, appChunk)).size : 0;
+    perf.chunks = {
+      threeChunk: threeChunk ?? null,
+      threeBytes,
+      threeKB: +(threeBytes / 1000).toFixed(2),
+      threeKiB: +(threeBytes / 1024).toFixed(2),
+      appChunk: appChunk ?? null,
+      appBytes,
+      appKB: +(appBytes / 1000).toFixed(2),
+      appKiB: +(appBytes / 1024).toFixed(2),
+    };
+    check(
+      'dist/assets/ 已拆出獨立 three chunk 與應用主 chunk',
+      Boolean(threeChunk && appChunk && threeChunk !== appChunk && threeBytes > 100_000 && appBytes > 50_000),
+      perf.chunks,
+    );
+
     // 1. 標題／模式
     await scenarioTitleAndGuides();
+    const loadedThreeChunk = threeChunk ? [...requestedPaths].some((p) => p.endsWith(`/assets/${threeChunk}`)) : false;
+    const loadedAppChunk = appChunk ? [...requestedPaths].some((p) => p.endsWith(`/assets/${appChunk}`)) : false;
+    check('頁面實際載入獨立 three chunk 與應用主 chunk', loadedThreeChunk && loadedAppChunk, {
+      loadedThreeChunk,
+      loadedAppChunk,
+    });
 
     // 2. PvE 基礎：主廚 vs 消防員 @ 廚房，完整 BO3
     await scenarioCharacterSelectPve('basic', 'chef', 'firefighter', true);
@@ -984,7 +1035,9 @@ async function main() {
     await screenshot('zz-failure').catch(() => {});
   } finally {
     // 全程錯誤統計
+    const glInvalidOps = [...issues.consoleErrors, ...issues.consoleWarnings].filter((m) => /INVALID_OPERATION/i.test(m));
     check('全程零 Console error', issues.consoleErrors.length === 0, issues.consoleErrors.slice(0, 5).join(' | '));
+    check('全程零 WebGL INVALID_OPERATION 錯誤或警告', glInvalidOps.length === 0, glInvalidOps.slice(0, 5).join(' | '));
     check('全程零未捕獲例外（pageerror）', issues.pageErrors.length === 0, issues.pageErrors.slice(0, 3).join(' | '));
     check('全程零 404／HTTP ≥ 400', issues.badStatus.length === 0, issues.badStatus.slice(0, 5).join(' | '));
     check('全程零失敗請求', issues.requestFailed.length === 0, issues.requestFailed.slice(0, 5).join(' | '));
@@ -1014,7 +1067,7 @@ async function main() {
     console.log(`\n驗收結果：${report.summary.passed}/${report.summary.total} 通過（${report.durationSeconds}s）→ e2e/artifacts/report.json`);
     if (failed.length) console.log(`失敗項目：\n${failed.map((c) => `  - ${c.name} ${c.detail}`).join('\n')}`);
     await browser.close().catch(() => {});
-    server.kill();
+    cleanupServer();
     process.exitCode = failed.length === 0 ? 0 : 1;
   }
 }

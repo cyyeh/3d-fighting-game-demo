@@ -12,8 +12,9 @@ import { setStageRole } from './geometry';
 import type { ResourceTracker } from './resources';
 import { createRng, type SeededRng } from './rng';
 
+/** 畫質粒子倍率（low 下修至 0.25 以減輕行動裝置 fill-rate；須維持 low < medium < high）。 */
 export const QUALITY_PARTICLE_SCALE: Readonly<Record<QualityTier, number>> = {
-  low: 0.4,
+  low: 0.25,
   medium: 0.7,
   high: 1.0,
 };

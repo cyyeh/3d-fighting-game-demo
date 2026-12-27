@@ -30,7 +30,12 @@ import {
   setStageRole,
   transformGeo,
 } from './common/geometry';
-import { configureSpotShadow, kelvinToColor } from './common/lighting';
+import {
+  buildsSecondaryLights,
+  configureSpotShadow,
+  coreAccentGainForQuality,
+  kelvinToColor,
+} from './common/lighting';
 import { MaterialLibrary, normalScaleVec } from './common/materials';
 import { OccluderSectorBuilder, sectorIndexForAngle } from './common/occluders';
 import { StageParticleEmitter, type ParticleOrigin } from './common/particles';
@@ -41,6 +46,7 @@ import {
   createOrderScreenTexture,
   createPuddleRoughnessTexture,
   createSoftParticleTexture,
+  loadStageNormal,
   loadStageTexture,
 } from './common/textures';
 
@@ -58,25 +64,25 @@ export function buildKitchenStage(opts: StageBuildOptions): StageBuild {
 
   // --- 離線 CC0 PBR 貼圖 ---
   const floorColor = loadStageTexture(opts.textures, tracker, 'kitchen/floor_tile/color.jpg', 'srgb');
-  const floorNormal = loadStageTexture(opts.textures, tracker, 'kitchen/floor_tile/normal.jpg', 'linear');
+  const floorNormal = loadStageNormal(opts.textures, tracker, 'kitchen/floor_tile/normal.jpg', opts.quality);
   const floorRough = loadStageTexture(opts.textures, tracker, 'kitchen/floor_tile/roughness.jpg', 'linear');
 
   const subwayColor = loadStageTexture(opts.textures, tracker, 'kitchen/subway_tile/color.jpg', 'srgb');
-  const subwayNormal = loadStageTexture(opts.textures, tracker, 'kitchen/subway_tile/normal.jpg', 'linear');
+  const subwayNormal = loadStageNormal(opts.textures, tracker, 'kitchen/subway_tile/normal.jpg', opts.quality);
   const subwayRough = loadStageTexture(opts.textures, tracker, 'kitchen/subway_tile/roughness.jpg', 'linear');
 
   const steelColor = loadStageTexture(opts.textures, tracker, 'shared/metal_brushed/color.jpg', 'srgb');
-  const steelNormal = loadStageTexture(opts.textures, tracker, 'shared/metal_brushed/normal.jpg', 'linear');
+  const steelNormal = loadStageNormal(opts.textures, tracker, 'shared/metal_brushed/normal.jpg', opts.quality);
   const steelRough = loadStageTexture(opts.textures, tracker, 'shared/metal_brushed/roughness.jpg', 'linear');
   const steelMetal = loadStageTexture(opts.textures, tracker, 'shared/metal_brushed/metalness.jpg', 'linear');
 
   const copperColor = loadStageTexture(opts.textures, tracker, 'kitchen/copper_oxidized/color.jpg', 'srgb');
-  const copperNormal = loadStageTexture(opts.textures, tracker, 'kitchen/copper_oxidized/normal.jpg', 'linear');
+  const copperNormal = loadStageNormal(opts.textures, tracker, 'kitchen/copper_oxidized/normal.jpg', opts.quality);
   const copperRough = loadStageTexture(opts.textures, tracker, 'kitchen/copper_oxidized/roughness.jpg', 'linear');
   const copperMetal = loadStageTexture(opts.textures, tracker, 'kitchen/copper_oxidized/metalness.jpg', 'linear');
 
   const woodColor = loadStageTexture(opts.textures, tracker, 'kitchen/wood_oak/color.jpg', 'srgb');
-  const woodNormal = loadStageTexture(opts.textures, tracker, 'kitchen/wood_oak/normal.jpg', 'linear');
+  const woodNormal = loadStageNormal(opts.textures, tracker, 'kitchen/wood_oak/normal.jpg', opts.quality);
   const woodRough = loadStageTexture(opts.textures, tracker, 'kitchen/wood_oak/roughness.jpg', 'linear');
 
   // --- 程序化輔助貼圖 ---
@@ -671,20 +677,28 @@ export function buildKitchenStage(opts: StageBuildOptions): StageBuild {
   configureSpotShadow(keyLight, opts.quality, 2.5, 32);
   root.add(keyLight, keyLight.target);
 
-  const flameLightA = new PointLight('#FF6A1A', 95, 19, 2);
+  // low 畫質：只保留陰影主光 + 猛火爐火光 A（核心氛圍光，強度補償）；火光 B 與出餐口暖光省略
+  const secondaryLights = buildsSecondaryLights(opts.quality);
+  const flameGain = coreAccentGainForQuality(opts.quality);
+
+  const flameLightA = new PointLight('#FF6A1A', 95 * flameGain, 19, 2);
   flameLightA.name = 'kitchen_burner_fire_light_a';
   flameLightA.position.set(13.5, 1.55, 0);
   root.add(flameLightA);
 
-  const flameLightB = new PointLight('#FF7824', 95, 19, 2);
-  flameLightB.name = 'kitchen_burner_fire_light_b';
-  flameLightB.position.set(-13.5, 1.55, 0);
-  root.add(flameLightB);
+  let flameLightB: PointLight | null = null;
+  let passWarmLight: PointLight | null = null;
+  if (secondaryLights) {
+    flameLightB = new PointLight('#FF7824', 95, 19, 2);
+    flameLightB.name = 'kitchen_burner_fire_light_b';
+    flameLightB.position.set(-13.5, 1.55, 0);
+    root.add(flameLightB);
 
-  const passWarmLight = new PointLight(kelvinToColor(3200), 110, 22, 2);
-  passWarmLight.name = 'kitchen_pass_warm_light';
-  passWarmLight.position.set(0, 3.6, -15.2);
-  root.add(passWarmLight);
+    passWarmLight = new PointLight(kelvinToColor(3200), 110, 22, 2);
+    passWarmLight.name = 'kitchen_pass_warm_light';
+    passWarmLight.position.set(0, 3.6, -15.2);
+    root.add(passWarmLight);
+  }
 
   // --- 7. 環境動態粒子（high 合計 680 ≤ 1500） ---
   const flameEmitter = new StageParticleEmitter({
@@ -748,9 +762,9 @@ export function buildKitchenStage(opts: StageBuildOptions): StageBuild {
     const flickerB = 1 + Math.cos(elapsed * 13.1 + 1.2) * 0.14 + Math.sin(elapsed * 25.4) * 0.08;
     const koBoost = 1 + koSurge * 0.65;
 
-    flameLightA.intensity = 95 * flickerA * koBoost;
-    flameLightB.intensity = 95 * flickerB * koBoost;
-    passWarmLight.intensity = 110 * (1 + koSurge * 0.25 * Math.sin(elapsed * 22));
+    flameLightA.intensity = 95 * flickerA * koBoost * flameGain;
+    if (flameLightB) flameLightB.intensity = 95 * flickerB * koBoost;
+    if (passWarmLight) passWarmLight.intensity = 110 * (1 + koSurge * 0.25 * Math.sin(elapsed * 22));
     burnerGlowMat.emissiveIntensity = 3.2 * (0.9 + 0.15 * flickerA) * koBoost;
 
     // 吊掛銅鍋架微幅擺盪（最大單軸擺幅 ≤ 0.025 rad，全相位下底面恆 ≥ 9.35m）

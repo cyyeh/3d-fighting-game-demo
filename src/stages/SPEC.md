@@ -79,7 +79,8 @@ r = 水平距離 √(x²+z²)。
 
 - 光照採物理單位；色溫以 Kelvin→RGB 函式轉換。陰影貼圖：low 1024／medium 2048／high 2048，`shadow.bias` 與 `normalBias` 調整避免痤瘡。
 - construction_site background：程序化 equirect DataTexture（漸層夜空＋星點）；城市燈海為 r 60–200m、y < 0 的 InstancedMesh（backdrop）。
-- 粒子倍率：low 0.4／medium 0.7／high 1.0；high 時總量 ≤ 1500。
+- 粒子倍率：low 0.25／medium 0.7／high 1.0；high 時總量 ≤ 1500。
+- low 畫質降載：不下載也不套用 normal 貼圖（`loadStageNormal` 回傳 null）；只保留陰影主光＋一盞核心氛圍光（強度 ×1.25 補償），其餘次要動態光不建立，`update()` 對省略的光源 null-safe。
 
 ## 5. 貼圖與授權
 

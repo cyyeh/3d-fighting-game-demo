@@ -46,10 +46,13 @@
 
 .ui-root {
   position: fixed;
-  inset: 0;
+  top: var(--app-vv-top, 0px);
+  left: var(--app-vv-left, 0px);
   width: 100%;
+  width: var(--app-vv-width, 100%);
   height: 100vh;
   height: 100dvh;
+  height: var(--app-vv-height, 100dvh);
   z-index: 10;
   pointer-events: none;
   font-family: var(--ui-font-sans);
@@ -569,6 +572,7 @@
   border: 1px solid var(--ui-border);
   backdrop-filter: blur(8px);
   overflow-y: auto;
+  touch-action: pan-y;
 }
 
 .ui-dossier-head {
@@ -1011,6 +1015,7 @@
   gap: 14px;
   align-content: start;
   overflow-y: auto;
+  touch-action: pan-y;
 }
 
 .ui-stage-card {
@@ -1045,6 +1050,7 @@
   display: flex;
   flex-direction: column;
   justify-content: space-between;
+  flex-shrink: 0;
 }
 
 .ui-stage-banner::after {
@@ -1108,14 +1114,26 @@
 .ui-stage-detail {
   --stage-detail-pad-y: 16px;
   --stage-detail-pad-x: 16px;
+  --stage-detail-gap: 14px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  padding: var(--stage-detail-pad-y) var(--stage-detail-pad-x);
+  min-height: 0;
+  padding: 0;
   border-radius: var(--ui-radius-md);
   background: var(--ui-surface-strong);
   border: 1px solid var(--ui-border);
+  overflow: hidden;
+}
+
+.ui-stage-detail-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--stage-detail-gap);
+  padding: var(--stage-detail-pad-y) var(--stage-detail-pad-x);
   overflow-y: auto;
+  touch-action: pan-y;
 }
 
 .ui-stage-detail-hero {
@@ -1182,22 +1200,19 @@
   margin-top: 6px;
 }
 
-/* 詳情欄內容超出（手機橫向 844×390、直向 390×844）而需捲動時：子項不可被壓扁（場地標題曾被裁掉），
-   「進入競技場開戰」固定在詳情欄可視底部，不需先捲動才找得到。內容未超出時（桌機）位置不變。 */
-.ui-stage-detail > * {
+/* 詳情欄內容獨立捲動（.ui-stage-detail-body），操作列（.ui-stage-actions）固定於底部不透字、不壓扁標題區。 */
+.ui-stage-detail-body > * {
   flex-shrink: 0;
 }
 
 .ui-stage-actions {
-  position: sticky;
-  bottom: calc(-1 * var(--stage-detail-pad-y));
-  z-index: 2;
-  margin: auto calc(-1 * var(--stage-detail-pad-x)) calc(-1 * var(--stage-detail-pad-y));
+  flex-shrink: 0;
   display: flex;
   justify-content: flex-end;
   gap: 10px;
-  padding: 8px var(--stage-detail-pad-x) var(--stage-detail-pad-y);
-  background: linear-gradient(180deg, rgba(12, 16, 23, 0) 0%, rgba(12, 16, 23, 0.97) 34%);
+  padding: 10px var(--stage-detail-pad-x) var(--stage-detail-pad-y);
+  background: #0c1017;
+  border-top: 1px solid var(--ui-border);
 }
 
 /* --------------------------------------------------------------------------
@@ -1263,6 +1278,7 @@
 .ui-screen-battle {
   pointer-events: none;
   justify-content: space-between;
+  touch-action: none;
 }
 
 /* 亮場地（手術室白牆、廚房磁磚）上，頂部與底部小字需要一塊暗底。 */
@@ -1289,7 +1305,7 @@
 }
 
 .hud-letterbox {
-  position: fixed;
+  position: absolute;
   left: 0;
   right: 0;
   height: 0;
@@ -1590,6 +1606,7 @@
 
 .hud-pause-trigger {
   pointer-events: auto;
+  touch-action: none;
   width: 100%;
   gap: 4px;
   padding: 4px 6px;
@@ -1629,7 +1646,7 @@
 
 /* Combo Counters */
 .hud-combo {
-  position: fixed;
+  position: absolute;
   top: 34%;
   z-index: 2;
   display: flex;
@@ -1668,7 +1685,7 @@
 
 /* Center Announcement Banner */
 .hud-announcement {
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: 4;
   display: flex;
@@ -1802,7 +1819,7 @@
 
 /* Pause Overlay */
 .ui-pause-overlay {
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: 20;
   display: flex;
@@ -1812,6 +1829,7 @@
   background: rgba(6, 9, 14, 0.76);
   backdrop-filter: blur(8px);
   pointer-events: auto;
+  touch-action: pan-y;
 }
 
 .ui-pause-card {
@@ -1822,6 +1840,7 @@
   border: 1px solid var(--ui-border-strong);
   box-shadow: var(--ui-shadow);
   text-align: center;
+  touch-action: pan-y;
 }
 
 .ui-pause-title {
@@ -1854,17 +1873,20 @@
 
 .ui-screen-result {
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
   padding: 20px;
   background:
     radial-gradient(circle at 50% 25%, rgba(255, 122, 26, 0.16) 0%, transparent 55%),
     rgba(8, 11, 16, 0.9);
   backdrop-filter: blur(8px);
   overflow-y: auto;
+  touch-action: pan-y;
 }
 
 .ui-result-panel {
   width: min(860px, 100%);
+  margin-block: auto;
+  flex-shrink: 0;
   padding: 26px 28px;
   border-radius: var(--ui-radius-lg);
   background: var(--ui-surface-strong);
@@ -2005,7 +2027,7 @@
  * -------------------------------------------------------------------------- */
 
 .ui-modal-backdrop {
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: 40;
   display: flex;
@@ -2049,6 +2071,7 @@
   min-height: 0;
   overflow-y: auto;
   padding: 18px 22px 22px;
+  touch-action: pan-y;
 }
 
 .ui-settings-body {
@@ -2166,6 +2189,7 @@
 
 .ui-table-scroll {
   overflow-x: auto;
+  touch-action: pan-x pan-y;
 }
 
 .ui-binding-table {
@@ -2375,7 +2399,7 @@
  * -------------------------------------------------------------------------- */
 
 .ui-touch-overlay {
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: 15;
   pointer-events: none;
@@ -2386,7 +2410,7 @@
 }
 
 .ui-touch-stick-zone {
-  position: fixed;
+  position: absolute;
   left: max(18px, var(--safe-left));
   bottom: max(14px, var(--safe-bottom));
   width: var(--touch-stick-size);
@@ -2446,7 +2470,7 @@
 }
 
 .ui-touch-pad {
-  position: fixed;
+  position: absolute;
   right: max(18px, var(--safe-right));
   bottom: max(14px, var(--safe-bottom));
   display: grid;
@@ -2579,7 +2603,7 @@
  * -------------------------------------------------------------------------- */
 
 .ui-portrait-overlay {
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: 55;
   display: flex;
@@ -2657,12 +2681,12 @@
 }
 
 .ui-render-notice {
-  position: fixed;
+  position: absolute;
   top: max(12px, var(--safe-top));
   left: 50%;
   transform: translateX(-50%);
   z-index: 52;
-  max-width: min(520px, calc(100vw - 24px - var(--safe-left) - var(--safe-right)));
+  max-width: min(520px, calc(var(--app-vv-width, 100vw) - 24px - var(--safe-left) - var(--safe-right)));
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -2704,7 +2728,7 @@
  * -------------------------------------------------------------------------- */
 
 .ui-toast {
-  position: fixed;
+  position: absolute;
   left: 50%;
   bottom: calc(54px + var(--safe-bottom));
   transform: translateX(-50%);
@@ -2721,7 +2745,7 @@
 }
 
 .ui-error-overlay {
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: 60;
   display: flex;
@@ -2797,6 +2821,7 @@
 @media (max-width: 900px) {
   .ui-screen-title {
     overflow-y: auto;
+    touch-action: pan-y;
     padding:
       max(20px, var(--safe-top))
       max(18px, var(--safe-right))
@@ -2808,11 +2833,47 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .ui-mode-grid,
-  .ui-stage-layout,
   .ui-result-grid,
   .ui-rules-grid {
     grid-template-columns: 1fr;
     overflow-y: auto;
+    touch-action: pan-y;
+  }
+  .ui-stage-layout {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto minmax(200px, 1fr);
+    gap: 10px;
+    padding:
+      10px
+      max(12px, var(--safe-right))
+      max(12px, var(--safe-bottom))
+      max(12px, var(--safe-left));
+    overflow: hidden;
+  }
+  .ui-stage-grid {
+    gap: 8px;
+  }
+  .ui-stage-banner {
+    height: 52px;
+    padding: 6px 8px;
+  }
+  .ui-stage-card-body {
+    padding: 8px 10px 9px;
+  }
+  .ui-stage-card-body h3 {
+    font-size: 13.5px;
+    line-height: 1.25;
+    margin: 0 0 4px;
+  }
+  .ui-stage-card-body p {
+    font-size: 11px;
+    line-height: 1.4;
+    -webkit-line-clamp: 2;
+  }
+  .ui-stage-detail {
+    --stage-detail-pad-y: 12px;
+    --stage-detail-pad-x: 12px;
+    --stage-detail-gap: 10px;
   }
   .ui-select-middle {
     grid-template-columns: 1fr 1fr;
@@ -2910,6 +2971,7 @@
   /* Title Screen */
   .ui-screen-title {
     overflow-y: auto;
+    touch-action: pan-y;
     padding:
       max(12px, var(--safe-top))
       max(18px, var(--safe-right))
@@ -2961,6 +3023,7 @@
       max(14px, var(--safe-left));
     align-content: stretch;
     overflow-y: auto;
+    touch-action: pan-y;
   }
   .ui-mode-card {
     padding: 12px 13px;
@@ -3145,6 +3208,7 @@
   /* Stage Select */
   .ui-stage-layout {
     grid-template-columns: minmax(0, 1.15fr) minmax(240px, 0.95fr);
+    grid-template-rows: minmax(0, 1fr);
     gap: 10px;
     padding:
       8px
@@ -3175,7 +3239,7 @@
   .ui-stage-detail {
     --stage-detail-pad-y: 10px;
     --stage-detail-pad-x: 12px;
-    gap: 8px;
+    --stage-detail-gap: 8px;
   }
   .ui-stage-detail-hero {
     padding: 10px 12px;
@@ -3364,7 +3428,7 @@
   }
   .ui-pause-card {
     width: min(500px, 100%);
-    max-height: calc(100dvh - 20px - var(--safe-top) - var(--safe-bottom));
+    max-height: calc(var(--app-vv-height, 100dvh) - 20px - var(--safe-top) - var(--safe-bottom));
     overflow-y: auto;
     padding: 14px 18px;
   }
@@ -3391,37 +3455,58 @@
   }
 
   .ui-screen-result {
-    align-items: flex-start;
+    align-items: center;
+    justify-content: flex-start;
     padding:
-      max(10px, var(--safe-top))
+      max(8px, var(--safe-top))
       max(14px, var(--safe-right))
-      max(10px, var(--safe-bottom))
+      max(8px, var(--safe-bottom))
       max(14px, var(--safe-left));
   }
   .ui-result-panel {
     margin: auto;
-    padding: 14px 16px;
-    gap: 10px;
+    padding: 10px 14px;
+    gap: 7px;
   }
   .ui-result-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
+    gap: 8px;
   }
   .ui-result-headline {
-    font-size: 22px;
-    margin: 2px 0 4px;
+    font-size: 20px;
+    margin: 2px 0 2px;
   }
   .ui-result-score {
-    font-size: 22px;
+    font-size: 20px;
   }
   .ui-result-player {
-    padding: 10px 12px;
+    padding: 8px 10px;
+  }
+  .ui-result-player-head {
+    margin-bottom: 4px;
+  }
+  .ui-result-player h3 {
+    font-size: 16px;
   }
   .ui-result-metrics {
-    margin-top: 8px;
+    margin-top: 6px;
+    gap: 6px;
+  }
+  .ui-metric {
+    padding: 5px 7px;
+  }
+  .ui-round-history {
+    gap: 4px;
+  }
+  .ui-round-row {
+    padding: 5px 10px;
+    font-size: 12px;
+  }
+  .ui-result-actions {
+    padding-top: 2px;
   }
   .ui-result-actions .ui-btn-lg {
-    padding: 8px 14px;
+    padding: 7px 14px;
     font-size: 13px;
   }
 
@@ -3433,7 +3518,7 @@
       max(12px, var(--safe-left));
   }
   .ui-modal-dialog {
-    max-height: calc(100dvh - 16px - var(--safe-top) - var(--safe-bottom));
+    max-height: calc(var(--app-vv-height, 100dvh) - 16px - var(--safe-top) - var(--safe-bottom));
   }
   .ui-modal-header {
     padding: 10px 14px;
@@ -3453,6 +3538,631 @@
   .ui-rules-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
+  }
+}
+
+/* --------------------------------------------------------------------------
+ * Responsive Scaling — Ultra-Short Landscape (780×320: iOS Safari/Chrome bars)
+ * Ensures title, mode, character select (with 3D showroom + actions),
+ * stage select, compact battle HUD, stick + 9-key pad, pause & result
+ * never overlap or clip, while preserving ≥ 44px touch combat targets.
+ * -------------------------------------------------------------------------- */
+
+@media (max-height: 360px) and (orientation: landscape) {
+  :root {
+    --touch-stick-size: 124px;
+    --touch-pad-width: 164px;
+  }
+
+  /* Shared Topbar */
+  .ui-topbar {
+    gap: 6px;
+    padding:
+      max(3px, var(--safe-top))
+      max(10px, var(--safe-right))
+      3px
+      max(10px, var(--safe-left));
+  }
+  .ui-topbar-left,
+  .ui-topbar-right {
+    gap: 6px;
+  }
+  .ui-topbar .ui-page-title {
+    font-size: 13.5px;
+  }
+  .ui-topbar .ui-btn-sm {
+    padding: 3px 8px;
+    font-size: 11px;
+  }
+
+  /* Title Screen */
+  .ui-screen-title {
+    padding:
+      max(8px, var(--safe-top))
+      max(14px, var(--safe-right))
+      max(6px, var(--safe-bottom))
+      max(14px, var(--safe-left));
+  }
+  .ui-title-hero {
+    margin-top: 0;
+    margin-bottom: 0;
+  }
+  .ui-title-hero .ui-kicker {
+    font-size: 9.5px;
+  }
+  .ui-title-heading {
+    margin: 2px 0 4px;
+    font-size: clamp(20px, 3.2vw, 26px);
+  }
+  .ui-title-sub {
+    margin: 0 0 8px;
+    font-size: 11.5px;
+    line-height: 1.35;
+  }
+  .ui-title-actions {
+    gap: 8px;
+  }
+  .ui-title-actions .ui-btn-lg {
+    min-height: 36px;
+    padding: 7px 14px;
+    font-size: 13px;
+  }
+  .ui-title-roster-strip {
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .ui-title-crest {
+    padding: 5px 8px;
+    gap: 1px;
+  }
+  .ui-crest-role {
+    font-size: 9.5px;
+  }
+  .ui-crest-name {
+    font-size: 12px;
+  }
+  .ui-crest-stage {
+    font-size: 10px;
+  }
+  .ui-title-footer {
+    margin-top: 6px;
+    padding-top: 5px;
+    font-size: 10px;
+  }
+  .ui-gp-pill {
+    padding: 2px 8px;
+    font-size: 10px;
+  }
+
+  /* Mode Select */
+  .ui-mode-grid {
+    gap: 8px;
+    padding:
+      6px
+      max(10px, var(--safe-right))
+      6px
+      max(10px, var(--safe-left));
+  }
+  .ui-mode-card {
+    padding: 8px 10px;
+  }
+  .ui-mode-tag {
+    font-size: 9.5px;
+  }
+  .ui-mode-title {
+    margin: 2px 0 3px;
+    font-size: 14px;
+  }
+  .ui-mode-desc {
+    margin: 0 0 5px;
+    font-size: 11px;
+    line-height: 1.32;
+  }
+  .ui-mode-bullets {
+    margin: 0 0 6px;
+    padding-left: 14px;
+    font-size: 10.5px;
+    line-height: 1.32;
+  }
+  .ui-mode-cta {
+    font-size: 12px;
+  }
+  .ui-mode-footer {
+    padding:
+      4px
+      max(10px, var(--safe-right))
+      max(4px, var(--safe-bottom))
+      max(10px, var(--safe-left));
+    font-size: 10px;
+  }
+
+  /* Character Select: keep 3D Showroom ≥ 200px tall & CTA buttons ≥ 34px clickable */
+  .ui-select-topbar {
+    padding:
+      max(2px, var(--safe-top))
+      max(10px, var(--safe-right))
+      2px
+      max(10px, var(--safe-left));
+  }
+  .ui-select-middle {
+    grid-template-columns: minmax(156px, 190px) minmax(220px, 1fr) minmax(164px, 200px);
+    gap: 6px;
+    padding:
+      2px
+      max(8px, var(--safe-right))
+      2px
+      max(8px, var(--safe-left));
+  }
+  .ui-dossier {
+    gap: 3px;
+    padding: 4px 6px;
+  }
+  .ui-dossier-head {
+    padding-bottom: 3px;
+  }
+  .ui-dossier-name {
+    font-size: 13px;
+  }
+  .ui-dossier-title,
+  .ui-dossier-desc {
+    font-size: 10px;
+    line-height: 1.3;
+  }
+  .ui-stat-row {
+    font-size: 9.5px;
+  }
+  .ui-mechanic-box {
+    padding: 4px 6px;
+  }
+  .ui-mechanic-head,
+  .ui-mechanic-box p {
+    font-size: 9.5px;
+    line-height: 1.3;
+  }
+  .ui-select-move-row {
+    padding: 4px 6px;
+    gap: 1px;
+  }
+  .ui-move-row-name {
+    font-size: 11px;
+  }
+  .ui-stage-plate {
+    padding: 1px 7px;
+  }
+  .ui-plate-tag {
+    font-size: 9px;
+  }
+  .ui-stage-plate strong {
+    font-size: 11px;
+  }
+  .ui-select-dock {
+    gap: 3px;
+    padding:
+      3px
+      max(8px, var(--safe-right))
+      max(3px, var(--safe-bottom))
+      max(8px, var(--safe-left));
+  }
+  .ui-roster-cards {
+    gap: 5px;
+  }
+  .ui-roster-card {
+    padding: 3px 6px;
+    gap: 1px;
+  }
+  .ui-roster-card-top strong {
+    font-size: 11.5px;
+  }
+  .ui-roster-card-role {
+    font-size: 9.5px;
+  }
+  .ui-mini-pick {
+    padding: 1px 5px;
+    font-size: 9.5px;
+  }
+  .ui-select-actions {
+    gap: 5px;
+  }
+  .ui-select-actions .ui-btn {
+    min-height: 34px;
+    padding: 4px 10px;
+    font-size: 11.5px;
+  }
+
+  /* Stage Select */
+  .ui-matchup-pill {
+    padding: 2px 8px;
+    font-size: 10.5px;
+    gap: 5px;
+  }
+  .ui-stage-layout {
+    gap: 8px;
+    padding:
+      5px
+      max(10px, var(--safe-right))
+      max(5px, var(--safe-bottom))
+      max(10px, var(--safe-left));
+  }
+  .ui-stage-grid {
+    gap: 6px;
+  }
+  .ui-stage-banner {
+    height: 34px;
+    padding: 4px 6px;
+  }
+  .ui-stage-home-tag {
+    padding: 1px 5px;
+    font-size: 9.5px;
+  }
+  .ui-stage-card-body {
+    padding: 5px 7px 6px;
+  }
+  .ui-stage-card-body h3 {
+    font-size: 12px;
+    margin-bottom: 2px;
+  }
+  .ui-stage-card-body p {
+    font-size: 10px;
+    line-height: 1.3;
+  }
+  .ui-stage-detail {
+    --stage-detail-pad-y: 7px;
+    --stage-detail-pad-x: 9px;
+    --stage-detail-gap: 6px;
+  }
+  .ui-stage-detail-hero {
+    padding: 7px 10px;
+  }
+  .ui-stage-detail-hero h3 {
+    font-size: 14px;
+    margin-top: 2px;
+  }
+  .ui-stage-detail-desc,
+  .ui-spec-item {
+    font-size: 10.5px;
+    line-height: 1.35;
+  }
+  .ui-spec-item {
+    padding: 5px 7px;
+  }
+  .ui-stage-actions {
+    gap: 6px;
+    padding: 6px var(--stage-detail-pad-x) var(--stage-detail-pad-y);
+  }
+  .ui-stage-actions .ui-btn {
+    min-height: 34px;
+    padding: 5px 10px;
+    font-size: 12px;
+  }
+
+  /* Battle HUD & Touch Controls (780×320: zero overlap between HUD, stick & 9-key pad) */
+  .ui-screen-battle::before {
+    height: 80px;
+  }
+  .ui-screen-battle::after {
+    height: 60px;
+  }
+  .ui-screen-battle.is-cinematic .hud-letterbox {
+    height: 18px;
+  }
+  .hud-top-bar {
+    grid-template-columns: minmax(0, 1fr) 68px minmax(0, 1fr);
+    gap: 6px;
+    padding:
+      max(3px, var(--safe-top))
+      max(8px, var(--safe-right))
+      0
+      max(8px, var(--safe-left));
+  }
+  .hud-fighter-cluster {
+    gap: 2px;
+  }
+  .hud-fighter-name {
+    font-size: 11.5px;
+  }
+  .hud-controller-tag {
+    padding: 1px 4px;
+    font-size: 9px;
+  }
+  .hud-hp-num {
+    font-size: 9.5px;
+  }
+  .hud-win-pip {
+    width: 8px;
+    height: 8px;
+  }
+  .hud-hp-track {
+    height: 11px;
+  }
+  .hud-subbars {
+    gap: 5px;
+  }
+  .hud-subbar-group {
+    gap: 1px;
+  }
+  .hud-subbar-label,
+  .hud-mech-state {
+    font-size: 9px;
+    line-height: 1.1;
+  }
+  .hud-guard-track,
+  .hud-mech-track {
+    height: 4px;
+  }
+  .hud-status-row {
+    min-height: 12px;
+    gap: 3px;
+  }
+  .hud-status-pill {
+    padding: 1px 4px;
+    font-size: 9px;
+  }
+  .hud-center-col {
+    gap: 2px;
+  }
+  .hud-clock {
+    padding: 2px 5px;
+  }
+  .hud-round-label {
+    font-size: 8.5px;
+    line-height: 1.05;
+  }
+  .hud-timer-value {
+    font-size: 18px;
+    line-height: 1;
+  }
+  .hud-pause-trigger {
+    min-height: 44px;
+    padding: 3px 6px;
+    font-size: 11px;
+  }
+  .hud-combo {
+    top: 22%;
+    padding: 3px 8px;
+  }
+  .hud-combo-hits {
+    font-size: 16px;
+  }
+  .hud-combo-dmg {
+    font-size: 10px;
+  }
+  .hud-ann-headline {
+    font-size: clamp(26px, 5vw, 42px);
+  }
+  .hud-ann-subtext {
+    margin-top: 4px;
+    font-size: 11px;
+    padding: 2px 10px;
+  }
+  .hud-bottom-bar {
+    gap: 8px;
+    padding:
+      0
+      max(8px, var(--safe-right))
+      max(6px, var(--safe-bottom))
+      max(8px, var(--safe-left));
+  }
+  .ui-root.is-touch-active .hud-bottom-bar {
+    padding-left: calc(max(8px, var(--safe-left)) + var(--touch-stick-size) + 8px);
+    padding-right: calc(max(8px, var(--safe-right)) + var(--touch-pad-width) + 8px);
+    padding-bottom: max(6px, var(--safe-bottom));
+  }
+  .hud-meter-cluster {
+    gap: 2px;
+  }
+  .hud-meter-head {
+    font-size: 9.5px;
+  }
+  .hud-meter-ready {
+    font-size: 9px;
+  }
+  .hud-meter-track {
+    height: 6px;
+  }
+
+  .ui-touch-stick-zone {
+    left: max(8px, var(--safe-left));
+    bottom: max(6px, var(--safe-bottom));
+  }
+  .ui-touch-stick-base {
+    width: 90px;
+    height: 90px;
+  }
+  .ui-touch-stick-knob {
+    width: 40px;
+    height: 40px;
+  }
+  .ui-touch-pad {
+    right: max(8px, var(--safe-right));
+    bottom: max(6px, var(--safe-bottom));
+    grid-template-columns: repeat(3, 52px);
+    grid-template-rows: repeat(3, 44px);
+    gap: 4px;
+  }
+  .ui-touch-btn {
+    font-size: 11.5px;
+    border-radius: 9px;
+  }
+
+  /* Pause, Result, Loading & Modals */
+  .ui-pause-overlay {
+    padding:
+      max(6px, var(--safe-top))
+      max(12px, var(--safe-right))
+      max(6px, var(--safe-bottom))
+      max(12px, var(--safe-left));
+  }
+  .ui-pause-card {
+    width: min(560px, 100%);
+    max-height: calc(var(--app-vv-height, 100dvh) - 12px - var(--safe-top) - var(--safe-bottom));
+    padding: 10px 14px;
+  }
+  .ui-pause-card .ui-kicker {
+    font-size: 9.5px;
+  }
+  .ui-pause-title {
+    margin: 2px 0 3px;
+    font-size: 17px;
+  }
+  .ui-pause-input-summary {
+    margin-bottom: 7px;
+    font-size: 10.5px;
+  }
+  .ui-pause-actions {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .ui-pause-actions .ui-btn {
+    min-height: 36px;
+    padding: 6px 8px;
+    font-size: 11.5px;
+  }
+  .ui-pause-hint {
+    margin-top: 6px;
+    font-size: 10px;
+  }
+
+  .ui-screen-result {
+    padding:
+      max(4px, var(--safe-top))
+      max(12px, var(--safe-right))
+      max(4px, var(--safe-bottom))
+      max(12px, var(--safe-left));
+  }
+  .ui-result-panel {
+    padding: 7px 12px;
+    gap: 5px;
+  }
+  .ui-result-header .ui-kicker {
+    font-size: 9px;
+  }
+  .ui-result-headline {
+    font-size: 16px;
+    margin: 1px 0 1px;
+  }
+  .ui-result-score {
+    font-size: 16px;
+  }
+  .ui-result-grid {
+    gap: 6px;
+  }
+  .ui-result-player {
+    padding: 5px 8px;
+  }
+  .ui-result-player-head {
+    margin-bottom: 2px;
+  }
+  .ui-result-player h3 {
+    font-size: 13px;
+  }
+  .ui-result-role {
+    font-size: 9.5px;
+  }
+  .ui-result-metrics {
+    gap: 4px;
+    margin-top: 4px;
+  }
+  .ui-metric {
+    padding: 3px 5px;
+  }
+  .ui-metric-label {
+    font-size: 9px;
+  }
+  .ui-metric strong {
+    font-size: 12px;
+  }
+  .ui-round-history {
+    gap: 2px;
+  }
+  .ui-round-row {
+    padding: 3px 8px;
+    gap: 6px;
+    font-size: 10.5px;
+  }
+  .ui-result-actions {
+    gap: 6px;
+    padding-top: 1px;
+  }
+  .ui-result-actions .ui-btn-lg {
+    min-height: 34px;
+    padding: 4px 12px;
+    font-size: 11.5px;
+  }
+
+  .ui-loading-card {
+    padding: 16px 20px;
+  }
+  .ui-loading-title {
+    margin: 4px 0 10px;
+    font-size: 17px;
+  }
+  .ui-loading-tip {
+    margin-top: 10px;
+    font-size: 11.5px;
+  }
+
+  .ui-modal-backdrop {
+    padding:
+      max(5px, var(--safe-top))
+      max(10px, var(--safe-right))
+      max(5px, var(--safe-bottom))
+      max(10px, var(--safe-left));
+  }
+  .ui-modal-dialog {
+    max-height: calc(var(--app-vv-height, 100dvh) - 10px - var(--safe-top) - var(--safe-bottom));
+  }
+  .ui-modal-header {
+    padding: 7px 12px;
+  }
+  .ui-modal-header .ui-kicker {
+    display: none;
+  }
+  .ui-modal-title {
+    font-size: 14.5px;
+  }
+  .ui-modal-body {
+    padding: 8px 12px 10px;
+  }
+  .ui-settings-body {
+    gap: 7px;
+  }
+  .ui-setting-row {
+    padding: 6px 10px;
+    gap: 10px;
+  }
+  .ui-setting-label {
+    font-size: 13px;
+  }
+  .ui-setting-sub {
+    margin-top: 1px;
+    font-size: 10.5px;
+  }
+  .ui-seg-btn {
+    padding: 5px 10px;
+    font-size: 12px;
+  }
+  .ui-modal-tabs {
+    gap: 5px;
+    margin-bottom: 8px;
+    padding-bottom: 6px;
+  }
+  .ui-tab-btn {
+    padding: 5px 10px;
+    font-size: 11.5px;
+  }
+  .ui-portrait-card {
+    padding: 14px 18px;
+    gap: 6px;
+  }
+  .ui-portrait-icon {
+    width: 44px;
+    height: 44px;
+  }
+  .ui-portrait-title {
+    font-size: 16px;
+  }
+  .ui-portrait-desc {
+    font-size: 11.5px;
   }
 }
 
@@ -3479,6 +4189,91 @@
   .ui-touch-stick-knob {
     width: 40px;
     height: 40px;
+  }
+}
+
+/* --------------------------------------------------------------------------
+ * Mobile GPU Optimization: Disable backdrop-filter blur over WebGL canvas
+ * on touch devices & mobile viewports, increasing background opacity to preserve contrast.
+ * -------------------------------------------------------------------------- */
+
+.ui-root.is-touch-device .ui-topbar,
+.ui-root.is-touch-device .ui-dossier,
+.ui-root.is-touch-device .ui-stage-plate,
+.ui-root.is-touch-device .ui-select-dock,
+.ui-root.is-touch-device .ui-pause-overlay,
+.ui-root.is-touch-device .ui-screen-result,
+.ui-root.is-touch-device .ui-modal-backdrop,
+.ui-root.is-touch-device .ui-portrait-overlay {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.ui-root.is-touch-device .ui-topbar {
+  background: linear-gradient(180deg, rgba(8, 11, 16, 0.98) 0%, rgba(11, 14, 20, 0.94) 100%);
+}
+.ui-root.is-touch-device .ui-dossier {
+  background: rgba(11, 14, 20, 0.9);
+}
+.ui-root.is-touch-device .ui-stage-plate {
+  background: rgba(10, 14, 22, 0.9);
+}
+.ui-root.is-touch-device .ui-select-dock {
+  background: linear-gradient(180deg, rgba(11, 14, 20, 0.92) 0%, rgba(8, 10, 15, 0.97) 100%);
+}
+.ui-root.is-touch-device .ui-pause-overlay {
+  background: rgba(6, 9, 14, 0.88);
+}
+.ui-root.is-touch-device .ui-screen-result {
+  background:
+    radial-gradient(circle at 50% 25%, rgba(255, 122, 26, 0.14) 0%, transparent 55%),
+    rgba(8, 11, 16, 0.96);
+}
+.ui-root.is-touch-device .ui-modal-backdrop {
+  background: rgba(5, 8, 13, 0.9);
+}
+.ui-root.is-touch-device .ui-portrait-overlay {
+  background: rgba(7, 10, 16, 0.98);
+}
+
+@media (max-width: 900px), (max-height: 520px) and (orientation: landscape) {
+  .ui-topbar,
+  .ui-dossier,
+  .ui-stage-plate,
+  .ui-select-dock,
+  .ui-pause-overlay,
+  .ui-screen-result,
+  .ui-modal-backdrop,
+  .ui-portrait-overlay {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .ui-topbar {
+    background: linear-gradient(180deg, rgba(8, 11, 16, 0.98) 0%, rgba(11, 14, 20, 0.94) 100%);
+  }
+  .ui-dossier {
+    background: rgba(11, 14, 20, 0.9);
+  }
+  .ui-stage-plate {
+    background: rgba(10, 14, 22, 0.9);
+  }
+  .ui-select-dock {
+    background: linear-gradient(180deg, rgba(11, 14, 20, 0.92) 0%, rgba(8, 10, 15, 0.97) 100%);
+  }
+  .ui-pause-overlay {
+    background: rgba(6, 9, 14, 0.88);
+  }
+  .ui-screen-result {
+    background:
+      radial-gradient(circle at 50% 25%, rgba(255, 122, 26, 0.14) 0%, transparent 55%),
+      rgba(8, 11, 16, 0.96);
+  }
+  .ui-modal-backdrop {
+    background: rgba(5, 8, 13, 0.9);
+  }
+  .ui-portrait-overlay {
+    background: rgba(7, 10, 16, 0.98);
   }
 }
 

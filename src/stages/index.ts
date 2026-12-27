@@ -31,6 +31,7 @@ import {
   ResourceTracker,
   collectMaterialTextures,
   disposeSceneObjects,
+  releaseSceneGpuResources,
 } from './common/resources';
 import { BrowserTextureSource } from './common/textures';
 import type {
@@ -152,28 +153,47 @@ export async function createStageSceneWith(
     cleanupOnAbortOrError();
     throw err;
   } finally {
-    disposeSceneObjects(build.envScene);
+    // 保留 envScene 圖（context 恢復後要重烘），只釋放這次烘焙上傳的 GPU 幾何／材質程式。
+    releaseSceneGpuResources(build.envScene);
   }
 
   if (ctx.signal?.aborted) {
-    baked.dispose();
-    baked.texture.dispose();
+    releaseBakedEnv(baked);
+    disposeSceneObjects(build.envScene);
     build.tracker.disposeAll();
     build.root.removeFromParent();
     throw createAbortError(ctx.signal);
   }
 
-  build.tracker.track({
-    dispose(): void {
-      baked.dispose();
-    },
-  });
-  build.tracker.track(baked.texture);
+  let current: BakedEnvHandle | null = baked;
+  let disposed = false;
 
   return {
     stageId: id,
     root: build.root,
-    envMap: baked.texture,
+    get envMap(): Texture | null {
+      return current?.texture ?? null;
+    },
+    rebuildEnvironment(renderer: WebGLRenderer): Texture | null {
+      if (disposed) return null;
+      let next: BakedEnvHandle;
+      try {
+        next = bakeEnv(renderer, build.envScene);
+      } catch {
+        // 烘焙失敗（例：context 又遺失）：保留舊貼圖，不丟錯。
+        return current?.texture ?? null;
+      } finally {
+        releaseSceneGpuResources(build.envScene);
+      }
+      const previous = current;
+      current = next;
+      // 新貼圖成功後才釋放舊的 renderTarget 與貼圖；同一物件（假 bakeEnv）不可自我釋放。
+      if (previous && previous !== next) {
+        if (previous.texture !== next.texture) releaseBakedEnv(previous);
+        else previous.dispose();
+      }
+      return next.texture;
+    },
     background: build.background,
     fog: build.fog,
     exposure: build.exposure,
@@ -184,10 +204,21 @@ export async function createStageSceneWith(
       build.onCombatEvent?.(event);
     },
     dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      if (current) releaseBakedEnv(current);
+      current = null;
+      disposeSceneObjects(build.envScene);
       build.tracker.disposeAll();
       build.root.removeFromParent();
     },
   };
+}
+
+/** 釋放 PMREM renderTarget 與其貼圖（各一次）。 */
+function releaseBakedEnv(handle: BakedEnvHandle): void {
+  handle.dispose();
+  handle.texture.dispose();
 }
 
 /**

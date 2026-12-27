@@ -264,9 +264,16 @@ describe('ui/touchModel', () => {
 });
 
 describe('行動前端邊界與樣式回歸保護', () => {
-  it('index.html 啟用 viewport-fit=cover、100dvh 與行動防誤觸樣式', () => {
+  it('index.html 啟用防縮放 viewport meta、visualViewport 變數、100dvh 與行動防誤觸樣式', () => {
     const html = readFileSync(path.join(ROOT, 'index.html'), 'utf8');
     expect(html).toContain('viewport-fit=cover');
+    expect(html).toContain('minimum-scale=1');
+    expect(html).toContain('maximum-scale=1');
+    expect(html).toContain('user-scalable=no');
+    expect(html).toContain('--app-vv-width');
+    expect(html).toContain('--app-vv-height');
+    expect(html).toContain('--app-vv-left');
+    expect(html).toContain('--app-vv-top');
     expect(html).toContain('100dvh');
     expect(html).toContain('overscroll-behavior: none');
     expect(html).toContain('-webkit-touch-callout: none');
@@ -274,11 +281,41 @@ describe('行動前端邊界與樣式回歸保護', () => {
     expect(html).toContain('safe-area-inset');
   });
 
-  it('ui.css 不得隱藏 .ui-showroom-window，且支援 safe-area-inset', () => {
+  it('ui.css 不得隱藏 .ui-showroom-window、對戰套用 touch-action: none、保留選單捲動、支援 360px 斷點並停用行動模糊', () => {
     const css = readFileSync(path.join(ROOT, 'src/styles/ui.css'), 'utf8');
     expect(css).not.toMatch(/\.ui-showroom-window\s*\{[^}]*display\s*:\s*none/i);
     expect(css).toContain('safe-area-inset-left');
     expect(css).toContain('safe-area-inset-bottom');
+    expect(css).toMatch(/\.ui-screen-battle\s*\{[^}]*touch-action\s*:\s*none/s);
+    expect(css).toMatch(/\.ui-touch-overlay\s*\{[^}]*touch-action\s*:\s*none/s);
+    expect(css).toMatch(/\.ui-modal-body\s*\{[^}]*touch-action\s*:\s*pan-y/s);
+    expect(css).toMatch(/\.ui-dossier\s*\{[^}]*touch-action\s*:\s*pan-y/s);
+    expect(css).toMatch(/@media\s*\(max-height:\s*360px\)\s*and\s*\(orientation:\s*landscape\)/);
+    expect(css).toContain('.ui-root.is-touch-device .ui-topbar');
+    expect(css).toContain('.ui-root.is-touch-device .ui-pause-overlay');
+    expect(css).toContain('.ui-root.is-touch-device .ui-modal-backdrop');
+    // 標準寫法必須先寫 -webkit-backdrop-filter 再寫 backdrop-filter，避免 LightningCSS 壓縮時移除標準屬性
+    expect(css).toMatch(/-webkit-backdrop-filter:\s*none;\s*backdrop-filter:\s*none;/);
+  });
+
+  it('D2/D3/D4 版面回歸保護：結算畫面不向上裁切、選場地操作列不透明獨立分區、直向場地卡自然高度不攔腰截斷', () => {
+    const css = readFileSync(path.join(ROOT, 'src/styles/ui.css'), 'utf8');
+    const menuSrc = readFileSync(path.join(ROOT, 'src/ui/screens/menuScreens.ts'), 'utf8');
+
+    // D2: 結算畫面（flex column + overflow-y: auto）必須用 justify-content: flex-start + 面板 margin-block: auto
+    expect(css).toMatch(/\.ui-screen-result\s*\{[^}]*justify-content:\s*flex-start/s);
+    expect(css).not.toMatch(/\.ui-screen-result\s*\{[^}]*justify-content:\s*center/s);
+    expect(css).toMatch(/\.ui-result-panel\s*\{[^}]*margin-block:\s*auto/s);
+
+    // D3: 選場地詳情文字置於 .ui-stage-detail-body 獨立捲動，操作列獨立置底且為實色不透字
+    expect(menuSrc).toContain('ui-stage-detail-body');
+    expect(css).toMatch(/\.ui-stage-detail-body\s*\{[^}]*overflow-y:\s*auto/s);
+    expect(css).toMatch(/\.ui-stage-actions\s*\{[^}]*background:\s*#0c1017/s);
+    expect(css).not.toMatch(/\.ui-stage-actions\s*\{[^}]*linear-gradient\([^)]*rgba\([^)]*,\s*0\)/s);
+
+    // D4: 直向（max-width: 900px）場地布局以 auto 高度讓 2×2 卡片完整顯示且 banner 不壓縮
+    expect(css).toMatch(/\.ui-stage-banner\s*\{[^}]*flex-shrink:\s*0/s);
+    expect(css).toMatch(/@media\s*\(max-width:\s*900px\)\s*\{[\s\S]*?\.ui-stage-layout\s*\{[^}]*grid-template-rows:\s*auto\s+minmax\(/);
   });
 
   it('src/ui/ 不直接匯入 render / audio / game / input 執行期實作，且不含僅限桌機字樣', () => {

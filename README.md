@@ -17,7 +17,8 @@
 - **紮實 60 Hz 格鬥系統與手感回饋**：決定性 60 Hz 核心戰鬥引擎，涵蓋輕重連段、衝刺閃避、跳躍、正面防禦與防禦耐久／破防、命中頓幀（Hitstop）、反擊加成、浮空與倒地起身無敵保護、彈牆邊界衝擊、物件池打擊粒子特效與 Web Audio 程序化合成音效（無過度血腥斷肢表現）。
 - **完整三戰兩勝（BO3）對戰閉環**：標題與系統設定 → 模式選擇（PvE 基礎 AI／PvE 進階 AI／Local PvP）→ 4 職業 3D 展示台即時預覽與試演招式 → 4 張寫實主題場地選擇 → BO3 回合對戰、KO 慢動作（0.3×）結算 → 再戰一場／重新選角／更換場地／返回標題。
 - **PvE AI 與 Local PvP 同機雙人**：支援基礎／進階 PvE AI（距離控管、格擋、閃避、職業技與資源意識），以及 Local PvP 單鍵盤雙人左右分區與瀏覽器標準 Gamepad API；主選單、選角與暫停選單皆可隨時檢視內建操作教學（涵蓋鍵盤、手把與行動觸控）與完整出招表。
-- **行動裝置（手機／平板）多點觸控與介面適配**：提供橫向多點觸控 360° 虛擬類比搖桿與 9 個戰鬥按鍵（獨立 `pointerId` 多指追蹤與中斷防卡鍵）、直向橫屏引導、`viewport-fit=cover` 安全區留白與防誤觸縮放、行動版完整 3D 選角展示台、精簡實戰 HUD、行動預設低負載 3D 畫質（DPR 上限 1.25、陰影貼圖 512）與寬／窄螢幕構圖適配，以及 iOS Safari Web Audio 解鎖與 WebGL context 遺失／恢復保護。
+- **行動裝置（手機／平板）多點觸控、防縮放與介面適配**：提供橫向多點觸控 360° 虛擬類比搖桿與 9 個戰鬥按鍵（獨立 `pointerId` 多指追蹤與中斷防卡鍵）、直向橫屏引導、`viewport-fit=cover` 安全區留白、防雙指捏合／雙擊縮放（`zoomGuard`＋`visualViewport` 同步與旋轉復原對齊）、超矮橫屏（`780×320`，模擬 iOS Chrome／Safari 網址列與工具列高度）緊湊版面與開局觸控安全構圖（右側對手不被 9 鍵遮擋）、行動版完整 3D 選角展示台、精簡實戰 HUD、行動預設低負載 3D 畫質（DPR 上限 `1.0`、陰影貼圖 `512`），以及 iOS Safari Web Audio 解鎖與 WebGL context 遺失／恢復後場地環境貼圖重建及舊世代 GL handle 防護。
+- **跨模組行動與筆電效能最佳化**：場地遮擋物改採常態不透明＋按需透明與 shader 預熱（消除常駐 overdraw）及包圍球／包圍盒粗篩；移除每幀全場景 `updateMatrixWorld(true)`；行動 `low` 畫質封頂 DPR `1.0`、停載 normal 貼圖並精簡次要動態光與粒子；行動端停用疊在 WebGL 上方的 `backdrop-filter`；HUD／觸控 DOM 變更快取與角色動畫熱路徑零配置；Vite 拆出獨立 `three` chunk 改善快取與主套件載入。
 - **完全離線與合法 CC0／開源授權**：所有 3D 人形 GLB 骨架、動畫庫與 1K PBR 貼圖皆採 CC0 1.0 並離線打包於 `public/assets/`，GLB 皆為未壓縮標準 glTF、執行期不需 WebAssembly 解碼器（相容網頁預覽的 Content-Security-Policy），詳見 [`LICENSES.md`](LICENSES.md)。
 
 ### 4 位職業角色與 4 張寫實主題場地
@@ -107,13 +108,13 @@ Fork 後要自行部署：到儲存庫 **Settings → Pages**，把 **Source** �
 | **必殺技**（氣量 100%） | `必殺` | 右側中排・終結 | 氣條達 100% 滿氣時按鍵發光，點擊發動必殺技 |
 | **暫停／選單** | `暫停鈕` | 頂部中央計時下方 | 點擊暫停並開啟出招表、設定或重新選角（按住搖桿時另一指亦可直接點擊） |
 
-- **多點觸控與防卡鍵保護**：每個觸控點皆以獨立 `pointerId` 追蹤，左手持續推動搖桿時右手可同時按住或連點多個戰鬥鍵；發生 `pointercancel`、`lostpointercapture`、視窗失焦（`blur`）、切頁、暫停、轉直向或 WebGL context 遺失時會立即清空輸入防止卡鍵。頁面亦套用 `viewport-fit=cover`、`env(safe-area-inset-*)` 安全區留白與防雙擊／捏合縮放設定。
+- **多點觸控、防縮放與超矮橫屏適配**：每個觸控點皆以獨立 `pointerId` 追蹤，左手持續推動搖桿時右手可同時按住或連點多個戰鬥鍵；發生 `pointercancel`、`lostpointercapture`、視窗失焦（`blur`）、切頁、暫停、轉直向或 WebGL context 遺失時會立即清空輸入防止卡鍵。頁面套用 `viewport-fit=cover`、`env(safe-area-inset-*)` 安全區留白、防雙擊／捏合縮放（`minimum-scale=1, maximum-scale=1, user-scalable=no` 與 `zoomGuard` 攔截 `gesture*`／雙指觸控、放行單指捲動）及 `visualViewport`／旋轉復原同步；於 `780×320` 等超矮橫屏自動切換緊湊斷點（`max-height: 360px`），並啟用開局觸控安全構圖避免右側對手被 9 鍵遮擋。
 - **系統設定觸控開關與行動預設畫質**：
   - 於標題畫面或暫停選單開啟「**系統設定**」，可調整「**行動觸控介面**」：
     - **自動**（預設）：自動偵測觸控裝置（手機／平板啟用，桌機隱藏）。
     - **開啟**：於對戰中一律顯示左側虛擬搖桿與右側 9 鍵。
     - **關閉**：隱藏觸控覆層，僅使用鍵盤或遊戲手把。
-  - 行動裝置在未儲存自訂畫質前預設啟用「**低**」畫質（DPR 上限 `1.25`、陰影貼圖 `512`、關閉 MSAA），並可隨時於「系統設定」調整（下一場戰鬥載入時生效）。
+  - 行動裝置在未儲存自訂畫質前預設啟用「**低**」畫質（DPR 上限 `1.0`、陰影貼圖 `512`、關閉 MSAA、不下載 normal 貼圖並停用行動端 `backdrop-filter`），並可隨時於「系統設定」調整（下一場戰鬥載入時生效）。
   - 內建「**操作教學與出招表**」亦新增「**行動觸控操作**」分頁可隨時查閱。
 
 ### 鍵盤與手把按鍵對照表
@@ -151,9 +152,9 @@ Fork 後要自行部署：到儲存庫 **Settings → Pages**，把 **Source** �
 | `npm run test:watch` | 以監視模式執行 Vitest |
 | `npm run build` | 型別檢查並輸出正式離線建置產物至 `dist/` |
 | `npm run e2e:quick` | 對 `dist/` 執行桌機 Playwright 無頭 Chromium 快速端對端冒煙驗收（需先執行 `npm run build`） |
-| `npm run e2e` | 對 `dist/` 執行桌機完整端對端瀏覽器驗收（涵蓋 4 角色預覽、4 場地切換、PvE 基礎／進階與 Local PvP BO3、KO 慢動作、暫停教學、雙人分區與虛擬手把、預設不顯示觸控覆層、60 FPS 與 GPU 洩漏迴圈，產出 `e2e/artifacts/report.json` 與截圖） |
+| `npm run e2e` | 對 `dist/` 執行桌機完整端對端瀏覽器驗收（涵蓋 `dist/assets/three-*.js` 獨立 chunk 檢查、4 角色預覽、4 場地切換、PvE 基礎／進階與 Local PvP BO3、KO 慢動作、暫停教學、雙人分區與虛擬手把、預設不顯示觸控覆層、60 FPS 與重複開戰 GPU 零洩漏迴圈，產出 `e2e/artifacts/report.json` 與截圖） |
 | `npm run e2e:mobile:quick` | 對 `dist/` 執行行動裝置快速端對端驗收（略過完整 BO3 對戰，需先執行 `npm run build`） |
-| `npm run e2e:mobile` | 對 `dist/` 執行完整行動裝置端對端驗收（`e2e/mobile.mjs`，以 CDP 真實多點觸控驗證 iPhone 13 橫向含 BO3、iPhone 13 直向橫屏引導、iPad Air 1180×820 與 Android 平板 1024×768，套用預覽 CSP 與代理 429 模擬，產出 `e2e/artifacts/mobile/report.json` 與截圖） |
+| `npm run e2e:mobile` | 對 `dist/` 執行完整行動裝置端對端驗收（`e2e/mobile.mjs`，以 CDP 真實多點觸控驗證 iPhone 13 橫向 `844×390` 含 BO3、超矮橫屏 `780×320`、iPhone 直向 `390×844`、iPad Air `1180×820` 與 Android 平板 `1024×768`；涵蓋行動 `low` DPR `1.0`／陰影 `512`／零 normal 貼圖、防捏合／雙擊縮放、旋轉與網址列伸縮對齊、開局構圖不遮擋、零 `backdrop-filter`、WebGL context 恢復零 `INVALID_OPERATION`、各場地效能與預覽 CSP／429 模擬，另支援 `--engine=webkit` 選配引擎，產出 `e2e/artifacts/mobile/report.json` 與截圖） |
 | `npm run e2e:all` | 依序執行桌機完整驗收（`npm run e2e`）與行動裝置完整驗收（`npm run e2e:mobile`） |
 
 ### E2E 進階參數與環境變數
@@ -162,9 +163,12 @@ Fork 後要自行部署：到儲存庫 **Settings → Pages**，把 **Source** �
 # 完整建置並執行桌機與行動端對端驗收
 npm run build && npm run e2e:all
 
-# 僅執行行動裝置完整驗收，或只跑指定裝置（landscape / portrait / tablet / tablet-android）
+# 僅執行行動裝置完整驗收，或只跑指定裝置（landscape / short / portrait / tablet / tablet-android）
 npm run e2e:mobile
-npm run e2e:mobile -- --only=landscape,portrait
+npm run e2e:mobile -- --only=landscape,short,portrait
+
+# 以選配 WebKit 引擎執行行動裝置端對端驗收（主機需安裝 WebKit 系統依賴）
+npm run e2e:mobile -- --engine=webkit --only=landscape,short,portrait
 
 # 以可視瀏覽器視窗觀察執行過程
 npm run e2e -- --headed
@@ -228,7 +232,9 @@ E2E_MOBILE_PORT=4321 npm run e2e:mobile:quick
 | 5 | 整合驗收、手感效能調校與測試 | Playwright 端對端驗收、手感與 AI 調校、效能與 GPU 洩漏檢查、授權稽核 |
 | 6 | 發布 GitHub 公開儲存庫、更新 README 與部署 | 初版 README、GitHub Pages 自動部署與桌機線上驗收 |
 | 7 | 行動裝置觸控輸入、介面與渲染音效適配 | 多點觸控輸入與 P1 合併、橫向搖桿與 9 鍵、直向引導、行動版 3D 展示台與精簡 HUD、行動低負載畫質與比例適配、iOS 音效解鎖與 WebGL 防護 |
-| 8 | 行動版 E2E 驗收、README 更新與 GitHub Pages 重部署 | Playwright 行動（手機橫／直、平板）與桌機回歸 E2E 驗收、本 README 與驗收報告更新、GitHub Pages 重部署與線上實測 |
+| 8 | 行動版 E2E 驗收、README 更新與 GitHub Pages 重部署 | Playwright 行動（手機橫／直、平板）與桌機回歸 E2E 驗收、README 與驗收報告更新、GitHub Pages 重部署與線上實測 |
+| 9 | 行動畫面跑版修正與全專案效能最佳化 | iOS 防捏合縮放與 `visualViewport`／旋轉同步、`780×320` 超矮橫屏緊湊斷點、開局觸控安全構圖、context 恢復場地環境貼圖重建、跨模組效能最佳化（按需透明遮擋、DPR 1.0、low 停載 normal、停用行動 `backdrop-filter`、DOM 快取與獨立 `three` chunk） |
+| 10 | 實機導向試玩除錯、自動化回歸與 GitHub 重部署 | Chromium＋WebKit 多視口實機導向試玩與 D1–D4 根因修正（GL handle 世代守門、結算頂部防裁切、選場地操作列獨立不透字、直向場地卡自適應）、擴充桌機／行動 E2E 與單元回歸、更新本 README 與驗收報告、推送並重部署 GitHub Pages 線上雙端實測 |
 
 ## 授權聲明
 

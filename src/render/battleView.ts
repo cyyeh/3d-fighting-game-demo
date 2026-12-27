@@ -1,21 +1,27 @@
 /**
  * 戰鬥畫面：把 60 Hz 狀態映到兩具骨架、場地、鏡頭、遮擋與 VFX。
  * 每幀順序見 src/game/PLAN.md §3。
+ *
+ * 熱路徑規則：每幀不配置姿態／旗標／RigPlayState（實例級暫存），不對整個場景 updateMatrixWorld(true)：
+ * 場地與遮擋扇區在建立時更新一次，每幀只更新兩具骨架（VFX 讀骨骼世界座標前），其餘交給 renderer.render 的自動更新。
  */
 
-import { PerspectiveCamera, Scene } from 'three';
+import { PerspectiveCamera, Scene, Vector3 } from 'three';
 import type { BattleFrame, BattleView, BattleViewOptions, CreateBattleView, FighterPose } from '../game/contracts';
 import type { CharacterRigInstanceExt } from '../assets/characters';
 import type { CombatEvent, DeepReadonly, FighterState, ImpactStrength, MatchState } from '../types/combat';
 import { createVfxSystem } from '../vfx/index';
-import { LOCK_CAMERA, createLockCamera } from './camera';
+import { LOCK_CAMERA, createLockCamera, framingProjection, touchFramingInsets } from './camera';
 import {
-  buildRigPlay,
-  buildVisualFlags,
+  buildRigPlayInto,
+  buildVisualFlagsInto,
+  createFighterPose,
+  createRigPlayScratch,
+  createVisualFlagState,
   decayHitFlash,
-  hitstopJitter,
-  interpolatePose,
-  poseFromSample,
+  hitstopJitterInto,
+  interpolatePoseInto,
+  poseFromSampleInto,
   type FighterViewSample,
 } from './fighterView';
 import { createOcclusionFader } from './occlusion';
@@ -30,8 +36,28 @@ function pulseStrength(strength: ImpactStrength): number {
   return 0.45;
 }
 
-function posesOf(state: DeepReadonly<MatchState>): [FighterPose, FighterPose] {
-  return [poseFromSample(asSample(state.fighters[0])), poseFromSample(asSample(state.fighters[1]))];
+/** 胸口高度（遮擋射線與構圖投影目標）。 */
+const CHEST_HEIGHT = 1.15;
+const projectScratch = new Vector3();
+
+/** 將世界座標投影到畫布 CSS 像素座標（原點左上；供驗收快照確認開局角色構圖）。 */
+export function projectPointToCss(
+  camera: PerspectiveCamera,
+  point: { readonly x: number; readonly y: number; readonly z: number },
+  width: number,
+  height: number,
+): { x: number; y: number; inFront: boolean } | null {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
+  camera.updateMatrixWorld();
+  projectScratch.set(point.x, point.y, point.z).project(camera);
+  if (!Number.isFinite(projectScratch.x) || !Number.isFinite(projectScratch.y) || !Number.isFinite(projectScratch.z)) {
+    return null;
+  }
+  return {
+    x: Math.round(((projectScratch.x + 1) * 0.5) * width * 10) / 10,
+    y: Math.round(((1 - projectScratch.y) * 0.5) * height * 10) / 10,
+    inFront: projectScratch.z >= -1 && projectScratch.z <= 1,
+  };
 }
 
 export const createBattleView: CreateBattleView = (options: BattleViewOptions): BattleView => {
@@ -39,6 +65,8 @@ export const createBattleView: CreateBattleView = (options: BattleViewOptions): 
   scene.add(options.stage.root);
   scene.add(options.rigs[0].root);
   scene.add(options.rigs[1].root);
+  // 靜態場地：建立時更新一次世界矩陣（遮擋包圍盒與第一幀射線用）；之後由 renderer.render 自動維持。
+  options.stage.root.updateMatrixWorld(true);
 
   const camera = new PerspectiveCamera(LOCK_CAMERA.fovDeg, Math.max(options.gameRenderer.aspect, 0.2), 0.1, 80);
   const vfx = createVfxSystem({ quality: options.quality });
@@ -48,12 +76,50 @@ export const createBattleView: CreateBattleView = (options: BattleViewOptions): 
   const flashes: [number, number] = [0, 0];
   let disposed = false;
 
+  // 每幀暫存（不得跨幀保存參照給外部）。
+  const current: [FighterPose, FighterPose] = [createFighterPose(), createFighterPose()];
+  const posed: [FighterPose, FighterPose] = [createFighterPose(), createFighterPose()];
+  const flagScratch = [createVisualFlagState(), createVisualFlagState()] as const;
+  const playScratch = [createRigPlayScratch(), createRigPlayScratch()] as const;
+  const chest = [
+    { x: 0, y: 0, z: 0 },
+    { x: 0, y: 0, z: 0 },
+  ];
+
+  // 觸控安全構圖：只動投影（setViewOffset）與鎖定鏡頭的取景寬高比。
+  let viewWidth = 0;
+  let viewHeight = 0;
+  let touchFraming = false;
+  let framingAspect = camera.aspect;
+
+  const applyProjection = (): void => {
+    const insets = touchFraming && viewWidth > 0 && viewHeight > 0 ? touchFramingInsets(viewWidth, viewHeight) : null;
+    if (insets) {
+      const projection = framingProjection(viewWidth, viewHeight, insets);
+      framingAspect = Math.max(projection.framingAspect, 0.2);
+      // setViewOffset 會把 aspect 設為 viewWidth / viewHeight（橫屏 > 1）並更新投影矩陣。
+      camera.setViewOffset(viewWidth, viewHeight, projection.offsetX, projection.offsetY, viewWidth, viewHeight);
+    } else {
+      framingAspect = camera.aspect;
+      if (camera.view?.enabled) camera.clearViewOffset();
+      else camera.updateProjectionMatrix();
+    }
+  };
+
+  const prewarm = (): void => {
+    const gl = options.gameRenderer.renderer;
+    if (!gl || options.gameRenderer.contextLost) return;
+    occlusion.prewarm(gl, camera, scene);
+  };
+
   options.gameRenderer.applyStage(scene, options.stage);
 
   const unsubscribe = options.gameRenderer.onResize((width, height, aspect) => {
     if (width < 1 || height < 1) return;
+    viewWidth = width;
+    viewHeight = height;
     camera.aspect = Math.max(aspect, 0.2);
-    camera.updateProjectionMatrix();
+    applyProjection();
   });
 
   const placeCamera = (framing: {
@@ -69,14 +135,20 @@ export const createBattleView: CreateBattleView = (options: BattleViewOptions): 
     }
   };
 
+  const readPoses = (state: DeepReadonly<MatchState>): [FighterPose, FighterPose] => {
+    poseFromSampleInto(asSample(state.fighters[0]), current[0]);
+    poseFromSampleInto(asSample(state.fighters[1]), current[1]);
+    return current;
+  };
+
   const snap = (state: DeepReadonly<MatchState>): void => {
-    const [p0, p1] = posesOf(state);
-    lock.reset(p0, p1, camera.aspect);
+    const [p0, p1] = readPoses(state);
+    lock.reset(p0, p1, framingAspect);
     const framing = lock.update({
       p0,
       p1,
       dt: 0,
-      aspect: camera.aspect,
+      aspect: framingAspect,
       tick: state.tick,
       timeScale: state.timeScale,
       phase: state.phase,
@@ -107,11 +179,19 @@ export const createBattleView: CreateBattleView = (options: BattleViewOptions): 
     const opponent = state.fighters[slot === 0 ? 1 : 0];
     rig.root.position.set(pose.x, pose.y, pose.z);
     rig.root.rotation.y = pose.yaw;
-    rig.setVisualFlags(buildVisualFlags(fighter, opponent.zones, flashes[slot]));
-    rig.playState(buildRigPlay(fighter, state.timeScale), dt);
+    rig.setVisualFlags(buildVisualFlagsInto(fighter, opponent.zones, flashes[slot], flagScratch[slot]));
+    rig.playState(buildRigPlayInto(fighter, state.timeScale, playScratch[slot]), dt);
+  };
+
+  const present = (slot: 0 | 1, frame: BattleFrame): FighterPose => {
+    const fighter = frame.state.fighters[slot];
+    const out = posed[slot];
+    interpolatePoseInto(frame.prevPoses[slot], current[slot], frame.alpha, out);
+    return hitstopJitterInto(out, frame.state.tick, fighter.hitstop.isDefender, fighter.hitstop.remainingFrames > 0, out);
   };
 
   snap(options.initialState);
+  prewarm();
 
   return {
     scene,
@@ -122,46 +202,51 @@ export const createBattleView: CreateBattleView = (options: BattleViewOptions): 
     update(frame: BattleFrame) {
       if (disposed) return;
       const state = frame.state;
-      const current = posesOf(state);
+      readPoses(state);
       flashes[0] = decayHitFlash(flashes[0], frame.dt);
       flashes[1] = decayHitFlash(flashes[1], frame.dt);
       lock.consumeEvents(frame.events, current);
-      for (const event of frame.events) dispatch(event, state);
+      for (let i = 0; i < frame.events.length; i += 1) dispatch(frame.events[i]!, state);
 
-      const present = (slot: 0 | 1): FighterPose => {
-        const interpolated = interpolatePose(frame.prevPoses[slot], current[slot], frame.alpha);
-        const fighter = state.fighters[slot];
-        return hitstopJitter(
-          interpolated,
-          state.tick,
-          fighter.hitstop.isDefender,
-          fighter.hitstop.remainingFrames > 0,
-        );
-      };
-      const posed: [FighterPose, FighterPose] = [present(0), present(1)];
+      present(0, frame);
+      present(1, frame);
       applyFighter(0, state, posed[0], frame.dt);
       applyFighter(1, state, posed[1], frame.dt);
 
-      scene.updateMatrixWorld(true);
+      // 只更新兩具骨架的世界矩陣（VFX 讀骨骼／道具世界座標）；場地與 VFX 交給 render 的自動更新。
+      options.rigs[0].root.updateMatrixWorld(true);
+      options.rigs[1].root.updateMatrixWorld(true);
       options.stage.update(frame.scaledDt);
       vfx.update({ state, rigs: options.rigs, camera }, frame.scaledDt);
 
-      const smoke = state.fighters.some((fighter) => fighter.zones.some((zone) => zone.kind === 'smoke_screen'));
+      let smoke = false;
+      for (let f = 0; f < state.fighters.length && !smoke; f += 1) {
+        const zones = state.fighters[f]!.zones;
+        for (let z = 0; z < zones.length; z += 1) {
+          if (zones[z]!.kind === 'smoke_screen') {
+            smoke = true;
+            break;
+          }
+        }
+      }
 
       const framing = lock.update({
         p0: posed[0],
         p1: posed[1],
         dt: frame.dt,
-        aspect: camera.aspect,
+        aspect: framingAspect,
         tick: state.tick,
         timeScale: state.timeScale,
         phase: state.phase,
         smoke,
       });
-      const chest = [
-        { x: posed[0].x, y: posed[0].y + 1.15, z: posed[0].z },
-        { x: posed[1].x, y: posed[1].y + 1.15, z: posed[1].z },
-      ];
+      for (let slot = 0; slot < 2; slot += 1) {
+        const pose = posed[slot]!;
+        const point = chest[slot]!;
+        point.x = pose.x;
+        point.y = pose.y + CHEST_HEIGHT;
+        point.z = pose.z;
+      }
       occlusion.update(framing.position, chest, frame.dt);
       placeCamera(framing);
     },
@@ -175,6 +260,22 @@ export const createBattleView: CreateBattleView = (options: BattleViewOptions): 
       flashes[0] = 0;
       flashes[1] = 0;
       snap(state);
+    },
+    setTouchFraming(active) {
+      if (disposed) return;
+      const next = active === true;
+      if (next === touchFraming) return;
+      touchFraming = next;
+      applyProjection();
+    },
+    handleContextRestored() {
+      if (disposed || options.gameRenderer.contextLost) return;
+      const gl = options.gameRenderer.renderer;
+      if (gl) options.stage.rebuildEnvironment(gl);
+      options.gameRenderer.applyStage(scene, options.stage);
+      // context 重建後 GL program 全失效：遮擋材質回到不透明基準，再預熱一次透明版。
+      occlusion.restoreAll();
+      prewarm();
     },
     dispose() {
       if (disposed) return;

@@ -205,7 +205,7 @@ describe('空間規範與鏡頭淨空驗證（頂點＋三角形邊中點＋Inst
       build.tracker.disposeAll();
     });
 
-    it(`${id}：具備 8 個 45° cameraOccluder 扇區，皆啟用 transparent 且使用獨立材質實例`, () => {
+    it(`${id}：具備 8 個 45° cameraOccluder 扇區，常態不透明（Early-Z）且使用獨立材質實例`, () => {
       const build = buildStage(id, { quality: 'high', textures: new RecordingTextureSource() });
 
       const occluderGroups: Group[] = [];
@@ -244,11 +244,18 @@ describe('空間規範與鏡頭淨空驗證（頂點＋三角形邊中點＋Inst
         }
       });
 
-      // 驗證遮擋物扇區材質皆開啟 transparent、不與非遮擋物共用，也不與其他扇區共用
+      // 驗證遮擋物扇區材質常態不透明（transparent = false、depthWrite = true；只有本身半透明的玻璃／門／安全網例外），
+      // 淡出時才由整合層切換；且不與非遮擋物共用，也不與其他扇區共用
       for (let i = 0; i < sectorMaterials.length; i++) {
         const setI = sectorMaterials[i]!;
+        const opaque = [...setI].filter((mat) => !mat.transparent);
+        expect(opaque.length, `${id} sector ${i} 沒有不透明材質`).toBeGreaterThan(0);
         for (const mat of setI) {
-          expect(mat.transparent, `${id} sector ${i} 遮擋物材質未啟用 transparent`).toBe(true);
+          if (mat.transparent) {
+            expect(mat.opacity, `${id} sector ${i} 不透明材質被強制 transparent`).toBeLessThan(1);
+          } else {
+            expect(mat.depthWrite, `${id} sector ${i} 不透明材質未寫深度`).toBe(true);
+          }
           expect(nonOccluderMaterials.has(mat)).toBe(false);
           // 不可使用昂貴 transmission
           if (mat instanceof MeshPhysicalMaterial) {

@@ -137,8 +137,9 @@ export class RigFxController {
   }
 
   setFlags(partial: Partial<RigVisualFlags>): void {
-    for (const key of Object.keys(partial) as (keyof RigVisualFlags)[]) {
-      const v = partial[key];
+    // for…in 不像 Object.keys 每次配置陣列（整合層每幀呼叫）。
+    for (const key in partial) {
+      const v = partial[key as keyof RigVisualFlags];
       if (v === undefined) continue;
       (this.flags as unknown as Record<string, unknown>)[key] = v;
     }

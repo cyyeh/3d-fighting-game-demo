@@ -20,6 +20,7 @@ import type {
   ScreenModel,
   TouchUiBinding,
   UiIntent,
+  ViewportBox,
 } from '../game/contracts';
 import type { FighterId } from '../types/combat';
 import { button, clearElement, el } from './dom';
@@ -45,6 +46,7 @@ import {
   resolvePortraitPromptState,
   shouldShowTouchOverlay,
 } from './touchModel';
+import { installZoomGuard } from './zoomGuard';
 
 const INITIAL_SETTINGS: GameSettings = {
   masterVolume: 0.8,
@@ -271,12 +273,11 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
   };
 
   // ---------------------------------------------------------------------------
-  // 視窗鍵盤與方向事件
+  // 視窗鍵盤、方向與防縮放監聽
   // ---------------------------------------------------------------------------
 
-  const handleOrientationOrResize = (): void => {
+  const applyOrientationAndViewport = (nextPortrait: boolean, measureImmediate = false): void => {
     if (disposed) return;
-    const nextPortrait = readIsPortrait(portraitMedia);
     if (!nextPortrait && isPortrait) {
       // 切回橫向時自動重置選單略過旗標
       portraitDismissedForMenu = false;
@@ -284,8 +285,13 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
     isPortrait = nextPortrait;
     syncPortraitAndTouch();
     if (currentScreen?.id === 'character_select') {
+      if (measureImmediate) measureShowroomViewportNow();
       scheduleShowroomMeasure();
     }
+  };
+
+  const handlePortraitMediaChange = (): void => {
+    applyOrientationAndViewport(readIsPortrait(portraitMedia));
   };
 
   const handleWindowKeyDown = (event: KeyboardEvent): void => {
@@ -343,10 +349,9 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
 
   if (typeof window !== 'undefined') {
     window.addEventListener('keydown', handleWindowKeyDown);
-    window.addEventListener('resize', handleOrientationOrResize);
-    window.addEventListener('orientationchange', handleOrientationOrResize);
   }
-  portraitMedia?.addEventListener?.('change', handleOrientationOrResize);
+  portraitMedia?.addEventListener?.('change', handlePortraitMediaChange);
+  const removeZoomGuard = typeof document !== 'undefined' ? installZoomGuard(document) : null;
 
   const menuCtx = {
     emit,
@@ -499,6 +504,10 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
       }
       syncPortraitAndTouch();
     },
+    syncViewport(box: ViewportBox) {
+      if (disposed) return;
+      applyOrientationAndViewport(!box.landscape, true);
+    },
     showError(message: string) {
       if (disposed) return;
       modals.close();
@@ -524,12 +533,11 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
       if (disposed) return;
       disposed = true;
       detachShowroomObserver();
+      removeZoomGuard?.();
       if (typeof window !== 'undefined') {
         window.removeEventListener('keydown', handleWindowKeyDown);
-        window.removeEventListener('resize', handleOrientationOrResize);
-        window.removeEventListener('orientationchange', handleOrientationOrResize);
       }
-      portraitMedia?.removeEventListener?.('change', handleOrientationOrResize);
+      portraitMedia?.removeEventListener?.('change', handlePortraitMediaChange);
       if (toastTimer !== null) {
         clearTimeout(toastTimer);
         toastTimer = null;
@@ -593,3 +601,9 @@ export {
   shouldShowTouchOverlay,
   TOUCH_BUTTON_META,
 } from './touchModel';
+export {
+  installZoomGuard,
+  shouldPreventTouchZoom,
+  ZOOM_GUARD_GESTURE_EVENTS,
+  ZOOM_GUARD_TOUCH_EVENTS,
+} from './zoomGuard';

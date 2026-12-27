@@ -403,49 +403,54 @@ export function renderStageSelectScreen(
     const home = ROSTER[stage.homeFighter];
     detailPanel.append(
       el('div', {
-        className: 'ui-stage-detail-hero',
-        attrs: { style: `background: ${stageGradient(selectedId)}` },
-        children: [
-          el('span', { className: 'ui-badge', text: `代表職業：${home.name}（${home.role}）` }),
-          el('h3', { text: stage.name }),
-        ],
-      }),
-      el('p', { className: 'ui-stage-detail-desc', text: stage.description }),
-      el('div', {
-        className: 'ui-stage-specs',
+        className: 'ui-stage-detail-body',
         children: [
           el('div', {
-            className: 'ui-spec-item',
+            className: 'ui-stage-detail-hero',
+            attrs: { style: `background: ${stageGradient(selectedId)}` },
             children: [
-              el('span', { className: 'ui-spec-label', text: '競技場規格' }),
-              el('span', {
-                text: `半徑 ${ARENA_GEOMETRY.combatRadius}m 平坦圓形戰鬥區｜${stage.boundaryMarker}`,
+              el('span', { className: 'ui-badge', text: `代表職業：${home.name}（${home.role}）` }),
+              el('h3', { text: stage.name }),
+            ],
+          }),
+          el('p', { className: 'ui-stage-detail-desc', text: stage.description }),
+          el('div', {
+            className: 'ui-stage-specs',
+            children: [
+              el('div', {
+                className: 'ui-spec-item',
+                children: [
+                  el('span', { className: 'ui-spec-label', text: '競技場規格' }),
+                  el('span', {
+                    text: `半徑 ${ARENA_GEOMETRY.combatRadius}m 平坦圓形戰鬥區｜${stage.boundaryMarker}`,
+                  }),
+                ],
+              }),
+              el('div', {
+                className: 'ui-spec-item',
+                children: [
+                  el('span', { className: 'ui-spec-label', text: '地面材質' }),
+                  el('span', { text: stage.floor }),
+                ],
+              }),
+              el('div', {
+                className: 'ui-spec-item',
+                children: [
+                  el('span', { className: 'ui-spec-label', text: '光影氛圍' }),
+                  el('span', { text: stage.lighting.key.description }),
+                ],
               }),
             ],
           }),
           el('div', {
-            className: 'ui-spec-item',
+            className: 'ui-stage-chips-block',
             children: [
-              el('span', { className: 'ui-spec-label', text: '地面材質' }),
-              el('span', { text: stage.floor }),
+              el('div', { className: 'ui-spec-label', text: '環境動態細節' }),
+              el('div', {
+                className: 'ui-chip-list',
+                children: stage.dynamicDetails.map((d) => el('span', { className: 'ui-tag', text: d })),
+              }),
             ],
-          }),
-          el('div', {
-            className: 'ui-spec-item',
-            children: [
-              el('span', { className: 'ui-spec-label', text: '光影氛圍' }),
-              el('span', { text: stage.lighting.key.description }),
-            ],
-          }),
-        ],
-      }),
-      el('div', {
-        className: 'ui-stage-chips-block',
-        children: [
-          el('div', { className: 'ui-spec-label', text: '環境動態細節' }),
-          el('div', {
-            className: 'ui-chip-list',
-            children: stage.dynamicDetails.map((d) => el('span', { className: 'ui-tag', text: d })),
           }),
         ],
       }),

@@ -364,7 +364,7 @@ describe('生命週期：dispose 完整釋放與 AbortSignal 取消', () => {
     expect(disposedTextures.size).toBe(inner.uniquePaths.size);
   });
 
-  it('烘焙 envMap 後立即釋放暫存 envScene 的幾何與材質', async () => {
+  it('烘焙 envMap 後立即釋放 envScene 的 GPU 幾何與材質，但保留場景圖供 context 恢復重烘；dispose 後清空', async () => {
     let envSceneRef: Scene | null = null;
     const envGeoDisposed: boolean[] = [];
     const envMatDisposed: boolean[] = [];
@@ -394,11 +394,12 @@ describe('生命週期：dispose 完整釋放與 AbortSignal 取消', () => {
     );
 
     expect(envSceneRef).not.toBeNull();
-    expect(envSceneRef!.children).toHaveLength(0);
+    expect(envSceneRef!.children.length).toBeGreaterThan(0);
     expect(envGeoDisposed.length).toBeGreaterThan(0);
     expect(envMatDisposed.length).toBeGreaterThan(0);
 
     instance.dispose();
+    expect(envSceneRef!.children).toHaveLength(0);
   });
 });
 

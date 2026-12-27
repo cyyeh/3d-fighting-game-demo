@@ -10,7 +10,15 @@
 import type { TouchUiBinding } from '../../game/contracts';
 import type { InputButton, TouchControlsSnapshot } from '../../types/input';
 import { el } from '../dom';
-import { computeStickKnobOffset, getOrderedTouchButtons } from '../touchModel';
+import {
+  applyTouchOverlayCached,
+  createTouchOverlayWriteCache,
+  resetStickVisualCached,
+  setStickActiveCached,
+  setStickBasePositionCached,
+  type TouchOverlayDomTargets,
+} from '../domCache';
+import { getOrderedTouchButtons } from '../touchModel';
 
 export interface TouchControlsOverlayHandle {
   readonly element: HTMLElement;
@@ -54,44 +62,29 @@ export function createTouchControlsOverlay(): TouchControlsOverlayHandle {
 
   const buttonMap = new Map<InputButton, HTMLButtonElement>();
   const padButtons: HTMLButtonElement[] = [];
+  const domCache = createTouchOverlayWriteCache();
+  const domTargets: TouchOverlayDomTargets = {
+    stickBase,
+    stickKnob,
+    buttons: buttonMap,
+  };
 
   const resetStickVisual = (): void => {
     activeStickPointerId = null;
-    stickBase.classList.remove('is-active');
-    stickBase.style.left = '';
-    stickBase.style.top = '';
-    stickKnob.style.transform = 'translate3d(0px, 0px, 0)';
+    resetStickVisualCached(domTargets, domCache);
   };
 
   const applySnapshot = (snapshot: TouchControlsSnapshot | null, p1MeterFull: boolean): void => {
     lastMeterFull = p1MeterFull;
-    if (!snapshot || !snapshot.enabled) {
-      resetStickVisual();
-      for (const [, btnNode] of buttonMap) {
-        btnNode.classList.remove('is-held');
-        btnNode.setAttribute('aria-pressed', 'false');
-      }
-      const ultBtn = buttonMap.get('ultimate');
-      if (ultBtn) ultBtn.classList.toggle('is-ready', p1MeterFull);
-      return;
-    }
-
-    if (snapshot.stick.active) {
-      stickBase.classList.add('is-active');
-      const { dx, dy } = computeStickKnobOffset(snapshot.stick, stickTravelPx);
-      stickKnob.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)`;
-    } else {
-      resetStickVisual();
-    }
-
-    for (const [btn, btnNode] of buttonMap) {
-      const held = snapshot.held[btn] === true;
-      btnNode.classList.toggle('is-held', held);
-      btnNode.setAttribute('aria-pressed', String(held));
-    }
-    const ultBtn = buttonMap.get('ultimate');
-    if (ultBtn) {
-      ultBtn.classList.toggle('is-ready', p1MeterFull);
+    const stickReset = applyTouchOverlayCached(
+      domTargets,
+      domCache,
+      snapshot,
+      p1MeterFull,
+      stickTravelPx,
+    );
+    if (stickReset) {
+      activeStickPointerId = null;
     }
   };
 
@@ -163,10 +156,14 @@ export function createTouchControlsOverlay(): TouchControlsOverlayHandle {
 
     activeStickPointerId = event.pointerId;
     if (zoneRect.width > 0 && zoneRect.height > 0) {
-      stickBase.style.left = `${(event.clientX - zoneRect.left).toFixed(1)}px`;
-      stickBase.style.top = `${(event.clientY - zoneRect.top).toFixed(1)}px`;
+      setStickBasePositionCached(
+        stickBase,
+        domCache,
+        `${(event.clientX - zoneRect.left).toFixed(1)}px`,
+        `${(event.clientY - zoneRect.top).toFixed(1)}px`,
+      );
     }
-    stickBase.classList.add('is-active');
+    setStickActiveCached(stickBase, domCache, true);
     binding.controls.stickStart(event.pointerId, event.clientX, event.clientY, radiusPx);
     syncFromController();
   });
@@ -235,8 +232,10 @@ export function createTouchControlsOverlay(): TouchControlsOverlayHandle {
       }
     },
     setVisible(nextVisible) {
-      visible = nextVisible;
-      root.classList.toggle('is-hidden', !visible);
+      if (visible !== nextVisible) {
+        visible = nextVisible;
+        root.classList.toggle('is-hidden', !visible);
+      }
       if (!visible) {
         applySnapshot(null, lastMeterFull);
       } else if (binding) {

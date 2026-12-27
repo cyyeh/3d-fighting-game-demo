@@ -32,7 +32,12 @@ import {
   setStageRole,
   transformGeo,
 } from './common/geometry';
-import { configureDirectionalShadow, kelvinToColor } from './common/lighting';
+import {
+  buildsSecondaryLights,
+  configureDirectionalShadow,
+  coreAccentGainForQuality,
+  kelvinToColor,
+} from './common/lighting';
 import { MaterialLibrary, normalScaleVec } from './common/materials';
 import { OccluderSectorBuilder, sectorIndexForAngle } from './common/occluders';
 import { StageParticleEmitter, type ParticleOrigin } from './common/particles';
@@ -43,6 +48,7 @@ import {
   createPuddleRoughnessTexture,
   createSoftParticleTexture,
   createWarehouseSkyTexture,
+  loadStageNormal,
   loadStageTexture,
 } from './common/textures';
 
@@ -57,20 +63,20 @@ export function buildWarehouseStage(opts: StageBuildOptions): StageBuild {
 
   // --- 離線 CC0 PBR 貼圖 ---
   const concreteColor = loadStageTexture(opts.textures, tracker, 'shared/concrete_industrial/color.jpg', 'srgb');
-  const concreteNormal = loadStageTexture(opts.textures, tracker, 'shared/concrete_industrial/normal.jpg', 'linear');
+  const concreteNormal = loadStageNormal(opts.textures, tracker, 'shared/concrete_industrial/normal.jpg', opts.quality);
   const concreteRough = loadStageTexture(opts.textures, tracker, 'shared/concrete_industrial/roughness.jpg', 'linear');
 
   const rustColor = loadStageTexture(opts.textures, tracker, 'shared/rust_steel/color.jpg', 'srgb');
-  const rustNormal = loadStageTexture(opts.textures, tracker, 'shared/rust_steel/normal.jpg', 'linear');
+  const rustNormal = loadStageNormal(opts.textures, tracker, 'shared/rust_steel/normal.jpg', opts.quality);
   const rustRough = loadStageTexture(opts.textures, tracker, 'shared/rust_steel/roughness.jpg', 'linear');
   const rustMetal = loadStageTexture(opts.textures, tracker, 'shared/rust_steel/metalness.jpg', 'linear');
 
   const brickColor = loadStageTexture(opts.textures, tracker, 'warehouse/brick_wall/color.jpg', 'srgb');
-  const brickNormal = loadStageTexture(opts.textures, tracker, 'warehouse/brick_wall/normal.jpg', 'linear');
+  const brickNormal = loadStageNormal(opts.textures, tracker, 'warehouse/brick_wall/normal.jpg', opts.quality);
   const brickRough = loadStageTexture(opts.textures, tracker, 'warehouse/brick_wall/roughness.jpg', 'linear');
 
   const woodColor = loadStageTexture(opts.textures, tracker, 'warehouse/charred_wood/color.jpg', 'srgb');
-  const woodNormal = loadStageTexture(opts.textures, tracker, 'warehouse/charred_wood/normal.jpg', 'linear');
+  const woodNormal = loadStageNormal(opts.textures, tracker, 'warehouse/charred_wood/normal.jpg', opts.quality);
   const woodRough = loadStageTexture(opts.textures, tracker, 'warehouse/charred_wood/roughness.jpg', 'linear');
 
   // --- 程序化輔助貼圖 ---
@@ -613,24 +619,32 @@ export function buildWarehouseStage(opts: StageBuildOptions): StageBuild {
   configureDirectionalShadow(keyLight, opts.quality, 15);
   root.add(keyLight, keyLight.target);
 
-  const burnPitLight = new PointLight('#FF4500', 165, 24, 2);
+  // low 畫質：只保留陰影主光 + 燃燒槽火光（核心氛圍光，強度補償）；雙旋轉警示聚光省略（警示燈發光材質仍脈動）
+  const secondaryLights = buildsSecondaryLights(opts.quality);
+  const fireGain = coreAccentGainForQuality(opts.quality);
+
+  const burnPitLight = new PointLight('#FF4500', 165 * fireGain, 24, 2);
   burnPitLight.name = 'warehouse_burn_pit_light';
   burnPitLight.position.set(Math.cos(troughAngles[0]!) * 13.8, 1.45, Math.sin(troughAngles[0]!) * 13.8);
   root.add(burnPitLight);
 
-  const beacon1Angle = 1.5 * (Math.PI / 4);
-  const beaconRedSpot = new SpotLight('#FF1F00', 280, 32, Math.PI / 5.2, 0.65, 2);
-  beaconRedSpot.name = 'warehouse_warning_spot_red';
-  beaconRedSpot.position.set(Math.cos(beacon1Angle) * 14.7, 4.4, Math.sin(beacon1Angle) * 14.7);
-  beaconRedSpot.target.position.set(0, 0.5, 0);
-  root.add(beaconRedSpot, beaconRedSpot.target);
+  let beaconRedSpot: SpotLight | null = null;
+  let beaconAmberSpot: SpotLight | null = null;
+  if (secondaryLights) {
+    const beacon1Angle = 1.5 * (Math.PI / 4);
+    beaconRedSpot = new SpotLight('#FF1F00', 280, 32, Math.PI / 5.2, 0.65, 2);
+    beaconRedSpot.name = 'warehouse_warning_spot_red';
+    beaconRedSpot.position.set(Math.cos(beacon1Angle) * 14.7, 4.4, Math.sin(beacon1Angle) * 14.7);
+    beaconRedSpot.target.position.set(0, 0.5, 0);
+    root.add(beaconRedSpot, beaconRedSpot.target);
 
-  const beacon2Angle = 5.5 * (Math.PI / 4);
-  const beaconAmberSpot = new SpotLight('#FFB000', 260, 32, Math.PI / 5.2, 0.65, 2);
-  beaconAmberSpot.name = 'warehouse_warning_spot_amber';
-  beaconAmberSpot.position.set(Math.cos(beacon2Angle) * 14.7, 4.4, Math.sin(beacon2Angle) * 14.7);
-  beaconAmberSpot.target.position.set(0, 0.5, 0);
-  root.add(beaconAmberSpot, beaconAmberSpot.target);
+    const beacon2Angle = 5.5 * (Math.PI / 4);
+    beaconAmberSpot = new SpotLight('#FFB000', 260, 32, Math.PI / 5.2, 0.65, 2);
+    beaconAmberSpot.name = 'warehouse_warning_spot_amber';
+    beaconAmberSpot.position.set(Math.cos(beacon2Angle) * 14.7, 4.4, Math.sin(beacon2Angle) * 14.7);
+    beaconAmberSpot.target.position.set(0, 0.5, 0);
+    root.add(beaconAmberSpot, beaconAmberSpot.target);
+  }
 
   // --- 8. 環境動態粒子（high 合計 1100 ≤ 1500） ---
   const emberEmitter = new StageParticleEmitter({
@@ -695,19 +709,23 @@ export function buildWarehouseStage(opts: StageBuildOptions): StageBuild {
 
     // 雙旋轉警示燈光束掃過場地濃煙
     const rSweep = 11.5;
-    beaconRedSpot.target.position.set(
-      Math.cos(beaconPhase) * rSweep,
-      0.8 + Math.sin(beaconPhase * 2) * 0.4,
-      Math.sin(beaconPhase) * rSweep,
-    );
-    beaconAmberSpot.target.position.set(
-      Math.cos(-beaconPhase + 1.8) * rSweep,
-      0.8 + Math.cos(beaconPhase * 2) * 0.4,
-      Math.sin(-beaconPhase + 1.8) * rSweep,
-    );
+    if (beaconRedSpot) {
+      beaconRedSpot.target.position.set(
+        Math.cos(beaconPhase) * rSweep,
+        0.8 + Math.sin(beaconPhase * 2) * 0.4,
+        Math.sin(beaconPhase) * rSweep,
+      );
+    }
+    if (beaconAmberSpot) {
+      beaconAmberSpot.target.position.set(
+        Math.cos(-beaconPhase + 1.8) * rSweep,
+        0.8 + Math.cos(beaconPhase * 2) * 0.4,
+        Math.sin(-beaconPhase + 1.8) * rSweep,
+      );
+    }
 
     const fireFlicker = 1 + Math.sin(elapsed * 11.7) * 0.18 + Math.cos(elapsed * 24.1) * 0.09;
-    burnPitLight.intensity = 165 * fireFlicker * (1 + koAlert * 0.35);
+    burnPitLight.intensity = 165 * fireFlicker * (1 + koAlert * 0.35) * fireGain;
     emberBedMat.emissiveIntensity = 4.0 * fireFlicker;
 
     const beaconPulse = 2.8 + 1.6 * Math.abs(Math.sin(beaconPhase * 1.5)) + koAlert * 2.0;

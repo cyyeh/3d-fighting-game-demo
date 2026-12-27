@@ -5,6 +5,8 @@ import {
   invalidateShadowMaps,
   pixelRatioForQuality,
   renderProfileFor,
+  resolveCanvasSize,
+  sameCanvasSize,
   shadowMapSizeForQuality,
   syncShadowMapSize,
 } from '../../src/render/renderer';
@@ -43,7 +45,7 @@ describe('行動低負載渲染預設', () => {
   });
 
   it('行動表：DPR 上限、陰影貼圖與 antialias', () => {
-    expect(renderProfileFor('low', true)).toEqual({ maxPixelRatio: 1.25, shadowMapSize: 512, antialias: false });
+    expect(renderProfileFor('low', true)).toEqual({ maxPixelRatio: 1, shadowMapSize: 512, antialias: false });
     expect(renderProfileFor('medium', true)).toEqual({ maxPixelRatio: 1.5, shadowMapSize: 1024, antialias: true });
     expect(renderProfileFor('high', true)).toEqual({
       maxPixelRatio: RENDER_CONVENTIONS.maxPixelRatio,
@@ -52,17 +54,18 @@ describe('行動低負載渲染預設', () => {
     });
   });
 
-  it('行動預設（low）：高 DPR 手機封頂 1.25，陰影貼圖 512，不開 MSAA', () => {
-    for (const dpr of [2, 2.625, 3, 3.5]) expect(pixelRatioForQuality('low', dpr, true)).toBe(1.25);
+  it('行動預設（low）：高 DPR 手機封頂 1.0，陰影貼圖 512，不開 MSAA', () => {
+    for (const dpr of [1.25, 2, 2.625, 3, 3.5]) expect(pixelRatioForQuality('low', dpr, true)).toBe(1);
     expect(pixelRatioForQuality('low', 1, true)).toBe(1);
     expect(pixelRatioForQuality('low', Number.NaN, true)).toBe(1);
     expect(pixelRatioForQuality('low', 0, true)).toBe(1);
     expect(shadowMapSizeForQuality('low', true)).toBe(512);
     expect(renderProfileFor('low', true).antialias).toBe(false);
-    // 844×390 的手機在行動 low 下的像素量，不到桌機 low 在 1366×768 的六成。
+    // 844×390 的手機在行動 low 下的像素量（329,160），不到桌機 low 在 1366×768 的三成五。
     const phonePixels = 844 * 390 * pixelRatioForQuality('low', 3, true) ** 2;
     const laptopPixels = 1366 * 768 * pixelRatioForQuality('low', 1) ** 2;
-    expect(phonePixels).toBeLessThan(laptopPixels * 0.6);
+    expect(phonePixels).toBe(844 * 390);
+    expect(phonePixels).toBeLessThan(laptopPixels * 0.35);
   });
 
   it('行動裝置仍可手動調高：負載隨畫質遞增，且任何畫質都不超過全域上限', () => {
@@ -124,5 +127,25 @@ describe('行動低負載渲染預設', () => {
   it('WebGL 無法建立時的文案不限定桌機', () => {
     expect(WEBGL_UNAVAILABLE_MESSAGE).toContain('WebGL');
     expect(WEBGL_UNAVAILABLE_MESSAGE).not.toContain('桌機');
+  });
+});
+
+describe('syncViewport 的尺寸比對', () => {
+  it('resolveCanvasSize 保底 1px、四捨五入並套用畫質 DPR 上限', () => {
+    expect(resolveCanvasSize(844, 390, 'low', 3, true)).toEqual({ width: 844, height: 390, pixelRatio: 1 });
+    expect(resolveCanvasSize(0, Number.NaN, 'high', 2)).toEqual({
+      width: 1,
+      height: 1,
+      pixelRatio: Math.min(2, RENDER_CONVENTIONS.maxPixelRatio),
+    });
+    expect(resolveCanvasSize(843.6, 319.4, 'medium', 1)).toMatchObject({ width: 844, height: 319 });
+  });
+
+  it('sameCanvasSize：尺寸與 DPR 都相同才算未變（未變則不通知 onResize）', () => {
+    const a = resolveCanvasSize(844, 390, 'low', 3, true);
+    expect(sameCanvasSize(null, a)).toBe(false);
+    expect(sameCanvasSize(a, { ...a })).toBe(true);
+    expect(sameCanvasSize(a, { ...a, height: 320 })).toBe(false);
+    expect(sameCanvasSize(a, { ...a, pixelRatio: 1.5 })).toBe(false);
   });
 });

@@ -33,7 +33,12 @@ import {
   setStageRole,
   transformGeo,
 } from './common/geometry';
-import { configureDirectionalShadow, kelvinToColor } from './common/lighting';
+import {
+  buildsSecondaryLights,
+  configureDirectionalShadow,
+  coreAccentGainForQuality,
+  kelvinToColor,
+} from './common/lighting';
 import { MaterialLibrary, normalScaleVec } from './common/materials';
 import { OccluderSectorBuilder, sectorIndexForAngle } from './common/occluders';
 import { StageParticleEmitter, type ParticleOrigin } from './common/particles';
@@ -45,6 +50,7 @@ import {
   createNightSkyEquirectTexture,
   createSafetyNetTexture,
   createSoftParticleTexture,
+  loadStageNormal,
   loadStageTexture,
 } from './common/textures';
 
@@ -67,26 +73,26 @@ export function buildConstructionSiteStage(opts: StageBuildOptions): StageBuild 
 
   // --- 離線 CC0 PBR 貼圖 ---
   const concreteColor = loadStageTexture(opts.textures, tracker, 'shared/concrete_industrial/color.jpg', 'srgb');
-  const concreteNormal = loadStageTexture(opts.textures, tracker, 'shared/concrete_industrial/normal.jpg', 'linear');
+  const concreteNormal = loadStageNormal(opts.textures, tracker, 'shared/concrete_industrial/normal.jpg', opts.quality);
   const concreteRough = loadStageTexture(opts.textures, tracker, 'shared/concrete_industrial/roughness.jpg', 'linear');
 
   const plateColor = loadStageTexture(opts.textures, tracker, 'construction_site/diamond_plate/color.jpg', 'srgb');
-  const plateNormal = loadStageTexture(opts.textures, tracker, 'construction_site/diamond_plate/normal.jpg', 'linear');
+  const plateNormal = loadStageNormal(opts.textures, tracker, 'construction_site/diamond_plate/normal.jpg', opts.quality);
   const plateRough = loadStageTexture(opts.textures, tracker, 'construction_site/diamond_plate/roughness.jpg', 'linear');
   const plateMetal = loadStageTexture(opts.textures, tracker, 'construction_site/diamond_plate/metalness.jpg', 'linear');
 
   const redSteelColor = loadStageTexture(opts.textures, tracker, 'construction_site/painted_steel_red/color.jpg', 'srgb');
-  const redSteelNormal = loadStageTexture(opts.textures, tracker, 'construction_site/painted_steel_red/normal.jpg', 'linear');
+  const redSteelNormal = loadStageNormal(opts.textures, tracker, 'construction_site/painted_steel_red/normal.jpg', opts.quality);
   const redSteelRough = loadStageTexture(opts.textures, tracker, 'construction_site/painted_steel_red/roughness.jpg', 'linear');
   const redSteelMetal = loadStageTexture(opts.textures, tracker, 'construction_site/painted_steel_red/metalness.jpg', 'linear');
 
   const galvColor = loadStageTexture(opts.textures, tracker, 'shared/metal_brushed/color.jpg', 'srgb');
-  const galvNormal = loadStageTexture(opts.textures, tracker, 'shared/metal_brushed/normal.jpg', 'linear');
+  const galvNormal = loadStageNormal(opts.textures, tracker, 'shared/metal_brushed/normal.jpg', opts.quality);
   const galvRough = loadStageTexture(opts.textures, tracker, 'shared/metal_brushed/roughness.jpg', 'linear');
   const galvMetal = loadStageTexture(opts.textures, tracker, 'shared/metal_brushed/metalness.jpg', 'linear');
 
   const rustColor = loadStageTexture(opts.textures, tracker, 'shared/rust_steel/color.jpg', 'srgb');
-  const rustNormal = loadStageTexture(opts.textures, tracker, 'shared/rust_steel/normal.jpg', 'linear');
+  const rustNormal = loadStageNormal(opts.textures, tracker, 'shared/rust_steel/normal.jpg', opts.quality);
   const rustRough = loadStageTexture(opts.textures, tracker, 'shared/rust_steel/roughness.jpg', 'linear');
   const rustMetal = loadStageTexture(opts.textures, tracker, 'shared/rust_steel/metalness.jpg', 'linear');
 
@@ -739,21 +745,29 @@ export function buildConstructionSiteStage(opts: StageBuildOptions): StageBuild 
   configureDirectionalShadow(keyLight, opts.quality, 16);
   root.add(keyLight, keyLight.target);
 
-  const flood1Angle = 1.5 * (Math.PI / 4);
-  const floodLightA = new SpotLight(kelvinToColor(4000), 460, 40, Math.PI / 4.2, 0.52, 2);
-  floodLightA.name = 'cs_floodlight_spot_a';
-  floodLightA.position.set(Math.cos(flood1Angle) * 15.4, 5.15, Math.sin(flood1Angle) * 15.4);
-  floodLightA.target.position.set(0, 0, 0);
-  root.add(floodLightA, floodLightA.target);
+  // low 畫質：只保留陰影主光 + 焊接電弧閃光（核心氛圍光，強度補償）；雙工地探照聚光省略（燈頭發光材質保留）
+  const secondaryLights = buildsSecondaryLights(opts.quality);
+  const weldGain = coreAccentGainForQuality(opts.quality);
 
-  const flood2Angle = 5.5 * (Math.PI / 4);
-  const floodLightB = new SpotLight(kelvinToColor(4000), 460, 40, Math.PI / 4.2, 0.52, 2);
-  floodLightB.name = 'cs_floodlight_spot_b';
-  floodLightB.position.set(Math.cos(flood2Angle) * 15.4, 5.15, Math.sin(flood2Angle) * 15.4);
-  floodLightB.target.position.set(0, 0, 0);
-  root.add(floodLightB, floodLightB.target);
+  let floodLightA: SpotLight | null = null;
+  let floodLightB: SpotLight | null = null;
+  if (secondaryLights) {
+    const flood1Angle = 1.5 * (Math.PI / 4);
+    floodLightA = new SpotLight(kelvinToColor(4000), 460, 40, Math.PI / 4.2, 0.52, 2);
+    floodLightA.name = 'cs_floodlight_spot_a';
+    floodLightA.position.set(Math.cos(flood1Angle) * 15.4, 5.15, Math.sin(flood1Angle) * 15.4);
+    floodLightA.target.position.set(0, 0, 0);
+    root.add(floodLightA, floodLightA.target);
 
-  const weldLight = new PointLight('#9CE0FF', 90, 18, 2);
+    const flood2Angle = 5.5 * (Math.PI / 4);
+    floodLightB = new SpotLight(kelvinToColor(4000), 460, 40, Math.PI / 4.2, 0.52, 2);
+    floodLightB.name = 'cs_floodlight_spot_b';
+    floodLightB.position.set(Math.cos(flood2Angle) * 15.4, 5.15, Math.sin(flood2Angle) * 15.4);
+    floodLightB.target.position.set(0, 0, 0);
+    root.add(floodLightB, floodLightB.target);
+  }
+
+  const weldLight = new PointLight('#9CE0FF', 90 * weldGain, 18, 2);
   weldLight.name = 'cs_welding_arc_light';
   weldLight.position.set(Math.cos(welderAngles[0]!) * 13.9, 1.15, Math.sin(welderAngles[0]!) * 13.9);
   root.add(weldLight);
@@ -817,15 +831,15 @@ export function buildConstructionSiteStage(opts: StageBuildOptions): StageBuild 
     const sweepSpeed = 0.42 + koSurge * 1.4;
     const swA = Math.sin(elapsed * sweepSpeed) * 7.5;
     const swB = Math.cos(elapsed * sweepSpeed * 0.85) * 7.5;
-    floodLightA.target.position.set(swA, 0.4, -swB * 0.6);
-    floodLightB.target.position.set(-swA * 0.8, 0.4, swB);
+    if (floodLightA) floodLightA.target.position.set(swA, 0.4, -swB * 0.6);
+    if (floodLightB) floodLightB.target.position.set(-swA * 0.8, 0.4, swB);
 
     // 間歇性焊接藍白閃光（決定性脈衝）
     const weldGate = Math.sin(elapsed * 1.9) > 0.35 || koSurge > 0.2;
     const arcStrobe = weldGate
       ? 0.35 + 0.65 * Math.abs(Math.sin(elapsed * 37.0) * Math.cos(elapsed * 19.3))
       : 0.05;
-    weldLight.intensity = (140 * arcStrobe + koSurge * 120);
+    weldLight.intensity = (140 * arcStrobe + koSurge * 120) * weldGain;
 
     // 航空警示燈規律閃爍
     aviationBeaconMat.emissiveIntensity = Math.sin(elapsed * 3.14) > 0 ? 4.2 : 0.4;

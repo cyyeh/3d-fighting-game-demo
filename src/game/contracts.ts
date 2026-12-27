@@ -82,6 +82,25 @@ export interface NormalizedRect {
   height: number;
 }
 
+/**
+ * 應用外殼（#app／#stage-host／#ui-host）應佔的可視範圍，由 src/render/viewport.ts 的純函式
+ * resolveViewportBox() 依 innerWidth/innerHeight 與 window.visualViewport 推得（CSS px）。
+ * 唯一監聽者是 src/game/app.ts 的 createViewportWatcher()：寫入 CSS 變數後依序通知
+ * GameRenderer.syncViewport() 與 GameUi.syncViewport()。
+ */
+export interface ViewportBox {
+  readonly width: number;
+  readonly height: number;
+  /** 相對 layout viewport 的位移（visualViewport.offsetLeft/Top）；zoomed 時為 0。 */
+  readonly offsetLeft: number;
+  readonly offsetTop: number;
+  /** visualViewport.scale；不支援時為 1。 */
+  readonly scale: number;
+  /** scale > 1.01：防縮放失守，外殼維持 layout 尺寸、不追隨縮放後的可視區。 */
+  readonly zoomed: boolean;
+  readonly landscape: boolean;
+}
+
 // ---------------------------------------------------------------------------
 // 渲染器（src/render/renderer.ts）— 全程只有一個 WebGLRenderer / canvas
 // ---------------------------------------------------------------------------
@@ -104,6 +123,11 @@ export interface GameRenderer {
   setQuality(quality: QualityTier): void;
   /** 畫布尺寸改變時通知（內部用 ResizeObserver）；回傳取消函式。 */
   onResize(listener: (width: number, height: number, aspect: number) => void): () => void;
+  /**
+   * 視口監聽（visualViewport resize/scroll、orientationchange 回穩）寫入外殼 CSS 變數後由 game 呼叫：
+   * 立即重量測容器尺寸與 DPR（不等 ResizeObserver），尺寸有變才通知 onResize。dispose 後 no-op。
+   */
+  syncViewport(): void;
   /**
    * 套用或清除場地環境：scene.environment / background / fog，
    * renderer.toneMappingExposure = RENDER_CONVENTIONS.toneMappingExposure × stage.exposure。
@@ -173,6 +197,18 @@ export interface BattleView {
   render(): void;
   /** round_intro 開始（含再戰 reset 後）：清除 VFX 與暫態、鏡頭立即對準雙方（不平滑）。 */
   resetRound(state: DeepReadonly<MatchState>): void;
+  /**
+   * 觸控覆層顯示中（game 依 TouchUiBinding.active 且畫面為 battle 呼叫）：低高度橫屏改用觸控安全構圖，
+   * 只做投影偏移（camera.setViewOffset）與取景寬度收窄，不改鏡頭位置規則（CAMERA_CLEARANCE）與 inputYaw。
+   * false（預設）＝桌機原構圖、clearViewOffset()。冪等。
+   */
+  setTouchFraming(active: boolean): void;
+  /**
+   * GameRenderer 'restored' 通知後由 game 呼叫：stage.rebuildEnvironment(renderer) 重新烘焙 envMap，
+   * 再 gameRenderer.applyStage(scene, stage) 重套 environment／background／fog／曝光／陰影，並重置遮擋材質狀態。
+   * context 仍遺失或已 dispose 時 no-op。
+   */
+  handleContextRestored(): void;
   /**
    * 只釋放 view 自建資源（VFX 池、輔助物件、遮擋材質還原）；從 scene 移除 stage.root 與 rig.root，
    * 並 gameRenderer.applyStage(scene, null)。不 dispose stage 與 rigs（由 game 的 BattleSession 釋放）。可重複呼叫。
@@ -433,6 +469,11 @@ export interface GameUi {
    */
   setTouchControls(binding: TouchUiBinding): void;
   setRenderNotice(notice: RenderNotice): void;
+  /**
+   * 視口改變（含旋轉回穩）後由 game 在 GameRenderer.syncViewport() 之後呼叫：重算直向／觸控旗標，
+   * 選角畫面重量測 .ui-showroom-window 並在比例矩形改變時重送 showroom_viewport。
+   */
+  syncViewport(box: ViewportBox): void;
   /** 顯示無法恢復的錯誤（WebGL 失敗、素材載入失敗），提供返回標題。 */
   showError(message: string): void;
   dispose(): void;

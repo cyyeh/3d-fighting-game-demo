@@ -1,8 +1,8 @@
 import {
   Group,
-  Material,
   Mesh,
   type BufferGeometry,
+  type Material,
   type Object3D,
 } from 'three';
 import { OCCLUDER_USERDATA_KEY } from '../../types/stage';
@@ -72,19 +72,12 @@ export class OccluderSectorBuilder {
     bucket.geometries.push(geometry);
   }
 
+  /**
+   * 掛入動態網格（自動門、布簾、安全網…）。材質維持建立時的 transparent／depthWrite：
+   * 不透明者走 opaque pass（Early-Z），淡出時才由 src/render/occlusion.ts 切成透明並預熱透明版 shader。
+   */
   addObject(sectorIndex: number, object: Object3D): void {
     const idx = ((sectorIndex % OCCLUDER_SECTOR_COUNT) + OCCLUDER_SECTOR_COUNT) % OCCLUDER_SECTOR_COUNT;
-    // 確保掛進遮擋物扇區的動態網格亦預先啟用 transparent，整合層調整 opacity 即生效且不觸發 shader 重編
-    object.traverse((child) => {
-      if (child instanceof Mesh) {
-        const mats = Array.isArray(child.material) ? child.material : [child.material];
-        for (const m of mats) {
-          if (m instanceof Material) {
-            m.transparent = true;
-          }
-        }
-      }
-    });
     this.sectors[idx]!.add(object);
   }
 
@@ -108,9 +101,9 @@ export class OccluderSectorBuilder {
       for (const [matKey, bucket] of map.entries()) {
         if (bucket.geometries.length === 0) continue;
         const merged = mergeAndDispose(bucket.geometries, tracker);
+        // 常態維持建立時的不透明狀態（transparent = false、depthWrite = true），啟用 GPU Early-Z、
+        // 避免 8 個扇區常駐透明 overdraw；淡出由整合層按需切換。
         const mat = createMaterial(matKey, s);
-        // 預先開啟 transparent（保留既有 opacity 與 depthWrite），使整合層逐扇區調整 opacity 時立即淡出且無重編頓挫
-        mat.transparent = true;
         tracker.trackMaterial(mat);
         const mesh = new Mesh(merged, mat);
         mesh.name = `${sectorGroup.name}_${matKey}`;

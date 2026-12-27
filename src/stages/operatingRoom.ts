@@ -31,7 +31,12 @@ import {
   setStageRole,
   transformGeo,
 } from './common/geometry';
-import { configureSpotShadow, kelvinToColor } from './common/lighting';
+import {
+  buildsSecondaryLights,
+  configureSpotShadow,
+  coreAccentGainForQuality,
+  kelvinToColor,
+} from './common/lighting';
 import { MaterialLibrary, normalScaleVec } from './common/materials';
 import { OccluderSectorBuilder, sectorIndexForAngle } from './common/occluders';
 import { StageParticleEmitter, type ParticleOrigin } from './common/particles';
@@ -40,6 +45,7 @@ import {
   createEcgScreenTexture,
   createSoftParticleTexture,
   createSterileBoundaryTexture,
+  loadStageNormal,
   loadStageTexture,
 } from './common/textures';
 
@@ -53,15 +59,15 @@ export function buildOperatingRoomStage(opts: StageBuildOptions): StageBuild {
 
   // --- 離線 CC0 PBR 貼圖 ---
   const epoxyColor = loadStageTexture(opts.textures, tracker, 'operating_room/epoxy_floor/color.jpg', 'srgb');
-  const epoxyNormal = loadStageTexture(opts.textures, tracker, 'operating_room/epoxy_floor/normal.jpg', 'linear');
+  const epoxyNormal = loadStageNormal(opts.textures, tracker, 'operating_room/epoxy_floor/normal.jpg', opts.quality);
   const epoxyRough = loadStageTexture(opts.textures, tracker, 'operating_room/epoxy_floor/roughness.jpg', 'linear');
 
   const hplColor = loadStageTexture(opts.textures, tracker, 'operating_room/hpl_wall/color.jpg', 'srgb');
-  const hplNormal = loadStageTexture(opts.textures, tracker, 'operating_room/hpl_wall/normal.jpg', 'linear');
+  const hplNormal = loadStageNormal(opts.textures, tracker, 'operating_room/hpl_wall/normal.jpg', opts.quality);
   const hplRough = loadStageTexture(opts.textures, tracker, 'operating_room/hpl_wall/roughness.jpg', 'linear');
 
   const steelColor = loadStageTexture(opts.textures, tracker, 'shared/metal_brushed/color.jpg', 'srgb');
-  const steelNormal = loadStageTexture(opts.textures, tracker, 'shared/metal_brushed/normal.jpg', 'linear');
+  const steelNormal = loadStageNormal(opts.textures, tracker, 'shared/metal_brushed/normal.jpg', opts.quality);
   const steelRough = loadStageTexture(opts.textures, tracker, 'shared/metal_brushed/roughness.jpg', 'linear');
   const steelMetal = loadStageTexture(opts.textures, tracker, 'shared/metal_brushed/metalness.jpg', 'linear');
 
@@ -437,7 +443,7 @@ export function buildOperatingRoomStage(opts: StageBuildOptions): StageBuild {
             color: new Color('#77BFBF'),
             roughness: 0.72,
             metalness: 0.0,
-            transparent: true,
+            // 不透明布簾：常態走 opaque pass（Early-Z、免雙面透明兩趟繪製），鏡頭遮擋時才由 occlusion 切透明。
             side: DoubleSide,
           }),
       );
@@ -609,12 +615,19 @@ export function buildOperatingRoomStage(opts: StageBuildOptions): StageBuild {
   configureSpotShadow(keyLight, opts.quality, 2.5, 32);
   root.add(keyLight, keyLight.target);
 
-  const corridorLight = new PointLight(kelvinToColor(6400), 115, 26, 2);
-  corridorLight.name = 'or_corridor_cool_light';
-  corridorLight.position.set(0, 4.2, -18.4);
-  root.add(corridorLight);
+  // low 畫質：只保留陰影主光 + 監視器心跳綠光（核心氛圍光，強度補償）；走廊冷白補光省略
+  const secondaryLights = buildsSecondaryLights(opts.quality);
+  const monitorGain = coreAccentGainForQuality(opts.quality);
 
-  const monitorGlowLight = new PointLight('#2FD27A', 32, 14, 2);
+  let corridorLight: PointLight | null = null;
+  if (secondaryLights) {
+    corridorLight = new PointLight(kelvinToColor(6400), 115, 26, 2);
+    corridorLight.name = 'or_corridor_cool_light';
+    corridorLight.position.set(0, 4.2, -18.4);
+    root.add(corridorLight);
+  }
+
+  const monitorGlowLight = new PointLight('#2FD27A', 32 * monitorGain, 14, 2);
   monitorGlowLight.name = 'or_monitor_cyan_green_light';
   monitorGlowLight.position.set(14.1, 2.0, 3.2);
   root.add(monitorGlowLight);
@@ -675,13 +688,13 @@ export function buildOperatingRoomStage(opts: StageBuildOptions): StageBuild {
     for (const em of ecgMaterials) {
       em.emissiveIntensity = ecgIntensity;
     }
-    monitorGlowLight.intensity = 28 + heartbeat * 18 + koStrobe * 24;
+    monitorGlowLight.intensity = (28 + heartbeat * 18 + koStrobe * 24) * monitorGain;
 
     // 走廊燈管偶發微閃 + KO 急診閃爍
     const flickerWave = Math.sin(elapsed * 0.45);
     const tubeJitter = flickerWave > 0.94 ? 0.55 + 0.45 * Math.sin(elapsed * 48) : 1.0;
     const koFlicker = koStrobe > 0 ? 0.45 + 0.55 * Math.abs(Math.sin(elapsed * 16)) : 1.0;
-    corridorLight.intensity = 115 * tubeJitter * koFlicker;
+    if (corridorLight) corridorLight.intensity = 115 * tubeJitter * koFlicker;
 
     // 自動感應門緩慢開合（週期 14s）
     const doorOpen = Math.max(0, Math.sin(elapsed * 0.45) - 0.55) / 0.45;

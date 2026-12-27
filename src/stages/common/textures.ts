@@ -13,6 +13,7 @@ import {
   type LoadingManager,
   type Texture,
 } from 'three';
+import type { QualityTier } from '../../types/assets';
 import type { TextureSource } from '../types';
 import type { ResourceTracker } from './resources';
 import { loadImageQueued } from '../../assets/requestQueue';
@@ -122,6 +123,20 @@ export function loadStageTexture(
     tex.userData.nominalSize = STAGE_DISK_TEXTURE_NOMINAL_SIZE;
   }
   return tracker.track(tex);
+}
+
+/**
+ * 載入 normal 貼圖（線性色彩空間）。`low` 畫質完全不建立也不向 TextureSource 請求（省下載、省 GPU 記憶體與
+ * 著色器 normal 取樣），回傳 null 供材質 `normalMap` 直接使用；medium／high 等同 `loadStageTexture(..., 'linear')`。
+ */
+export function loadStageNormal(
+  source: TextureSource,
+  tracker: ResourceTracker,
+  relPath: string,
+  quality: QualityTier,
+): Texture | null {
+  if (quality === 'low') return null;
+  return loadStageTexture(source, tracker, relPath, 'linear');
 }
 
 function finalizeDataTexture(

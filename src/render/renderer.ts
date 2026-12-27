@@ -16,7 +16,7 @@ import {
 import type { CreateGameRenderer, GameRenderer } from '../game/contracts';
 import { RENDER_CONVENTIONS, type QualityTier } from '../types/assets';
 import { STAGE_PERF_BUDGET, type StageSceneInstance } from '../types/stage';
-import { createContextGuard } from './contextGuard';
+import { createContextGuard, installGlHandleGuard, type GlContextLike } from './contextGuard';
 
 const CLEAR = 0x0b0d12;
 
@@ -37,11 +37,11 @@ const DESKTOP_PROFILES: Readonly<Record<QualityTier, RenderProfile>> = {
 };
 
 /**
- * 行動低負載表。手機 CSS 視口小（約 844×390），low 的 1.25 倍約 51 萬像素，仍不到桌機 low
- * 在 1366×768 的一半；陰影貼圖各降一級，low 不開 MSAA。
+ * 行動低負載表。手機 CSS 視口小（約 844×390），low 封頂 DPR 1.0 約 33 萬像素，約桌機 low
+ * 在 1366×768 的三成；行動 GPU 的填充率與頻寬是主要瓶頸。陰影貼圖各降一級，low 不開 MSAA。
  */
 const MOBILE_PROFILES: Readonly<Record<QualityTier, RenderProfile>> = {
-  low: { maxPixelRatio: 1.25, shadowMapSize: 512, antialias: false },
+  low: { maxPixelRatio: 1, shadowMapSize: 512, antialias: false },
   medium: { maxPixelRatio: 1.5, shadowMapSize: 1024, antialias: true },
   high: { maxPixelRatio: RENDER_CONVENTIONS.maxPixelRatio, shadowMapSize: 2048, antialias: true },
 };
@@ -88,6 +88,30 @@ export function invalidateShadowMaps(root: Object3D): void {
   });
 }
 
+/** 畫布 CSS 尺寸與 pixel ratio（renderer.setSize／setPixelRatio 的輸入）。 */
+export interface CanvasSize {
+  width: number;
+  height: number;
+  pixelRatio: number;
+}
+
+/** 由容器 client 尺寸與 DPR 求畫布尺寸；0 或非有限值一律保底 1。 */
+export function resolveCanvasSize(
+  clientWidth: number,
+  clientHeight: number,
+  quality: QualityTier,
+  devicePixelRatio: number,
+  mobile = false,
+): CanvasSize {
+  const width = Number.isFinite(clientWidth) ? Math.max(Math.round(clientWidth), 1) : 1;
+  const height = Number.isFinite(clientHeight) ? Math.max(Math.round(clientHeight), 1) : 1;
+  return { width, height, pixelRatio: pixelRatioForQuality(quality, devicePixelRatio, mobile) };
+}
+
+export function sameCanvasSize(a: CanvasSize | null, b: CanvasSize): boolean {
+  return a !== null && a.width === b.width && a.height === b.height && Math.abs(a.pixelRatio - b.pixelRatio) < 1e-6;
+}
+
 function readDevicePixelRatio(): number {
   if (typeof window === 'undefined') return 1;
   return window.devicePixelRatio || 1;
@@ -113,6 +137,8 @@ export const createGameRenderer: CreateGameRenderer = (container, options) => {
     throw new Error(WEBGL_UNAVAILABLE_MESSAGE);
   }
 
+  const glGuard = installGlHandleGuard(renderer.getContext() as unknown as GlContextLike);
+
   renderer.outputColorSpace = SRGBColorSpace;
   renderer.toneMapping = ACESFilmicToneMapping;
   renderer.toneMappingExposure = RENDER_CONVENTIONS.toneMappingExposure;
@@ -132,18 +158,25 @@ export const createGameRenderer: CreateGameRenderer = (container, options) => {
   const listeners = new Set<(w: number, h: number, nextAspect: number) => void>();
   let sceneForShadows: Scene | null = null;
 
-  const applySize = (): void => {
-    const nextWidth = Math.max(container.clientWidth || 0, 1);
-    const nextHeight = Math.max(container.clientHeight || 0, 1);
-    width = nextWidth;
-    height = nextHeight;
-    aspect = nextWidth / nextHeight;
-    renderer.setPixelRatio(pixelRatioForQuality(quality, readDevicePixelRatio(), mobile));
-    renderer.setSize(nextWidth, nextHeight, false);
+  let applied: CanvasSize | null = null;
+
+  /**
+   * 重量測容器與 DPR。force（建立、context 恢復）一律重套並通知；
+   * 否則尺寸與 pixel ratio 都沒變就不碰 renderer、不通知（ResizeObserver 與 syncViewport 可能同幀重複觸發）。
+   */
+  const applySize = (force = false): void => {
+    const next = resolveCanvasSize(container.clientWidth || 0, container.clientHeight || 0, quality, readDevicePixelRatio(), mobile);
+    if (!force && sameCanvasSize(applied, next)) return;
+    applied = next;
+    width = next.width;
+    height = next.height;
+    aspect = next.width / next.height;
+    renderer.setPixelRatio(next.pixelRatio);
+    renderer.setSize(next.width, next.height, false);
     for (const listener of [...listeners]) listener(width, height, aspect);
   };
 
-  applySize();
+  applySize(true);
   const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => applySize()) : null;
   observer?.observe(container);
 
@@ -156,10 +189,15 @@ export const createGameRenderer: CreateGameRenderer = (container, options) => {
     for (const listener of [...contextListeners]) listener(status);
   };
   const guard = createContextGuard(canvas, {
-    onLost: () => notifyContext('lost'),
+    onLost: () => {
+      // 在 webglcontextrestored 觸發 three.js initGLContext() 之前先切世代，
+      // 之後舊世代 dispose 監聽器呼叫 gl.delete* 時不會拿遺失前的 handle 去刪而引發 INVALID_OPERATION。
+      glGuard.invalidate();
+      notifyContext('lost');
+    },
     onRestored: () => {
       if (disposed) return;
-      applySize();
+      applySize(true);
       renderer.shadowMap.needsUpdate = true;
       if (sceneForShadows) invalidateShadowMaps(sceneForShadows);
       notifyContext('restored');
@@ -187,6 +225,10 @@ export const createGameRenderer: CreateGameRenderer = (container, options) => {
       quality = next;
       applySize();
       if (sceneForShadows) syncShadowMapSize(sceneForShadows, quality, mobile);
+    },
+    syncViewport() {
+      if (disposed) return;
+      applySize();
     },
     onResize(listener) {
       listeners.add(listener);
@@ -234,6 +276,7 @@ export const createGameRenderer: CreateGameRenderer = (container, options) => {
       sceneForShadows = null;
       canvas.remove();
       renderer.dispose();
+      glGuard.dispose();
     },
   };
   return api;

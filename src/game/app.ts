@@ -10,7 +10,9 @@ import { createPveController } from '../ai/index';
 import { loadCharacterRig, preloadCharacterAssets, releaseCharacterCache } from '../assets/characters/index';
 import { createStageScene } from '../stages/index';
 import { createBattleView, createGameRenderer, createShowroomView } from '../render/index';
+import { projectPointToCss } from '../render/battleView';
 import { WEBGL_UNAVAILABLE_MESSAGE, shadowMapSizeForQuality } from '../render/renderer';
+import { createViewportWatcher, viewportCssVars } from '../render/viewport';
 import { AUDIO_UNLOCK_EVENTS, createAudioSystem } from '../audio/index';
 import { createGameUi } from '../ui/index';
 import { FIGHTER_IDS, type DeepReadonly, type FighterId, type FighterState, type StageId } from '../types/combat';
@@ -28,6 +30,7 @@ import type {
   NormalizedRect,
   ShowroomView,
   UiIntent,
+  ViewportBox,
 } from './contracts';
 import { detectDeviceProfile, isTouchLive, readDeviceProbe, resolveTouchActive, shouldAutoPause } from './device';
 import {
@@ -119,6 +122,8 @@ export interface GameDebugFighter {
   guard: number;
   invulnerableFrames: number;
   comboHits: number;
+  /** 角色胸口（y + 1.15 m）投影至畫布 CSS 座標（供開局構圖與按鍵遮擋驗收）。 */
+  chestScreen: { x: number; y: number; inFront: boolean } | null;
 }
 
 export interface GameDebugRenderInfo {
@@ -158,7 +163,22 @@ function randomSeed(): number {
   return Math.floor(Math.random() * 0x7fffffff);
 }
 
-function debugFighter(fighter: DeepReadonly<FighterState>): GameDebugFighter {
+const DEBUG_CHEST_HEIGHT = 1.15;
+
+function debugFighter(
+  fighter: DeepReadonly<FighterState>,
+  view: BattleSession['view'] | null,
+  canvas: HTMLCanvasElement | null,
+): GameDebugFighter {
+  const chestScreen =
+    view && canvas
+      ? projectPointToCss(
+          view.camera,
+          { x: fighter.position.x, y: fighter.position.y + DEBUG_CHEST_HEIGHT, z: fighter.position.z },
+          canvas.clientWidth || 0,
+          canvas.clientHeight || 0,
+        )
+      : null;
   return {
     x: fighter.position.x,
     y: fighter.position.y,
@@ -168,6 +188,7 @@ function debugFighter(fighter: DeepReadonly<FighterState>): GameDebugFighter {
     guard: fighter.guard,
     invulnerableFrames: fighter.invulnerableFrames,
     comboHits: fighter.combo.hits,
+    chestScreen,
   };
 }
 
@@ -219,6 +240,7 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
   let fps = 60;
   let frameFailed = false;
   let disposed = false;
+  let viewportBox: ViewportBox | null = null;
 
   const inputConfig = defaultInputConfig();
   // 觸控控制器全程一個：UI 覆層寫入、P1 的觸控 provider 讀取。先停用，由 syncTouch() 依畫面狀態開關。
@@ -258,7 +280,8 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
   const currentPlans = () => planInputs(flow.mode, settings.gamepadOrder, { touch: true });
   const touchActive = (): boolean => resolveTouchActive(settings.touchControls, device);
   /** 觸控裝置處於直向：UI 顯示橫屏引導，對戰自動暫停且不接受觸控輸入。 */
-  const portraitBlocked = (): boolean => device.touch && portraitMedia?.matches === true;
+  const portraitBlocked = (): boolean =>
+    device.touch && (viewportBox ? !viewportBox.landscape : portraitMedia?.matches === true);
   const touchLive = (): boolean =>
     isTouchLive({
       active: touchActive(),
@@ -280,6 +303,7 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
    */
   const syncTouch = (): void => {
     touch.setEnabled(touchLive());
+    session?.view.setTouchFraming(touchActive() && flow.screen === 'battle');
   };
   const pushTouchBinding = (): void => {
     ui.setTouchControls({ controls: touch, active: touchActive(), touchDevice: device.touch });
@@ -349,7 +373,7 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
   const startPreload = (): void => {
     if (releasePreload) return;
     const token = ++preloadToken;
-    preloadCharacterAssets(FIGHTER_IDS)
+    preloadCharacterAssets(FIGHTER_IDS, { quality: settings.quality })
       .then((release) => {
         if (token !== preloadToken || disposed) release();
         else releasePreload = release;
@@ -562,19 +586,59 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
     audio.unlock();
   };
   const onPageShow = (): void => audio.unlock();
-  const onOrientation = (): void => {
-    if (disposed) return;
+
+  const applyViewportCssVars = (box: ViewportBox): void => {
+    const rootStyle = typeof document !== 'undefined' ? document.documentElement?.style : null;
+    if (!rootStyle) return;
+    const vars = viewportCssVars(box);
+    rootStyle.setProperty('--app-vv-width', vars['--app-vv-width']);
+    rootStyle.setProperty('--app-vv-height', vars['--app-vv-height']);
+    rootStyle.setProperty('--app-vv-left', vars['--app-vv-left']);
+    rootStyle.setProperty('--app-vv-top', vars['--app-vv-top']);
+  };
+
+  const clearViewportCssVars = (): void => {
+    const rootStyle = typeof document !== 'undefined' ? document.documentElement?.style : null;
+    if (!rootStyle) return;
+    rootStyle.removeProperty('--app-vv-width');
+    rootStyle.removeProperty('--app-vv-height');
+    rootStyle.removeProperty('--app-vv-left');
+    rootStyle.removeProperty('--app-vv-top');
+  };
+
+  const applyViewport = (box: ViewportBox): void => {
+    viewportBox = box;
+    applyViewportCssVars(box);
+    if (!box.zoomed && (box.offsetTop > 0 || box.offsetLeft > 0 || window.scrollY !== 0 || window.scrollX !== 0)) {
+      try {
+        window.scrollTo(0, 0);
+      } catch {
+        // 受限環境忽略 scrollTo 失敗
+      }
+    }
+    gameRenderer?.syncViewport();
+    ui.syncViewport(box);
     enforcePause();
     syncTouch();
   };
+
+  const viewportWatcher = createViewportWatcher(window, (box) => {
+    if (disposed) return;
+    applyViewport(box);
+  });
+
+  const onPortraitMediaChange = (): void => {
+    if (disposed) return;
+    viewportWatcher.refresh();
+    enforcePause();
+    syncTouch();
+  };
+
   window.addEventListener('keydown', onKeyDown);
   for (const type of AUDIO_UNLOCK_EVENTS) window.addEventListener(type, onGesture, gestureOptions);
   window.addEventListener('pageshow', onPageShow);
   document.addEventListener('visibilitychange', onVisibility);
-  // 舊版 Safari 的 MediaQueryList 沒有 addEventListener：另以 orientationchange / resize 補上。
-  portraitMedia?.addEventListener?.('change', onOrientation);
-  window.addEventListener('orientationchange', onOrientation);
-  window.addEventListener('resize', onOrientation);
+  portraitMedia?.addEventListener?.('change', onPortraitMediaChange);
 
   // WebGL context 遺失／恢復（行動瀏覽器切到背景或記憶體吃緊時常見）。
   const offContextChange = gameRenderer?.onContextChange((status) => {
@@ -585,7 +649,11 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
       ui.setRenderNotice('context_lost');
       return;
     }
+    viewportWatcher.refresh();
     if (usesShowroom(flow.screen)) rebuildShowroom();
+    if (isBattleScreen(flow.screen)) session?.view.handleContextRestored();
+    gameRenderer?.syncViewport();
+    if (viewportBox) ui.syncViewport(viewportBox);
     syncTouch();
     ui.setRenderNotice('context_restored');
   });
@@ -672,6 +740,7 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
     }
   };
 
+  applyViewport(viewportWatcher.box);
   pushTouchBinding();
   syncTouch();
   ui.show({ id: 'title' });
@@ -695,7 +764,12 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
         tick: state?.tick ?? null,
         timeScale: state?.timeScale ?? null,
         timerFrames: state?.roundTimerFrames ?? null,
-        fighterDetail: state ? [debugFighter(state.fighters[0]), debugFighter(state.fighters[1])] : null,
+        fighterDetail: state
+          ? [
+              debugFighter(state.fighters[0], session?.view ?? null, gameRenderer?.canvas ?? null),
+              debugFighter(state.fighters[1], session?.view ?? null, gameRenderer?.canvas ?? null),
+            ]
+          : null,
         render: gameRenderer ? debugRenderInfo(gameRenderer, settings.quality) : null,
         quality: settings.quality,
         device: { touch: device.touch, mobile: device.mobile },
@@ -711,13 +785,13 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
       stopPreload();
       disposed = true;
       cancelAnimationFrame(rafId);
+      viewportWatcher.dispose();
+      clearViewportCssVars();
       window.removeEventListener('keydown', onKeyDown);
       for (const type of AUDIO_UNLOCK_EVENTS) window.removeEventListener(type, onGesture, gestureOptions);
       window.removeEventListener('pageshow', onPageShow);
       document.removeEventListener('visibilitychange', onVisibility);
-      portraitMedia?.removeEventListener?.('change', onOrientation);
-      window.removeEventListener('orientationchange', onOrientation);
-      window.removeEventListener('resize', onOrientation);
+      portraitMedia?.removeEventListener?.('change', onPortraitMediaChange);
       offContextChange?.();
       touch.dispose();
       releaseCharacterCache();

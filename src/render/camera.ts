@@ -71,6 +71,74 @@ export interface XzPoint {
   z: number;
 }
 
+// ---------------------------------------------------------------------------
+// 觸控安全構圖（行動觸控覆層 + 低高度橫屏）
+// ---------------------------------------------------------------------------
+
+/** 畫布比例 0–1：各邊被觸控覆層佔去的寬／高。 */
+export interface FramingInsets {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+/**
+ * 觸控覆層保留寬度（CSS px，對照 src/styles/ui.css `max-height: 520px` 橫屏斷點）：
+ * - 右：9 鍵叢集 3×56 + 2×6 = 180px，加右緣 10px（安全區另由 bodyMargin／fill 吸收，iPhone 右安全區 47px 時胸口仍在叢集左緣以左）。
+ * - 左：搖桿區 138px，加左緣 10px（底座 100px 置中，實際可見寬度更窄）。
+ * 介面若加大叢集或搖桿，需同步調整這裡（test/render/camera.test.ts 以 844×390、780×320 驗收）。
+ */
+export const TOUCH_FRAMING = {
+  /** 只有 CSS 高度 ≤ 此值的橫屏才啟用（手機橫向；平板高度 > 500 維持原構圖）。 */
+  maxHeightPx: 500,
+  padReservePx: 190,
+  stickReservePx: 150,
+  /** 單邊上限，避免極窄橫屏時安全區塌縮。 */
+  maxSideFraction: 0.3,
+} as const;
+
+/** 觸控覆層的取景保留比例；非低高度橫屏（含直向、平板、桌機尺寸）回傳 null＝原構圖。 */
+export function touchFramingInsets(widthCss: number, heightCss: number): FramingInsets | null {
+  if (!Number.isFinite(widthCss) || !Number.isFinite(heightCss) || widthCss <= 0 || heightCss <= 0) return null;
+  if (widthCss <= heightCss || heightCss > TOUCH_FRAMING.maxHeightPx) return null;
+  return {
+    left: Math.min(TOUCH_FRAMING.stickReservePx / widthCss, TOUCH_FRAMING.maxSideFraction),
+    right: Math.min(TOUCH_FRAMING.padReservePx / widthCss, TOUCH_FRAMING.maxSideFraction),
+    top: 0,
+    bottom: 0,
+  };
+}
+
+export interface FramingProjection {
+  /** 鎖定鏡頭求距離與 FOV 用的寬高比（安全區寬 ÷ 畫布高）；畫面本身仍用全畫布 aspect。 */
+  framingAspect: number;
+  /** camera.setViewOffset(w, h, offsetX, offsetY, w, h) 的位移（CSS px）：取景中心移到安全區中心。 */
+  offsetX: number;
+  offsetY: number;
+}
+
+/**
+ * 安全區投影。只改投影（視窗位移），不改鏡頭位置與朝向，所以 CAMERA_CLEARANCE 與 inputYaw 不受影響。
+ * 垂直方向的 inset 只做置中位移、不收窄取景高度（鎖定鏡頭的垂直取景以全畫布高計算）。
+ */
+export function framingProjection(widthCss: number, heightCss: number, insets: FramingInsets | null): FramingProjection {
+  const width = Number.isFinite(widthCss) && widthCss > 0 ? widthCss : 1;
+  const height = Number.isFinite(heightCss) && heightCss > 0 ? heightCss : 1;
+  if (!insets) return { framingAspect: width / height, offsetX: 0, offsetY: 0 };
+  const side = (value: number): number => clamp(finite(value, 0), 0, 0.45);
+  const left = side(insets.left);
+  const right = side(insets.right);
+  const top = side(insets.top);
+  const bottom = side(insets.bottom);
+  const safeWidth = Math.max(0.1, 1 - left - right) * width;
+  return {
+    framingAspect: safeWidth / height,
+    offsetX: (width * (right - left)) / 2,
+    offsetY: (height * (bottom - top)) / 2,
+  };
+}
+
 export interface CameraPoint {
   x: number;
   y: number;

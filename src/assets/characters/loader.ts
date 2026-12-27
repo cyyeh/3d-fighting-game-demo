@@ -1,6 +1,10 @@
 /**
  * 角色資產載入：GLTFLoader（不連 CDN）、ref-count 共享快取（同一 GLB／貼圖組只載入一次）、AbortSignal、資源釋放。
  *
+ * 共用貼圖庫按需載入：各組 baseColor／orm 必載；`normal` 只為該角色實際用得到的組別、且畫質非 low 時才下載
+ * （手機預設 low → 一張 normal 都不抓）。畫質變更只影響之後建立的 rig（設定頁不重建現有角色）：
+ * 下一次 `loadCharacterRig(…, { quality })` 會在同一份快取上只補抓缺的 normal。
+ *
  * 必須相容網頁預覽的 Content-Security-Policy（script-src 無 wasm-unsafe-eval、connect-src 只允許 self）：
  * - GLB 不使用 EXT_meshopt_compression，因此不匯入 meshopt WASM 解碼器（匯入即會 WebAssembly.instantiate）。
  * - GLB 內嵌貼圖改用 TextureLoader（<img> 載入 blob: 網址，屬 img-src），
@@ -12,13 +16,14 @@
 
 import * as THREE from 'three';
 import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import type { CharacterLoadOptions } from '../../types/assets';
+import type { CharacterLoadOptions, QualityTier } from '../../types/assets';
 import type { FighterId } from '../../types/combat';
 import { clearClipLibraryCache } from './animation/clipRegistry';
 import { CHARACTER_ASSETS } from './manifest';
 import { assetRequestQueue } from '../requestQueue';
-import type { LoadedTextureLibrary, LoadedTextureSet } from './materials/bodyMaterial';
+import { usesNormalMaps, type LoadedTextureLibrary, type LoadedTextureSet } from './materials/bodyMaterial';
 import { TEXTURE_SETS, type TextureSetId } from './materials/palettes';
+import { PROP_METAL_TEXTURE_SET } from './props/propBuilder';
 import { createCharacterRig } from './rig';
 import type { CharacterRigInstanceExt, LoadCharacterRigExt } from './types';
 
@@ -36,7 +41,6 @@ interface AnimSource {
 
 const glbEntries = new Map<string, Entry<GLTF>>();
 const animEntries = new Map<string, Entry<AnimSource>>();
-let textureEntry: Entry<LoadedTextureLibrary> | null = null;
 
 function baseUrl(): string {
   const env = (import.meta as ImportMeta & { env?: { BASE_URL?: string } }).env;
@@ -153,74 +157,182 @@ export function measurePelvisHeight(scene: THREE.Object3D, pelvisName = 'pelvis'
   return p.applyMatrix4(inv).y;
 }
 
-async function loadTextureLibrary(manager?: THREE.LoadingManager): Promise<LoadedTextureLibrary> {
-  const loader = new THREE.TextureLoader(manager);
-  const load = async (url: string, srgb: boolean): Promise<THREE.Texture> => {
-    const tex = await assetRequestQueue.run(() => loader.loadAsync(resolveAssetUrl(url)));
-    tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-    tex.wrapS = THREE.RepeatWrapping;
-    tex.wrapT = THREE.RepeatWrapping;
-    tex.anisotropy = 4;
-    tex.needsUpdate = true;
-    return tex;
-  };
-  const lib: Partial<Record<TextureSetId, LoadedTextureSet>> = {};
-  await Promise.all(
-    (Object.keys(TEXTURE_SETS) as TextureSetId[]).map(async (id) => {
-      const set = TEXTURE_SETS[id];
-      const [baseColor, normal, orm] = await Promise.all([
-        load(set.baseColorUrl, true),
-        load(set.normalUrl, false),
-        load(set.ormUrl, false),
-      ]);
-      lib[id] = { baseColor, normal, orm };
-    }),
-  );
-  return lib;
+// ---------------------------------------------------------------------------
+// 共用 PBR 貼圖庫（按需）
+// ---------------------------------------------------------------------------
+
+/**
+ * 各角色實際會取用貼圖庫 `normal` 的組別（畫質允許法線貼圖時，見 `usesNormalMaps`）：
+ * - 外殼 `buildMergedSkinnedShell(textureSetId)`：chef／firefighter／worker = heavy_canvas、surgeon = cotton_fabric。
+ * - 道具 `createPropMaterialPair`：金屬 = brushed_metal；複合材質（`props/index.ts`）chef = cotton_fabric、其餘 = rubber_plastic。
+ * - 身體 `applyBodyMaterial`：布料混合只取 baseColor／orm，皮膚法線來自 GLB 內嵌貼圖 → 從不讀貼圖庫 `normal`。
+ * - leather：只寫在 OutfitSpec 宣告裡，沒有任何材質取用其 normal。
+ * `test/assets/textureLibrary.test.ts` 以真實 rig 的材質反查此表；改動外殼或道具貼圖組時測試會要求同步。
+ */
+export const NORMAL_MAP_TEXTURE_SETS: Readonly<Record<FighterId, readonly TextureSetId[]>> = {
+  chef: ['heavy_canvas', PROP_METAL_TEXTURE_SET, 'cotton_fabric'],
+  firefighter: ['heavy_canvas', PROP_METAL_TEXTURE_SET, 'rubber_plastic'],
+  surgeon: ['cotton_fabric', PROP_METAL_TEXTURE_SET, 'rubber_plastic'],
+  worker: ['heavy_canvas', PROP_METAL_TEXTURE_SET, 'rubber_plastic'],
+};
+
+/** 指定角色在此畫質下需要下載 `normal` 的貼圖組（low 或未指定畫質 → 空）。 */
+export function normalTextureSetsFor(
+  fighterIds: Iterable<FighterId>,
+  quality: QualityTier | undefined,
+): TextureSetId[] {
+  if (!quality || !usesNormalMaps(quality)) return [];
+  const out = new Set<TextureSetId>();
+  for (const id of fighterIds) for (const set of NORMAL_MAP_TEXTURE_SETS[id] ?? []) out.add(set);
+  return [...out];
 }
 
-function acquireTextures(manager?: THREE.LoadingManager): Promise<LoadedTextureLibrary> {
-  if (!textureEntry) {
-    const promise = loadTextureLibrary(manager);
-    const entry: Entry<LoadedTextureLibrary> = {
-      refs: 0,
-      promise,
-      value: null,
-      dispose: (lib) => {
-        for (const set of Object.values(lib)) {
-          set?.baseColor.dispose();
-          set?.normal?.dispose();
-          set?.orm?.dispose();
-        }
+/** 貼圖庫的單張網路請求（相對 BASE_URL 的網址）。預設實作經 assetRequestQueue；測試可注入假實作。 */
+export type TextureFetch = (relativeUrl: string, manager?: THREE.LoadingManager) => Promise<THREE.Texture>;
+
+/** 一份貼圖庫參照：`release` 一定要呼叫一次（成功或失敗皆然），重複呼叫無效。 */
+export interface TextureLibraryLease {
+  /** 全部組別的 baseColor／orm 與本次要求的 normal 都就緒後解析；未要求的組別 `normal` 為 null。 */
+  readonly library: Promise<LoadedTextureLibrary>;
+  readonly release: () => void;
+}
+
+export interface TextureLibraryCacheStats {
+  readonly active: boolean;
+  readonly refs: number;
+  /** 目前快取中（含載入中）的貼圖張數。 */
+  readonly textures: number;
+  /** 已要求 normal 的組別。 */
+  readonly normals: readonly TextureSetId[];
+}
+
+export interface TextureLibraryCache {
+  /** ref-count +1；已快取（或載入中）的貼圖不會重複下載，缺的 normal 才補抓。 */
+  acquire(normalSets: Iterable<TextureSetId>, manager?: THREE.LoadingManager): TextureLibraryLease;
+  stats(): TextureLibraryCacheStats;
+  /** 強制釋放全部貼圖（既有參照的 release 之後變成 no-op）。 */
+  clear(): void;
+}
+
+interface TextureSlot {
+  value: THREE.Texture | null;
+  promise: Promise<THREE.Texture>;
+}
+
+interface TextureLibraryEntry {
+  refs: number;
+  disposed: boolean;
+  /** 以相對網址為鍵：同一張貼圖在整份貼圖庫生命週期內只下載一次。 */
+  readonly slots: Map<string, TextureSlot>;
+}
+
+function configureLibraryTexture(tex: THREE.Texture, srgb: boolean): void {
+  tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = 4;
+  tex.needsUpdate = true;
+}
+
+/**
+ * 貼圖庫快取：單一共享 entry（ref-count），baseColor／orm 每組必載，normal 依 acquire 的要求增量補抓。
+ * 最後一份參照歸還時釋放全部貼圖；載入中的貼圖晚到時直接 dispose，不會洩漏。
+ */
+export function createTextureLibraryCache(fetchTexture: TextureFetch): TextureLibraryCache {
+  let current: TextureLibraryEntry | null = null;
+  const setIds = Object.keys(TEXTURE_SETS) as TextureSetId[];
+  const normalUrlToId = new Map(setIds.map((id) => [TEXTURE_SETS[id].normalUrl, id] as const));
+
+  const disposeEntry = (entry: TextureLibraryEntry): void => {
+    if (current === entry) current = null;
+    if (entry.disposed) return;
+    entry.disposed = true;
+    for (const slot of entry.slots.values()) slot.value?.dispose();
+  };
+
+  const load = (
+    entry: TextureLibraryEntry,
+    url: string,
+    srgb: boolean,
+    manager: THREE.LoadingManager | undefined,
+  ): Promise<THREE.Texture> => {
+    const cached = entry.slots.get(url);
+    if (cached) return cached.promise;
+    const slot: TextureSlot = { value: null, promise: Promise.resolve(null as unknown as THREE.Texture) };
+    slot.promise = fetchTexture(url, manager).then(
+      (tex) => {
+        configureLibraryTexture(tex, srgb);
+        if (entry.disposed) tex.dispose();
+        else slot.value = tex;
+        return tex;
       },
-    };
-    promise.then(
-      (v) => {
-        entry.value = v;
-        if (entry.refs <= 0 && textureEntry === entry) {
-          textureEntry = null;
-          entry.dispose(v);
-        }
-      },
-      () => {
-        if (textureEntry === entry) textureEntry = null;
+      (err: unknown) => {
+        // 失敗的單張不留在快取：之後的 acquire 只重抓這一張
+        if (entry.slots.get(url) === slot) entry.slots.delete(url);
+        throw err;
       },
     );
-    textureEntry = entry;
-  }
-  textureEntry.refs++;
-  return textureEntry.promise;
+    entry.slots.set(url, slot);
+    return slot.promise;
+  };
+
+  return {
+    acquire(normalSets, manager) {
+      const entry: TextureLibraryEntry = current ?? { refs: 0, disposed: false, slots: new Map() };
+      current = entry;
+      entry.refs++;
+      const wanted = [...new Set(normalSets)].filter((id) => id in TEXTURE_SETS);
+      const base = Promise.all(
+        setIds.map((id) =>
+          Promise.all([
+            load(entry, TEXTURE_SETS[id].baseColorUrl, true, manager),
+            load(entry, TEXTURE_SETS[id].ormUrl, false, manager),
+          ]),
+        ),
+      );
+      const normals = Promise.all(wanted.map((id) => load(entry, TEXTURE_SETS[id].normalUrl, false, manager)));
+      const library = Promise.all([base, normals]).then(([maps, normalMaps]) => {
+        const normalById = new Map(wanted.map((id, i) => [id, normalMaps[i] ?? null] as const));
+        const lib: Partial<Record<TextureSetId, LoadedTextureSet>> = {};
+        setIds.forEach((id, i) => {
+          const [baseColor, orm] = maps[i] as [THREE.Texture, THREE.Texture];
+          lib[id] = { baseColor, orm, normal: normalById.get(id) ?? null };
+        });
+        return lib as LoadedTextureLibrary;
+      });
+      let released = false;
+      return {
+        library,
+        release: () => {
+          if (released) return;
+          released = true;
+          entry.refs--;
+          if (entry.refs <= 0) disposeEntry(entry);
+        },
+      };
+    },
+    stats() {
+      const entry = current;
+      if (!entry) return { active: false, refs: 0, textures: 0, normals: [] };
+      const normals: TextureSetId[] = [];
+      for (const url of entry.slots.keys()) {
+        const id = normalUrlToId.get(url);
+        if (id) normals.push(id);
+      }
+      return { active: true, refs: entry.refs, textures: entry.slots.size, normals };
+    },
+    clear() {
+      if (current) disposeEntry(current);
+    },
+  };
 }
 
-function releaseTextures(): void {
-  const e = textureEntry;
-  if (!e) return;
-  e.refs--;
-  if (e.refs <= 0) {
-    textureEntry = null;
-    if (e.value) e.dispose(e.value);
-  }
+function fetchQueuedTexture(relativeUrl: string, manager?: THREE.LoadingManager): Promise<THREE.Texture> {
+  const loader = new THREE.TextureLoader(manager);
+  return assetRequestQueue.run(() => loader.loadAsync(resolveAssetUrl(relativeUrl)));
 }
+
+const textureCache = createTextureLibraryCache(fetchQueuedTexture);
 
 /**
  * 載入角色並建立獨立實例（同一角色可多次載入，例如鏡像戰 P1 primary / P2 alternate）。
@@ -235,10 +347,12 @@ export const loadCharacterRig: LoadCharacterRigExt = async (
   throwIfAborted(options.signal);
   const animUrl = contract.animationUrls?.[0];
   if (!animUrl) throw new Error(`${fighterId}: no animation library url`);
+  // 只為這位角色、這個畫質實際會用到的組別抓 normal（low 一張都不抓）；已快取的不重抓
+  const textureLease = textureCache.acquire(normalTextureSetsFor([fighterId], options.quality), options.manager);
   const releaseAll = (): void => {
     release(glbEntries, contract.modelUrl);
     release(animEntries, animUrl);
-    releaseTextures();
+    textureLease.release();
   };
   let base: GLTF;
   let anims: AnimSource;
@@ -247,7 +361,7 @@ export const loadCharacterRig: LoadCharacterRigExt = async (
     [base, anims, textures] = await Promise.all([
       acquireGlb(contract.modelUrl, options.manager),
       acquireAnims(animUrl, options.manager),
-      acquireTextures(options.manager),
+      textureLease.library,
     ]);
   } catch (err) {
     releaseAll();
@@ -276,13 +390,26 @@ export const loadCharacterRig: LoadCharacterRigExt = async (
   }
 };
 
+export interface PreloadCharacterOptions {
+  readonly manager?: THREE.LoadingManager;
+  /**
+   * 預計使用的畫質：非 low 時連同這些角色會用到的 normal 一起預載。
+   * 省略 = 只預載 baseColor／orm，normal 等到 `loadCharacterRig` 以實際畫質載入時才補抓。
+   */
+  readonly quality?: QualityTier;
+}
+
 /**
  * 預先下載指定角色共用資源（選角畫面可提早呼叫）；回傳的函式釋放這份預載參照。
+ * 第二個參數可直接傳 LoadingManager（舊簽名）或 `{ manager, quality }`。
  */
 export async function preloadCharacterAssets(
   fighterIds: readonly FighterId[],
-  manager?: THREE.LoadingManager,
+  managerOrOptions?: THREE.LoadingManager | PreloadCharacterOptions,
 ): Promise<() => void> {
+  const options: PreloadCharacterOptions =
+    managerOrOptions instanceof THREE.LoadingManager ? { manager: managerOrOptions } : (managerOrOptions ?? {});
+  const { manager } = options;
   const held: (() => void)[] = [];
   const tasks: Promise<unknown>[] = [];
   for (const id of new Set(fighterIds)) {
@@ -295,8 +422,9 @@ export async function preloadCharacterAssets(
     tasks.push(acquireAnims(animUrl, manager));
     held.push(() => release(animEntries, animUrl));
   }
-  tasks.push(acquireTextures(manager));
-  held.push(releaseTextures);
+  const textureLease = textureCache.acquire(normalTextureSetsFor(new Set(fighterIds), options.quality), manager);
+  tasks.push(textureLease.library);
+  held.push(textureLease.release);
   try {
     await Promise.all(tasks);
   } catch (err) {
@@ -313,7 +441,7 @@ export async function preloadCharacterAssets(
 
 /** 目前快取狀態（除錯與測試用）。 */
 export function characterCacheStats(): { glb: number; anims: number; textures: boolean } {
-  return { glb: glbEntries.size, anims: animEntries.size, textures: textureEntry !== null };
+  return { glb: glbEntries.size, anims: animEntries.size, textures: textureCache.stats().active };
 }
 
 /** 強制釋放所有共享快取（離開遊戲或熱重載時）。已建立的實例仍需各自 dispose。 */
@@ -322,7 +450,6 @@ export function releaseCharacterCache(): void {
   for (const e of animEntries.values()) if (e.value) e.dispose(e.value);
   glbEntries.clear();
   animEntries.clear();
-  if (textureEntry?.value) textureEntry.dispose(textureEntry.value);
-  textureEntry = null;
+  textureCache.clear();
   clearClipLibraryCache();
 }

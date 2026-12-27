@@ -53,6 +53,9 @@ export interface RigBuildOptions {
 }
 
 const TREMOR_BONES: readonly SemanticBone[] = ['spine_02', 'spine_03', 'neck', 'upperarm_l', 'upperarm_r', 'lowerarm_l', 'lowerarm_r'];
+/** postProcess 熱路徑用的唯讀軸（不得修改）。 */
+const AXIS_X: Readonly<THREE.Vector3> = new THREE.Vector3(1, 0, 0);
+type VisualFlagKey = keyof RigVisualFlags;
 
 interface PropSlot {
   readonly id: string;
@@ -248,11 +251,15 @@ export function createCharacterRig(fighterId: FighterId, options: RigBuildOption
   }
   const baseCastShadow = new Map(meshes.map((m) => [m, m.castShadow]));
 
+  // 兩個 Set 輪替 + 一個 hidden 暫存：動作切換時不配置新集合。
   let activeProps = new Set<string>();
+  let spareProps = new Set<string>();
+  const hidden = new Set<string>();
   const applyProps = (action: ActionState | null): void => {
-    const next = new Set<string>();
+    const next = spareProps;
+    next.clear();
     for (const s of slots) if (action && s.activeIn?.includes(action)) next.add(s.id);
-    const hidden = new Set<string>();
+    hidden.clear();
     for (const s of slots) if (next.has(s.id)) for (const h of s.placement?.hidesProps ?? []) hidden.add(h);
     for (const s of slots) {
       const active = !s.activeIn || next.has(s.id);
@@ -268,6 +275,7 @@ export function createCharacterRig(fighterId: FighterId, options: RigBuildOption
         s.paired.visible = show;
       }
     }
+    spareProps = activeProps;
     activeProps = next;
   };
   applyProps(null);
@@ -296,25 +304,30 @@ export function createCharacterRig(fighterId: FighterId, options: RigBuildOption
   const headBone = bonesByName.get(entry.bones.head);
   const tmpQ = new THREE.Quaternion();
   const tmpE = new THREE.Euler();
+  /** 上次套用到網格的 castShadow；相同就不逐網格重寫。 */
+  let appliedCastShadow: boolean | null = null;
+  /** pulseReaction 之後尚未經 fx.update 套用到 uniform。 */
+  let fxDirty = false;
 
   const assertAlive = (): void => {
     if (disposed) throw new Error(`CharacterRig(${fighterId}) used after dispose()`);
   };
 
+  // 每幀熱路徑：只用 tmpQ／tmpE 與模組級 AXIS_X，不建立閉包或向量。
   const postProcess = (): void => {
     if (fx.flags.paralysis) {
-      tremorBones.forEach((bone, i) => {
+      for (let i = 0; i < tremorBones.length; i += 1) {
         const a = 0.05 * Math.sin(time * 61 + i * 1.7) * Math.sin(time * 17 + i);
         tmpQ.setFromEuler(tmpE.set(a, a * 0.6, -a * 0.8));
-        bone.quaternion.multiply(tmpQ);
-      });
+        tremorBones[i]!.quaternion.multiply(tmpQ);
+      }
     }
     if (reaction > 0.01 && spine3) {
       const amp = (reactionKind === 'guard' ? 0.08 : 0.14) * reaction;
       // spine_03 的本地軸：Z ≈ 模型前方（見 rest 量測），繞本地 X 後仰
-      tmpQ.setFromAxisAngle(new THREE.Vector3(1, 0, 0), -amp);
+      tmpQ.setFromAxisAngle(AXIS_X, -amp);
       spine3.quaternion.multiply(tmpQ);
-      if (headBone) headBone.quaternion.multiply(tmpQ.setFromAxisAngle(new THREE.Vector3(1, 0, 0), -amp * 0.6));
+      if (headBone) headBone.quaternion.multiply(tmpQ.setFromAxisAngle(AXIS_X, -amp * 0.6));
     }
   };
 
@@ -330,6 +343,7 @@ export function createCharacterRig(fighterId: FighterId, options: RigBuildOption
     animator.update(state, dt);
     postProcess();
     fx.update(dt);
+    fxDirty = false;
   };
 
   // 初始姿勢：待機第 0 幀
@@ -369,15 +383,34 @@ export function createCharacterRig(fighterId: FighterId, options: RigBuildOption
     },
     setVisualFlags(flags: Partial<RigVisualFlags>): void {
       assertAlive();
+      // 整合層每幀都會傳完整旗標：只有值真的改變（或有未套用的脈衝）時才立即 fx.update(0)。
+      // fx.update(0) 在旗標與脈衝不變時是冪等的，略過不改變結果。
+      let changed = fxDirty;
+      if (!changed) {
+        const current = fx.flags as Readonly<Record<VisualFlagKey, unknown>>;
+        const next = flags as Readonly<Partial<Record<VisualFlagKey, unknown>>>;
+        for (const key in next) {
+          const value = next[key as VisualFlagKey];
+          if (value !== undefined && value !== current[key as VisualFlagKey]) {
+            changed = true;
+            break;
+          }
+        }
+      }
       fx.setFlags(flags);
       if (flags.visible !== undefined) root.visible = flags.visible;
-      if (flags.castShadow !== undefined) {
+      if (flags.castShadow !== undefined && flags.castShadow !== appliedCastShadow) {
+        appliedCastShadow = flags.castShadow;
         for (const m of meshes) m.castShadow = flags.castShadow && (baseCastShadow.get(m) ?? false);
       }
-      if (flags.hitFlash !== undefined || flags.opacity !== undefined || flags.invulnerable !== undefined) fx.update(0);
+      if (changed && (flags.hitFlash !== undefined || flags.opacity !== undefined || flags.invulnerable !== undefined)) {
+        fx.update(0);
+        fxDirty = false;
+      }
     },
     pulseReaction(kind: 'hit' | 'guard', strength = 1): void {
       assertAlive();
+      fxDirty = true;
       fx.pulse(kind, strength);
       reaction = Math.max(reaction, THREE.MathUtils.clamp(strength, 0, 1));
       reactionKind = kind;

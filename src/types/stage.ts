@@ -133,8 +133,14 @@ export interface StageSceneInstance {
   readonly stageId: StageId;
   /** 場地根節點；中心於原點、地面 y = 0。 */
   readonly root: Group;
-  /** PMREM 處理後的環境貼圖（PBR 反射主來源）。 */
+  /** PMREM 處理後的環境貼圖（PBR 反射主來源）。rebuildEnvironment() 後指向新貼圖（實作為 getter）。 */
   readonly envMap: Texture | null;
+  /**
+   * 以保留的程序化環境場景重新烘焙 envMap（webglcontextrestored 後由 BattleView 呼叫）：
+   * 成功後才釋放舊 renderTarget／貼圖並改指新貼圖；烘焙失敗保留舊值不丟錯。dispose() 後 no-op、回傳 null。
+   * 回傳目前 envMap。
+   */
+  rebuildEnvironment(renderer: WebGLRenderer): Texture | null;
   readonly background: Color | Texture | null;
   readonly fog: Fog | FogExp2 | null;
   /** 建議曝光（乘在 RENDER_CONVENTIONS.toneMappingExposure 上）。 */

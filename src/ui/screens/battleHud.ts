@@ -16,6 +16,15 @@ import {
   type StatusEffectKind,
 } from '../../types/combat';
 import { button, clearElement, el, setTextIfChanged } from '../dom';
+import {
+  applyAnnouncementCached,
+  applyBattleHudGlobalCached,
+  applyFighterHudCached,
+  createBattleHudGlobalCache,
+  createFighterHudWriteCache,
+  type FighterHudDomTargets,
+  type FighterHudWriteCache,
+} from '../domCache';
 import { formatUltimateReadyLabel, STATUS_META } from '../format';
 import type { GuideTabId } from '../modals';
 import {
@@ -67,6 +76,8 @@ interface CachedFighterHud {
   readonly comboBox: HTMLElement;
   readonly comboCount: HTMLElement;
   readonly comboDamage: HTMLElement;
+  readonly targets: FighterHudDomTargets;
+  readonly cache: FighterHudWriteCache;
   pipsCount: number;
 }
 
@@ -182,6 +193,26 @@ function createFighterHudDom(
     children: [comboCount, comboDamage],
   });
 
+  const targets: FighterHudDomTargets = {
+    hpValue,
+    hpFill,
+    hpTrail,
+    guardFill,
+    guardAlert,
+    mechName,
+    mechFill,
+    mechState,
+    invulnPill,
+    statusPills,
+    meterFill,
+    meterValue,
+    meterReady,
+    comboBox,
+    comboCount,
+    comboDamage,
+    getPipNodes: () => pipsRow.children,
+  };
+
   return {
     topCluster,
     meterCluster,
@@ -207,6 +238,8 @@ function createFighterHudDom(
       comboBox,
       comboCount,
       comboDamage,
+      targets,
+      cache: createFighterHudWriteCache(),
       pipsCount: 0,
     },
   };
@@ -403,109 +436,58 @@ export function renderBattleHud(
 
   updateInputLabels(ctx.getInputStatus());
 
+  const hudGlobalCache = createBattleHudGlobalCache();
+  const annTargets = { box: annBox, headline: annHeadline, subtext: annSubtext };
+  const globalTargets = {
+    root,
+    roundLabel,
+    timerValue,
+    announcement: annTargets,
+  };
+
   const applyFighter = (
     dom: CachedFighterHud,
     snap: HudFighterSnapshot,
     wins: number,
     roundsToWin: number,
   ): void => {
-    setTextIfChanged(dom.hpValue, `${snap.hp} / ${snap.maxHp}`);
-    dom.hpFill.style.width = `${snap.hpPct.toFixed(2)}%`;
-    dom.hpTrail.style.width = `${snap.trailPct.toFixed(2)}%`;
-    dom.hpFill.classList.toggle('is-low', snap.lowHp);
-
-    dom.guardFill.style.width = `${snap.guardPct.toFixed(2)}%`;
-    dom.guardFill.classList.toggle('is-low', snap.lowGuard);
-    dom.guardAlert.classList.toggle('is-hidden', !snap.guardBroken);
-
-    setTextIfChanged(dom.mechName, snap.mechanicName);
-    dom.mechFill.style.width = `${snap.mechanicPct.toFixed(2)}%`;
-    dom.mechFill.classList.toggle('is-active', snap.mechanicActive);
-    const mechText = snap.mechanicCooldownText
-      ? `冷卻 ${snap.mechanicCooldownText}`
-      : snap.mechanicActive
-        ? '強化啟動'
-        : `${Math.round(snap.mechanicPct)}%`;
-    setTextIfChanged(dom.mechState, mechText);
-
-    // BO3 勝場燈
+    let pipsRebuilt = false;
     if (dom.pipsCount !== roundsToWin) {
       clearElement(dom.pipsRow);
       for (let i = 0; i < roundsToWin; i += 1) {
         dom.pipsRow.appendChild(el('span', { className: 'hud-win-pip' }));
       }
       dom.pipsCount = roundsToWin;
+      pipsRebuilt = true;
     }
-    const pipNodes = dom.pipsRow.children;
-    for (let i = 0; i < pipNodes.length; i += 1) {
-      pipNodes[i]?.classList.toggle('is-won', i < wins);
-    }
-
-    // 狀態圖示（就地切換預先快取節點，戰鬥中零 DOM 重建）
-    dom.invulnPill.classList.toggle('is-hidden', !snap.invulnerable);
-    for (const kind of STATUS_EFFECT_KINDS) {
-      const pill = dom.statusPills[kind];
-      const active = snap.statuses.find((s) => s.kind === kind);
-      if (active) {
-        pill.root.classList.remove('is-hidden');
-        setTextIfChanged(pill.timeNode, active.remainingText);
-      } else {
-        pill.root.classList.add('is-hidden');
-      }
-    }
-
-    // 氣條
-    dom.meterFill.style.width = `${snap.meterPct.toFixed(2)}%`;
-    dom.meterFill.classList.toggle('is-full', snap.meterFull);
-    dom.meterReady.classList.toggle('is-hidden', !snap.meterFull);
-    setTextIfChanged(dom.meterValue, `${Math.round(snap.meterPct)}%`);
-
-    // 連段計數
-    if (snap.combo.visible) {
-      dom.comboBox.classList.remove('is-hidden');
-      dom.comboBox.style.opacity = snap.combo.opacity.toFixed(2);
-      setTextIfChanged(dom.comboCount, `${snap.combo.hits} HITS`);
-      setTextIfChanged(dom.comboDamage, `${snap.combo.damage} DMG`);
-    } else {
-      dom.comboBox.classList.add('is-hidden');
-    }
+    applyFighterHudCached(dom.targets, dom.cache, snap, wins, pipsRebuilt);
   };
 
   return {
     element: root,
     update(hud) {
       const snap = stepHudTracker(tracker, hud, prevHpRatios);
-      setTextIfChanged(
-        roundLabel,
-        snap.isFinalRound ? 'FINAL ROUND' : `ROUND ${snap.round}`,
-      );
-      setTextIfChanged(timerValue, snap.timer.text);
-      timerValue.classList.toggle('is-urgent', snap.timer.urgent);
-
       applyFighter(fightersDom[0], snap.fighters[0], snap.roundWins[0], snap.roundsToWin);
       applyFighter(fightersDom[1], snap.fighters[1], snap.roundWins[1], snap.roundsToWin);
 
       const showLetterbox = snap.slowMotion || (snap.announcement?.letterbox ?? false);
-      root.classList.toggle('is-cinematic', showLetterbox);
-
-      if (snap.announcement) {
-        annBox.classList.remove('is-hidden');
-        annBox.dataset.tone = snap.announcement.tone;
-        annBox.style.opacity = snap.announcement.opacity.toFixed(2);
-        setTextIfChanged(annHeadline, snap.announcement.headline);
-        setTextIfChanged(annSubtext, snap.announcement.subtext);
-      } else {
-        annBox.classList.add('is-hidden');
-      }
+      applyBattleHudGlobalCached(globalTargets, hudGlobalCache, {
+        roundText: snap.isFinalRound ? 'FINAL ROUND' : `ROUND ${snap.round}`,
+        timerText: snap.timer.text,
+        timerUrgent: snap.timer.urgent,
+        cinematic: showLetterbox,
+        announcement: snap.announcement,
+      });
       return snap.fighters[0].meterFull;
     },
     announce(announcement) {
       tracker.announcement = createActiveAnnouncement(announcement, data.fighters, controllers);
-      annBox.classList.remove('is-hidden');
-      annBox.dataset.tone = tracker.announcement.tone;
-      annBox.style.opacity = '1';
-      setTextIfChanged(annHeadline, tracker.announcement.headline);
-      setTextIfChanged(annSubtext, tracker.announcement.subtext);
+      applyAnnouncementCached(annTargets, hudGlobalCache, {
+        headline: tracker.announcement.headline,
+        subtext: tracker.announcement.subtext,
+        tone: tracker.announcement.tone,
+        opacity: 1,
+      });
     },
     setPaused(paused) {
       pauseOverlay.classList.toggle('is-hidden', !paused);

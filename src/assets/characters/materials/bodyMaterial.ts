@@ -26,7 +26,16 @@ export interface LoadedTextureSet {
   readonly orm: THREE.Texture | null;
 }
 
+/**
+ * 貼圖庫。`normal` 依需求載入：只有實際會用到該組法線貼圖的角色、且畫質允許法線貼圖時才非 null
+ * （見 `loader.ts` 的 `NORMAL_MAP_TEXTURE_SETS`）；身體材質的布料混合只取 baseColor／orm，從不讀 `normal`。
+ */
 export type LoadedTextureLibrary = Readonly<Partial<Record<TextureSetId, LoadedTextureSet>>>;
+
+/** 此畫質是否掛法線貼圖（low 一律不掛；loader 也據此決定要不要下載貼圖庫的 `normal`）。 */
+export function usesNormalMaps(quality: QualityTier): boolean {
+  return quality !== 'low';
+}
 
 /** 供 `materials/rigFx.ts` 讀寫的標準視覺旗標 uniform 介面。 */
 export interface RigFxUniforms {
@@ -270,7 +279,8 @@ export function applyBodyMaterial(
     color: 0xffffff,
     vertexColors: true,
     map: stdOrig?.map ?? null,
-    normalMap: quality === 'low' ? null : (stdOrig?.normalMap ?? null),
+    // 皮膚法線來自 GLB 內嵌貼圖；布料組的 `normal` 不參與混合
+    normalMap: usesNormalMaps(quality) ? (stdOrig?.normalMap ?? null) : null,
     roughnessMap: stdOrig?.roughnessMap ?? null,
     roughness: 1.0,
     metalness: 0.0,

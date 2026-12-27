@@ -6,7 +6,7 @@
 import * as THREE from 'three';
 import type { QualityTier } from '../../../types/assets';
 import type { BodyVertexClassification, LoadedTextureLibrary } from '../materials/bodyMaterial';
-import { attachRigFxToMaterial } from '../materials/bodyMaterial';
+import { attachRigFxToMaterial, usesNormalMaps } from '../materials/bodyMaterial';
 import type { ResolvedFighterPalette, TextureSetId } from '../materials/palettes';
 
 export interface ShellLayerSpec {
@@ -140,7 +140,7 @@ export function buildMergedSkinnedShell(
     color: 0xffffff,
     vertexColors: true,
     map: tex?.baseColor ?? null,
-    normalMap: quality === 'low' ? null : (tex?.normal ?? null),
+    normalMap: usesNormalMaps(quality) ? (tex?.normal ?? null) : null,
     roughnessMap: tex?.orm ?? null,
     aoMap: tex?.orm ?? null,
     roughness,

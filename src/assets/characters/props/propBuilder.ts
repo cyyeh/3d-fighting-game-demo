@@ -13,7 +13,7 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import type { QualityTier } from '../../../types/assets';
 import type { FighterId } from '../../../types/combat';
 import type { LoadedTextureLibrary } from '../materials/bodyMaterial';
-import { attachRigFxToMaterial } from '../materials/bodyMaterial';
+import { attachRigFxToMaterial, usesNormalMaps } from '../materials/bodyMaterial';
 import type { ResolvedFighterPalette, TextureSetId } from '../materials/palettes';
 
 export interface ColoredPart {
@@ -75,6 +75,9 @@ export interface PropMaterialPair {
   readonly composite: THREE.MeshStandardMaterial;
 }
 
+/** 所有角色道具金屬材質共用的貼圖組（複合材質的組別依角色而定，見 `props/index.ts`）。 */
+export const PROP_METAL_TEXTURE_SET: TextureSetId = 'brushed_metal';
+
 export function createPropMaterialPair(
   fighterId: FighterId,
   compositeTextureId: TextureSetId,
@@ -82,7 +85,7 @@ export function createPropMaterialPair(
   textures: LoadedTextureLibrary,
   quality: QualityTier,
 ): PropMaterialPair {
-  const metalTex = textures.brushed_metal;
+  const metalTex = textures[PROP_METAL_TEXTURE_SET];
   const compTex = textures[compositeTextureId] ?? textures.rubber_plastic;
 
   const metal = new THREE.MeshStandardMaterial({
@@ -90,7 +93,7 @@ export function createPropMaterialPair(
     color: 0xffffff,
     vertexColors: true,
     map: metalTex?.baseColor ?? null,
-    normalMap: quality === 'low' ? null : (metalTex?.normal ?? null),
+    normalMap: usesNormalMaps(quality) ? (metalTex?.normal ?? null) : null,
     roughnessMap: metalTex?.orm ?? null,
     aoMap: metalTex?.orm ?? null,
     metalness: 0.88,
@@ -103,7 +106,7 @@ export function createPropMaterialPair(
     color: 0xffffff,
     vertexColors: true,
     map: compTex?.baseColor ?? null,
-    normalMap: quality === 'low' ? null : (compTex?.normal ?? null),
+    normalMap: usesNormalMaps(quality) ? (compTex?.normal ?? null) : null,
     roughnessMap: compTex?.orm ?? null,
     aoMap: compTex?.orm ?? null,
     metalness: 0.08,

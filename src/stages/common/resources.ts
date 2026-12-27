@@ -113,7 +113,32 @@ export class ResourceTracker {
   }
 }
 
-/** 釋放程序化 envScene 內部所有暫時幾何、材質與貼圖（PMREM 烘焙後立即呼叫）。 */
+/**
+ * 只釋放 scene 內幾何、材質與貼圖在 renderer 上的 GPU 資源（dispatch 'dispose'），保留 JS 物件與場景圖，
+ * 之後再 render（例：context 恢復後重烘 envMap）時 three 會重新上傳。不清空 scene。
+ */
+export function releaseSceneGpuResources(scene: Scene): void {
+  const seen = new Set<Disposable>();
+  const release = (resource: Disposable): void => {
+    if (seen.has(resource)) return;
+    seen.add(resource);
+    resource.dispose();
+  };
+  scene.traverse((obj) => {
+    if (obj instanceof Mesh || obj instanceof Points || obj instanceof Line || obj instanceof Sprite) {
+      if (obj.geometry) release(obj.geometry);
+      const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const material of materials) {
+        if (!(material instanceof Material)) continue;
+        release(material);
+        for (const texture of collectMaterialTextures(material)) release(texture);
+      }
+    }
+  });
+  if (scene.background instanceof Texture) release(scene.background);
+}
+
+/** 釋放程序化 envScene 內部所有幾何、材質與貼圖並清空場景（場地 dispose 或建立失敗時呼叫）。 */
 export function disposeSceneObjects(scene: Scene): void {
   const tracker = new ResourceTracker();
   tracker.trackObject(scene);

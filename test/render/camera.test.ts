@@ -13,6 +13,9 @@ import {
   shakeWorldOffset,
   slewSide,
   solveGameplayFraming,
+  TOUCH_FRAMING,
+  framingProjection,
+  touchFramingInsets,
   type CameraPoint,
 } from '../../src/render/camera';
 import { CAMERA_CLEARANCE } from '../../src/types/stage';
@@ -538,5 +541,123 @@ describe('寬／窄螢幕鏡頭比例適配', () => {
     landscape.reset(p0, p1, ASPECT);
     const wide = landscape.update({ p0, p1, dt: 1 / 60, aspect: ASPECT, tick: 1, timeScale: 1, phase: 'fighting', smoke: false });
     expect(wide.fov).toBeLessThanOrEqual(LOCK_CAMERA.maxFovDeg);
+  });
+});
+
+/** 以觸控安全構圖（投影偏移）把世界點投到畫布 CSS px。 */
+function projectTouch(
+  framing: { position: CameraPoint; lookAt: CameraPoint; fov: number },
+  point: CameraPoint,
+  width: number,
+  height: number,
+): { x: number; y: number } {
+  const insets = touchFramingInsets(width, height);
+  const projection = framingProjection(width, height, insets);
+  const camera = new PerspectiveCamera(framing.fov, width / height, 0.1, 80);
+  camera.position.set(framing.position.x, framing.position.y, framing.position.z);
+  camera.lookAt(framing.lookAt.x, framing.lookAt.y, framing.lookAt.z);
+  camera.setViewOffset(width, height, projection.offsetX, projection.offsetY, width, height);
+  camera.updateMatrixWorld(true);
+  const ndc = new Vector3(point.x, point.y, point.z).project(camera);
+  return { x: ((ndc.x + 1) / 2) * width, y: ((1 - ndc.y) / 2) * height };
+}
+
+describe('觸控安全構圖（低高度橫屏、9 鍵叢集不遮右側對手）', () => {
+  it('只在橫屏且高度 ≤ 500 時啟用；直向、平板、桌機回傳 null', () => {
+    expect(touchFramingInsets(844, 390)).not.toBeNull();
+    expect(touchFramingInsets(780, 320)).not.toBeNull();
+    expect(touchFramingInsets(915, 412)).not.toBeNull();
+    expect(touchFramingInsets(390, 844)).toBeNull();
+    expect(touchFramingInsets(1024, 768)).toBeNull();
+    expect(touchFramingInsets(1366, 768)).toBeNull();
+    expect(touchFramingInsets(Number.NaN, 390)).toBeNull();
+    const insets = touchFramingInsets(844, 390)!;
+    expect(insets.right).toBeCloseTo(TOUCH_FRAMING.padReservePx / 844, 6);
+    expect(insets.left).toBeCloseTo(TOUCH_FRAMING.stickReservePx / 844, 6);
+    expect(insets.right).toBeGreaterThan(insets.left);
+  });
+
+  it('framingProjection：null 時與原構圖相同；有 inset 時收窄取景寬並把中心移到安全區中心', () => {
+    expect(framingProjection(1366, 768, null)).toEqual({ framingAspect: 1366 / 768, offsetX: 0, offsetY: 0 });
+    const projection = framingProjection(844, 390, { left: 0.2, right: 0.25, top: 0, bottom: 0 });
+    expect(projection.framingAspect).toBeCloseTo((844 * 0.55) / 390, 6);
+    // 右側保留較寬 → 視窗右移 → 畫面內容左移。
+    expect(projection.offsetX).toBeCloseTo((844 * 0.05) / 2, 6);
+    expect(projection.offsetY).toBe(0);
+    const extreme = framingProjection(400, 300, { left: 0.9, right: 0.9, top: 0, bottom: 0 });
+    expect(extreme.framingAspect).toBeGreaterThan(0);
+  });
+
+  for (const [width, height] of [
+    [844, 390],
+    [780, 320],
+  ] as const) {
+    it(`${width}×${height} 開局：右側對手胸口與身體右緣都在 9 鍵叢集左緣以左（含 iPhone 右安全區 47px）`, () => {
+      const p0 = { x: -3.5, y: 0, z: 0 };
+      const p1 = { x: 3.5, y: 0, z: 0 };
+      const projection = framingProjection(width, height, touchFramingInsets(width, height));
+      const framing = solveGameplayFraming({ p0, p1, previousSide: null, aspect: projection.framingAspect });
+      const padLeft = width - 47 - 180;
+      const chest = projectTouch(framing, { x: p1.x, y: 1.15, z: p1.z }, width, height);
+      const shoulder = projectTouch(framing, { x: p1.x + 0.35, y: 1.15, z: p1.z }, width, height);
+      expect(chest.x).toBeLessThan(padLeft);
+      expect(shoulder.x).toBeLessThan(padLeft);
+      // 左側角色也在搖桿區以右、雙方都在畫面內。
+      const left = projectTouch(framing, { x: p0.x, y: 1.15, z: p0.z }, width, height);
+      expect(left.x).toBeGreaterThan(47 + 100);
+      expect(chest.y).toBeGreaterThan(0);
+      expect(chest.y).toBeLessThan(height);
+
+      // 對照：未套觸控構圖時，右側對手胸口落在叢集範圍內（原問題重現）。
+      const desktop = solveGameplayFraming({ p0, p1, previousSide: null, aspect: width / height });
+      const before = project(desktop.position, desktop.lookAt, { x: p1.x, y: 1.15, z: p1.z }, width / height, desktop.fov);
+      expect(((before.x + 1) / 2) * width).toBeGreaterThan(padLeft);
+    });
+  }
+
+  it('不變量：觸控構圖開／關的鏡頭都在 CAMERA_CLEARANCE 內，開局 inputYaw 差 < 1e-6', () => {
+    const width = 844;
+    const height = 390;
+    const touchAspect = framingProjection(width, height, touchFramingInsets(width, height)).framingAspect;
+    const spawnOff = solveGameplayFraming({ p0: { x: -3.5, y: 0, z: 0 }, p1: { x: 3.5, y: 0, z: 0 }, previousSide: null, aspect: width / height });
+    const spawnOn = solveGameplayFraming({ p0: { x: -3.5, y: 0, z: 0 }, p1: { x: 3.5, y: 0, z: 0 }, previousSide: null, aspect: touchAspect });
+    expect(Math.abs(angleDiff(spawnOff.inputYaw, spawnOn.inputYaw))).toBeLessThan(1e-6);
+
+    const lockOff = createLockCamera();
+    const lockOn = createLockCamera();
+    const a = { x: -3.5, y: 0, z: 0, yaw: Math.PI / 2 };
+    const b = { x: 3.5, y: 0, z: 0, yaw: -Math.PI / 2 };
+    lockOff.reset(a, b, width / height);
+    lockOn.reset(a, b, touchAspect);
+    expect(Math.abs(angleDiff(lockOff.inputYaw, lockOn.inputYaw))).toBeLessThan(1e-6);
+
+    for (let i = 0; i < 240; i += 1) {
+      const angle = i * 0.37;
+      const radius = (i % 12) + 0.5;
+      const sep = 1 + (i % 9) * 1.4;
+      const mid = { x: Math.cos(angle) * radius, z: Math.sin(angle) * radius };
+      const p0 = { x: mid.x - sep / 2, y: (i % 5) * 0.4, z: mid.z };
+      const p1 = { x: mid.x + sep / 2, y: 0, z: mid.z + (i % 3) - 1 };
+      for (const aspect of [touchAspect, framingProjection(780, 320, touchFramingInsets(780, 320)).framingAspect]) {
+        const framing = solveGameplayFraming({ p0, p1, previousSide: null, aspect });
+        expect(Math.hypot(framing.position.x, framing.position.z)).toBeLessThanOrEqual(CAMERA_CLEARANCE.orbitMaxRadius + 1e-6);
+        expect(framing.position.y).toBeGreaterThanOrEqual(CAMERA_CLEARANCE.minHeight);
+        expect(framing.position.y).toBeLessThanOrEqual(CAMERA_CLEARANCE.maxHeight);
+        expect(Number.isFinite(framing.fov)).toBe(true);
+      }
+      const frame = lockOn.update({
+        p0: { ...p0, yaw: 0 },
+        p1: { ...p1, yaw: 0 },
+        dt: 1 / 60,
+        aspect: touchAspect,
+        tick: i,
+        timeScale: 1,
+        phase: 'fighting',
+        smoke: i % 7 === 0,
+      });
+      expect(Math.hypot(frame.position.x, frame.position.z)).toBeLessThanOrEqual(CAMERA_CLEARANCE.orbitMaxRadius + 1e-6);
+      expect(frame.position.y).toBeGreaterThanOrEqual(CAMERA_CLEARANCE.minHeight);
+      expect(frame.position.y).toBeLessThanOrEqual(CAMERA_CLEARANCE.maxHeight);
+    }
   });
 });

@@ -30,6 +30,19 @@ export function kelvinToColor(kelvin: number): Color {
   return new Color().setRGB(clamp01(r), clamp01(g), clamp01(b), SRGBColorSpace);
 }
 
+/**
+ * 是否建立次要動態光（陰影主光與唯一核心氛圍光以外的 Point／Spot／Directional／RectArea 光）。
+ * `low` 畫質省略以降低每像素光照成本；medium／high 維持完整光源配置（STAGE_CONTRACTS.measured 以 high 量測）。
+ */
+export function buildsSecondaryLights(quality: QualityTier): boolean {
+  return quality !== 'low';
+}
+
+/** `low` 畫質保留的唯一核心氛圍光之強度補償倍率（彌補被省略的補光）；medium／high 恆為 1。 */
+export function coreAccentGainForQuality(quality: QualityTier): number {
+  return quality === 'low' ? 1.25 : 1;
+}
+
 export function shadowMapSizeForQuality(quality: QualityTier): number {
   const desired = quality === 'low' ? 1024 : 2048;
   return Math.min(desired, STAGE_PERF_BUDGET.maxShadowMapSize);
