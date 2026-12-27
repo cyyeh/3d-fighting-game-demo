@@ -3,7 +3,8 @@
  * 端對端整合驗收（Playwright + Chromium WebGL，對 `vite preview` 的生產建置執行）。
  *
  * 用法：
- *   npm run build && npm run e2e                 完整驗收（PvE 基礎／進階、PvP、4 場地、BO3、KO、再戰／換角）
+ *   npm run build && npm run e2e                 完整驗收（12 職業 × 12 場地：標題／選角／選場地遍歷、PvE 基礎／進階、PvP BO3、KO、
+ *                                                再戰／換角、12 職業出招表、60 FPS 與 GPU 零洩漏迴圈）
  *   npm run e2e -- --quick                       快速冒煙（不打滿 BO3）
  *   npm run e2e -- --headed                      開啟可視瀏覽器
  *   npm run e2e -- --swiftshader                 強制軟體算繪（沒有 GPU 的 CI）
@@ -46,13 +47,55 @@ const ORIGIN = `http://127.0.0.1:${PORT}`;
 const ART = path.join(ROOT, 'e2e', 'artifacts');
 const VIEWPORT = { width: 1366, height: 768 }; // 常見筆電解析度
 
-const FIGHTERS = { chef: '中華主廚', firefighter: '消防員', surgeon: '外科醫師', worker: '建築工人' };
+const FIGHTERS = {
+  chef: '中華主廚',
+  firefighter: '消防員',
+  surgeon: '外科醫師',
+  worker: '建築工人',
+  police: '鎮暴警員',
+  mechanic: '汽修技師',
+  electrician: '高壓電工',
+  courier: '城市外送員',
+  boxer: '職業拳擊手',
+  barista: '精品咖啡師',
+  lumberjack: '伐木工',
+  scientist: '化學研究員',
+};
+const FIGHTER_IDS = Object.keys(FIGHTERS);
 const STAGES = {
   kitchen: '商用開放式廚房',
   warehouse: '火場倉庫／消防演練場',
   operating_room: '現代急診／手術室',
   construction_site: '高空鋼構工地',
+  subway_station: '深夜捷運月台',
+  auto_garage: '改裝汽修廠',
+  substation: '變電所機房',
+  night_market: '熱鬧夜市巷口',
+  boxing_gym: '職業拳擊擂台館',
+  coffee_roastery: '工業風咖啡烘焙館',
+  lumber_mill: '原木鋸木廠',
+  chemistry_lab: '現代化學實驗室',
 };
+const STAGE_IDS = Object.keys(STAGES);
+/** 各場地的主場職業（src/data/stages.ts homeFighter，一對一）。 */
+const STAGE_HOME = {
+  kitchen: 'chef',
+  warehouse: 'firefighter',
+  operating_room: 'surgeon',
+  construction_site: 'worker',
+  subway_station: 'police',
+  auto_garage: 'mechanic',
+  substation: 'electrician',
+  night_market: 'courier',
+  boxing_gym: 'boxer',
+  coffee_roastery: 'barista',
+  lumber_mill: 'lumberjack',
+  chemistry_lab: 'scientist',
+};
+/** 逐場地開戰陣容：主場職業 vs 往後第 5 張場地的主場職業（每組皆新舊職業交錯，12 職業各出場 2 次）。 */
+const STAGE_PAIRS = Object.fromEntries(STAGE_IDS.map((id, i) => [id, [STAGE_HOME[id], STAGE_HOME[STAGE_IDS[(i + 5) % STAGE_IDS.length]]]]));
+/** 60 FPS 目標（rAF 平均幀率與 p95 幀時間；主機 GPU 強於一般筆電，僅作回歸門檻）。 */
+const FPS_TARGET = { avgFps: 55, p95Ms: 20 };
 const ARENA_RADIUS = 12;
 
 // ---------------------------------------------------------------------------
@@ -294,6 +337,135 @@ function frameStats(frames) {
   };
 }
 
+const rosterCard = (id) => page.locator(`.ui-roster-card[data-fighter-id="${id}"]`);
+const stageCard = (id) => page.locator(`.ui-stage-card[data-stage-id="${id}"]`);
+
+async function rectOf(selector) {
+  return page.locator(selector).first().evaluate((node) => {
+    const r = node.getBoundingClientRect();
+    return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+  });
+}
+
+/**
+ * 截取區域畫面並在頁面內降採樣：回傳亮度標準差、非背景像素比例與 RGB 陣列，
+ * 供「3D 展示台有內容／換角或試演後畫面改變／異色材質與主色不同」比對。
+ */
+async function regionStats(rect) {
+  const clip = {
+    x: Math.max(0, Math.round(rect.left)),
+    y: Math.max(0, Math.round(rect.top)),
+    width: Math.max(1, Math.round(rect.width)),
+    height: Math.max(1, Math.round(rect.height)),
+  };
+  const png = await page.screenshot({ clip, scale: 'css' });
+  return page.evaluate(async (b64) => {
+    const img = new Image();
+    img.src = `data:image/png;base64,${b64}`;
+    await img.decode();
+    const w = 64;
+    const h = Math.max(1, Math.round((img.height / img.width) * 64));
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const g = c.getContext('2d');
+    g.drawImage(img, 0, 0, w, h);
+    const px = g.getImageData(0, 0, w, h).data;
+    const lum = [];
+    const rgb = [];
+    for (let i = 0; i < px.length; i += 4) {
+      lum.push(0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]);
+      rgb.push(px[i], px[i + 1], px[i + 2]);
+    }
+    const mean = lum.reduce((a, b) => a + b, 0) / lum.length;
+    const std = Math.sqrt(lum.reduce((a, b) => a + (b - mean) ** 2, 0) / lum.length);
+    const busy = lum.filter((v) => Math.abs(v - 13) > 18).length / lum.length;
+    return { std: Math.round(std * 10) / 10, mean: Math.round(mean * 10) / 10, busy: Math.round(busy * 1000) / 1000, lum: lum.map((v) => Math.round(v)), rgb };
+  }, png.toString('base64'));
+}
+
+function lumDiff(a, b) {
+  const n = Math.min(a.lum.length, b.lum.length);
+  let sum = 0;
+  for (let i = 0; i < n; i += 1) sum += Math.abs(a.lum[i] - b.lum[i]);
+  return Math.round((sum / Math.max(1, n)) * 10) / 10;
+}
+
+/** 逐像素 RGB 平均絕對差（0–255）：材質換色時色相改變，亮度差可能很小。 */
+function rgbDiff(a, b) {
+  const n = Math.min(a.rgb.length, b.rgb.length);
+  let sum = 0;
+  for (let i = 0; i < n; i += 1) sum += Math.abs(a.rgb[i] - b.rgb[i]);
+  return Math.round((sum / Math.max(1, n)) * 100) / 100;
+}
+
+/** 操作教學「N 職業出招表與機制」分頁：逐一切換 12 職業分頁，檢查名稱、機制與 8 招（含 1 招必殺）。 */
+async function auditMoveGuide(scope, highlighted = []) {
+  const modal = page.locator('.ui-modal-backdrop:not(.is-hidden)');
+  await modal.getByRole('button', { name: `${FIGHTER_IDS.length} 職業出招表與機制`, exact: true }).click();
+  const tabs = modal.locator('.ui-fighter-tabs [role="tab"]');
+  check(`${scope}：出招表分頁標籤「${FIGHTER_IDS.length} 職業出招表與機制」且有 ${FIGHTER_IDS.length} 個職業分頁`, (await tabs.count()) === FIGHTER_IDS.length, `${await tabs.count()} 個`);
+  const bad = [];
+  const starred = [];
+  for (const id of FIGHTER_IDS) {
+    const tab = modal.locator(`.ui-fighter-tabs [role="tab"][data-fighter-id="${id}"]`);
+    await tab.click();
+    const info = await page.evaluate((fighterId) => {
+      const root = document.querySelector('.ui-modal-backdrop:not(.is-hidden)');
+      const tabEl = root.querySelector(`.ui-fighter-tabs [data-fighter-id="${fighterId}"]`);
+      const tr = tabEl.getBoundingClientRect();
+      const bar = root.querySelector('.ui-fighter-tabs').getBoundingClientRect();
+      return {
+        head: root.querySelector('.ui-guide-fighter-head strong')?.textContent ?? '',
+        mechanic: root.querySelector('.ui-mechanic-tag')?.textContent ?? '',
+        cards: root.querySelectorAll('.ui-guide-move-card').length,
+        ultimates: root.querySelectorAll('.ui-guide-move-card.is-ultimate').length,
+        active: tabEl.classList.contains('is-active') && tabEl.getAttribute('aria-selected') === 'true',
+        tabText: tabEl.textContent ?? '',
+        tabInBar: tr.left >= bar.left - 1 && tr.right <= bar.right + 1 && tr.top >= bar.top - 1 && tr.bottom <= bar.bottom + 1,
+      };
+    }, id);
+    if (info.tabText.includes('★')) starred.push(id);
+    if (!(info.head.includes(FIGHTERS[id]) && /專屬機制/.test(info.mechanic) && info.cards === 8 && info.ultimates === 1 && info.active && info.tabInBar)) bad.push({ id, ...info });
+  }
+  check(`${scope}：逐一切換 ${FIGHTER_IDS.length} 職業分頁皆顯示名稱、專屬機制與 8 招（含 1 招必殺）且分頁捲入可視範圍`, bad.length === 0, bad.length ? bad.slice(0, 3) : `${FIGHTER_IDS.length}/${FIGHTER_IDS.length}`);
+  if (highlighted.length) {
+    check(`${scope}：對戰中的職業分頁標記 ★（${highlighted.join('／')}）`, highlighted.every((id) => starred.includes(id)) && starred.length === new Set(highlighted).size, starred);
+  }
+}
+
+/** 選角畫面：雙方同職業時 P2 標示「異色塗裝」且展示台 P2 換用異色材質（與主色塗裝的畫面差異顯著大於對照組）。 */
+async function scenarioMirrorAlt() {
+  log(`情境：${FIGHTER_IDS.length} 職業鏡像對戰異色塗裝（PvP 選角）`);
+  const pick = (slot, id) => rosterCard(id).getByRole('button', { name: slot === 0 ? 'P1' : 'P2', exact: true }).click();
+  const results = [];
+  for (const [i, id] of FIGHTER_IDS.entries()) {
+    const otherA = FIGHTER_IDS[(i + 1) % FIGHTER_IDS.length];
+    const otherB = FIGHTER_IDS[(i + 2) % FIGHTER_IDS.length];
+    await pick(0, id);
+    await pick(1, id);
+    await sleep(1300);
+    const win = await rectOf('.ui-showroom-window');
+    const p2Half = { left: win.left + win.width * 0.56, top: win.top, width: win.width * 0.44, height: win.height };
+    const altBadge = await page.locator('.ui-dossier-right .ui-alt-badge').isVisible().catch(() => false);
+    const plate = await page.locator('.ui-stage-plate.is-p2 .ui-plate-tag').innerText().catch(() => '');
+    const alt = await regionStats(p2Half);
+    await pick(0, otherA);
+    await sleep(1300);
+    const primary = await regionStats(p2Half);
+    const badgeAfter = await page.locator('.ui-dossier-right .ui-alt-badge').isVisible().catch(() => false);
+    await pick(0, otherB);
+    await sleep(1300);
+    const control = await regionStats(p2Half);
+    const altVsPrimary = rgbDiff(alt, primary);
+    const controlDiff = rgbDiff(primary, control);
+    const ok = altBadge && /異色/.test(plate) && !badgeAfter && alt.std > 8 && altVsPrimary > Math.max(2, controlDiff * 1.5);
+    results.push({ id, altVsPrimary, controlDiff, ok });
+    check(`鏡像異色「${FIGHTERS[id]}」：雙方同職業時 P2 標示異色塗裝且展示台換用異色材質（差異 > 對照組 ×1.5）`, ok, { altBadge, plate, badgeAfter, altVsPrimary, controlDiff, std: alt.std });
+  }
+  perf.mirrorAlt = results;
+}
+
 // ---------------------------------------------------------------------------
 // 實戰輸入機器人
 // ---------------------------------------------------------------------------
@@ -321,12 +493,16 @@ function createBot(layoutId, seed) {
   const rng = mulberry32(seed);
   let held = [];
   return {
-    async step(meterFull) {
+    async step(meterFull, me = null, foe = null) {
       const kb = page.keyboard;
+      // 鏡頭相對移動：↑／↓ 為畫面深度方向，左／右才是朝向對手（依雙方胸口螢幕 X 判斷），近戰職業才貼得上去
+      const towardRight = me?.chestScreen && foe?.chestScreen ? foe.chestScreen.x >= me.chestScreen.x : rng() < 0.5;
+      const toward = towardRight ? keys.right : keys.left;
+      const away = towardRight ? keys.left : keys.right;
       if (rng() < 0.2 || held.length === 0) {
         for (const k of held) await kb.up(k);
         const r = rng();
-        held = r < 0.55 ? [keys.up] : r < 0.7 ? [keys.up, keys.left] : r < 0.85 ? [keys.up, keys.right] : r < 0.93 ? [keys.left] : [keys.down];
+        held = r < 0.45 ? [toward] : r < 0.6 ? [toward, keys.up] : r < 0.75 ? [toward, keys.down] : r < 0.85 ? [keys.up] : r < 0.93 ? [keys.down] : [away];
         for (const k of held) await kb.down(k);
       }
       const r = rng();
@@ -372,7 +548,7 @@ async function fight(bots, { durationMs, stopWhen, sample }) {
     const taps = [];
     for (const { bot, slot } of bots) {
       const meter = s?.fighterDetail?.[slot]?.meter ?? 0;
-      const tap = await bot.step(meter >= 100);
+      const tap = await bot.step(meter >= 100, s?.fighterDetail?.[slot] ?? null, s?.fighterDetail?.[1 - slot] ?? null);
       if (tap) taps.push(tap);
     }
     for (const k of taps) await page.keyboard.down(k);
@@ -394,7 +570,7 @@ async function fight(bots, { durationMs, stopWhen, sample }) {
 // ---------------------------------------------------------------------------
 
 async function scenarioTitleAndGuides() {
-  log('情境 1：標題、教學出招表、系統設定');
+  log('情境 1：標題（12 職業展示）、教學出招表、系統設定');
   await page.goto(`${ORIGIN}/`, { waitUntil: 'load' });
   const s = await waitScreen('title', 20000);
   check('標題畫面載入（__ARENA__ 快照 screen=title）', s.screen === 'title');
@@ -405,20 +581,72 @@ async function scenarioTitleAndGuides() {
     s.device?.touch === false && s.device?.mobile === false && s.touch?.active === false && s.quality === 'medium',
     { device: s.device, touchActive: s.touch?.active, quality: s.quality },
   );
+  const title = await page.evaluate(() => {
+    const vw = innerWidth;
+    const vh = innerHeight;
+    const doc = document.documentElement;
+    const crests = [...document.querySelectorAll('.ui-title-crest')];
+    const outside = [];
+    const clipped = [];
+    const overlaps = [];
+    const blockers = [...document.querySelectorAll('.ui-title-actions button, .ui-title-heading, h1')].map((n) => n.getBoundingClientRect());
+    for (const c of crests) {
+      const r = c.getBoundingClientRect();
+      const name = c.querySelector('.ui-crest-name')?.textContent ?? '';
+      if (r.width === 0 || r.left < -1 || r.top < -1 || r.right > vw + 1 || r.bottom > vh + 1) outside.push(`${name} ${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.right)},${Math.round(r.bottom)}`);
+      for (const t of c.querySelectorAll('.ui-crest-role, .ui-crest-name, .ui-crest-stage')) {
+        if (t.scrollWidth > t.clientWidth + 1 || t.scrollHeight > t.clientHeight + 2) clipped.push(`${t.textContent} ${t.scrollWidth}/${t.clientWidth}`);
+      }
+      for (const b of blockers) {
+        const ix = Math.min(r.right, b.right) - Math.max(r.left, b.left);
+        const iy = Math.min(r.bottom, b.bottom) - Math.max(r.top, b.top);
+        if (ix > 1 && iy > 1) overlaps.push(name);
+      }
+    }
+    const strip = document.querySelector('.ui-title-roster-strip');
+    // 副標行寬：以 Range 取每一行的寬度（末行不得只剩孤字）
+    const sub = document.querySelector('.ui-title-sub');
+    const range = document.createRange();
+    if (sub) range.selectNodeContents(sub);
+    const lineWidths = {};
+    for (const r of sub ? range.getClientRects() : []) lineWidths[Math.round(r.top)] = (lineWidths[Math.round(r.top)] ?? 0) + r.width;
+    return {
+      subLines: Object.values(lineWidths).map(Math.round),
+      count: crests.length,
+      names: crests.map((c) => c.querySelector('.ui-crest-name')?.textContent ?? ''),
+      ids: crests.map((c) => c.dataset.fighterId),
+      strip: strip ? { scrollW: strip.scrollWidth, clientW: strip.clientWidth, scrollH: strip.scrollHeight, clientH: strip.clientHeight } : null,
+      page: { scrollW: doc.scrollWidth, scrollH: doc.scrollHeight, vw, vh },
+      outside,
+      clipped,
+      overlaps: [...new Set(overlaps)],
+    };
+  });
+  check(
+    `標題：${FIGHTER_IDS.length} 職業徽章依序展示（名稱與資料一致）`,
+    title.count === FIGHTER_IDS.length && FIGHTER_IDS.every((id, i) => title.ids[i] === id && title.names[i] === FIGHTERS[id]),
+    title.names.join('、'),
+  );
+  check(
+    `標題：${FIGHTER_IDS.length} 職業展示零溢位（徽章在視口內、文字不截斷、不壓到標題與按鈕、頁面無捲動）`,
+    title.outside.length === 0 && title.clipped.length === 0 && title.overlaps.length === 0 && title.page.scrollW <= title.page.vw + 1 && title.page.scrollH <= title.page.vh + 1 && title.strip && title.strip.scrollW <= title.strip.clientW + 1,
+    { outside: title.outside.slice(0, 3), clipped: title.clipped.slice(0, 3), overlaps: title.overlaps.slice(0, 3), page: title.page, strip: title.strip },
+  );
+  const lines = title.subLines;
+  check('標題副標無孤字換行（多行時末行 ≥ 首行 35%）', lines.length >= 1 && (lines.length === 1 || lines.at(-1) >= lines[0] * 0.35), lines);
   await screenshot('01-title');
 
   await clickButton('操作教學與出招表');
   check('操作教學與出招表彈窗開啟', await visible('.ui-modal-backdrop:not(.is-hidden) .ui-modal-title'));
-  for (const tab of ['鍵位與手把配置', '4 職業出招表與機制', '核心戰鬥規則']) {
+  for (const tab of ['鍵位與手把配置', '行動觸控操作', `${FIGHTER_IDS.length} 職業出招表與機制`, '核心戰鬥規則']) {
     await clickButton(tab);
     const text = await page.locator('.ui-modal-backdrop:not(.is-hidden) .ui-modal-body').innerText();
     check(`教學分頁「${tab}」有內容`, text.trim().length > 40, `${text.trim().length} 字`);
-    if (tab === '4 職業出招表與機制') {
-      const names = Object.values(FIGHTERS).filter((n) => text.includes(n));
-      check('出招表分頁可切換 4 職業', (await page.locator('.ui-modal-backdrop:not(.is-hidden) button').count()) >= 4 + 3, names.join('、'));
+    if (tab.endsWith('職業出招表與機制')) {
+      await screenshot('02-guide');
+      await auditMoveGuide('標題教學');
     }
   }
-  await screenshot('02-guide');
   await closeModal();
   check('教學彈窗關閉', !(await visible('.ui-modal-backdrop:not(.is-hidden)')));
 
@@ -436,30 +664,79 @@ async function scenarioTitleAndGuides() {
   await screenshot('03-mode-select');
 }
 
+/** 選角列：12 張職業卡依序、桌機全部可見（6×2）且不與 3D 展示台重疊。 */
+async function checkRosterDock(label) {
+  const dock = await page.evaluate(() => {
+    const win = document.querySelector('.ui-showroom-window').getBoundingClientRect();
+    const cards = [...document.querySelectorAll('.ui-roster-card')];
+    const vw = innerWidth;
+    const vh = innerHeight;
+    const out = [];
+    const hits = [];
+    const rows = new Set();
+    for (const c of cards) {
+      const r = c.getBoundingClientRect();
+      rows.add(Math.round(r.top));
+      if (r.left < -1 || r.top < -1 || r.right > vw + 1 || r.bottom > vh + 1) out.push(c.dataset.fighterId);
+      const ix = Math.min(win.right, r.right) - Math.max(win.left, r.left);
+      const iy = Math.min(win.bottom, r.bottom) - Math.max(win.top, r.top);
+      if (ix > 2 && iy > 2) hits.push(c.dataset.fighterId);
+    }
+    return { ids: cards.map((c) => c.dataset.fighterId), rows: rows.size, out, hits, win: [win.left, win.top, win.width, win.height].map(Math.round) };
+  });
+  check(
+    `${label}：${FIGHTER_IDS.length} 張職業卡依序、全部在視口內（${dock.rows} 列）且不遮擋 3D 展示台`,
+    dock.ids.length === FIGHTER_IDS.length && FIGHTER_IDS.every((id, i) => dock.ids[i] === id) && dock.out.length === 0 && dock.hits.length === 0 && dock.win[2] >= 400 && dock.win[3] >= 300,
+    dock,
+  );
+}
+
 async function scenarioCharacterSelectPve(difficulty, p1, p2, inspectRoster) {
   log(`情境：PvE（${difficulty}）選角 ${p1} vs ${p2}`);
   await page.locator('.ui-mode-card', { hasText: difficulty === 'basic' ? '單人對戰・基礎 AI' : '單人對戰・進階 AI' }).click();
   let s = await waitScreen('character_select');
   check(`選角畫面（PvE ${difficulty}）mode=pve`, s.mode === 'pve');
-  check('選角：4 位職業卡', (await page.locator('.ui-roster-card').count()) === 4);
+  check(`選角：${FIGHTER_IDS.length} 位職業卡`, (await page.locator('.ui-roster-card').count()) === FIGHTER_IDS.length);
 
   if (inspectRoster) {
-    for (const [id, name] of Object.entries(FIGHTERS)) {
-      await page.locator('.ui-roster-card', { hasText: name }).click();
-      await sleep(900);
+    await checkRosterDock('選角列（PvE）');
+    await sleep(800);
+    let prev = null;
+    const showroomStats = {};
+    for (const [i, [id, name]] of Object.entries(FIGHTERS).entries()) {
+      await rosterCard(id).click();
+      await sleep(1000);
       const rows = await page.locator('.ui-select-move-row').count();
       s = await snap();
-      check(`選角預覽「${name}」：出招表 ≥ 8 招、3D 展示台算繪`, rows >= 8 && s.render.calls > 0 && s.render.triangles > 1000, {
+      const dossier = await page.locator('.ui-dossier-left .ui-dossier-name').first().innerText().catch(() => '');
+      const win = await rectOf('.ui-showroom-window');
+      const now = await regionStats(win);
+      const diff = prev ? lumDiff(prev, now) : null;
+      check(`選角預覽「${name}」：資訊欄更新、出招表 8 招、3D 展示台算繪且畫面隨換角改變`, dossier.includes(name) && rows === 8 && s.render.calls > 0 && s.render.triangles > 1000 && now.std > 8 && (diff === null || diff > 1.5), {
         moves: rows,
         drawCalls: s.render.calls,
         triangles: s.render.triangles,
+        std: now.std,
+        diffFromPrev: diff,
       });
-      await screenshot(`04-select-${id}`);
+      // 招式試演：依序試演不同招（技能一～三、必殺），取 3 個時間點最大畫面變化
+      const rowIndex = 4 + (i % 4);
+      const row = page.locator('.ui-select-move-row').nth(rowIndex);
+      const moveName = (await row.locator('.ui-move-row-name').innerText().catch(() => '')).trim();
+      const base = await regionStats(win);
+      await row.click();
+      let maxDiff = 0;
+      for (let k = 0; k < 3; k += 1) {
+        await sleep(220);
+        maxDiff = Math.max(maxDiff, lumDiff(base, await regionStats(win)));
+      }
+      const previewing = await page.locator('.ui-select-move-row.is-previewing').count();
+      check(`「${name}」招式試演「${moveName}」：is-previewing 且展示台動作改變`, previewing >= 1 && maxDiff > 1.0, { previewing, diff: maxDiff });
+      showroomStats[id] = { calls: s.render.calls, triangles: s.render.triangles, std: now.std, previewDiff: maxDiff };
+      if (i % 4 === 0) await screenshot(`04-select-${id}`);
+      prev = await regionStats(win);
     }
-    // 試演招式
-    await page.locator('.ui-select-move-row').nth(4).click();
-    await sleep(700);
-    check('點擊招式可於展示台試演（is-previewing）', (await page.locator('.ui-select-move-row.is-previewing').count()) >= 1);
+    perf.showroom = showroomStats;
     await clickButton('完整出招表');
     check('選角畫面開啟完整出招表', await visible('.ui-modal-backdrop:not(.is-hidden) .ui-modal-title'));
     await closeModal();
@@ -473,9 +750,9 @@ async function scenarioCharacterSelectPve(difficulty, p1, p2, inspectRoster) {
 /** 在 PvE 選角畫面（pveStep 0）選定雙方並前往選場地。 */
 async function pickPve(p1, p2) {
   await waitScreen('character_select');
-  await page.locator('.ui-roster-card', { hasText: FIGHTERS[p1] }).click();
+  await rosterCard(p1).click();
   await clickButton('鎖定職業・選擇對手 →');
-  await page.locator('.ui-roster-card', { hasText: FIGHTERS[p2] }).click();
+  await rosterCard(p2).click();
   await clickButton('確認陣容・前往選場地 →');
   await waitScreen('stage_select');
 }
@@ -487,23 +764,76 @@ async function switchStage(p1, p2, stageId) {
   return scenarioStageSelect(stageId, false);
 }
 
-async function scenarioStageSelect(stageId, inspect) {
-  if (inspect) {
-    check('選場地：4 張場地卡', (await page.locator('.ui-stage-card').count()) === 4);
-    for (const name of Object.values(STAGES)) {
-      await page.locator('.ui-stage-card', { hasText: name }).click();
-      const selected = await page.locator('.ui-stage-card.is-selected').innerText();
-      check(`場地卡可選取「${name}」`, selected.includes(name));
-    }
-    await screenshot('05-stage-select');
+/** 選場地：逐一點選 12 張場地卡，卡片與詳情（名稱、主場職業、描述、規格）同步且不裁切；鍵盤依欄數導覽。 */
+async function inspectStageGrid() {
+  check(`選場地：${STAGE_IDS.length} 張場地卡（依序）`, (await page.locator('.ui-stage-card').count()) === STAGE_IDS.length);
+  const bad = [];
+  for (const id of STAGE_IDS) {
+    await stageCard(id).click();
+    await sleep(250);
+    const info = await page.evaluate((stageId) => {
+      const card = document.querySelector(`.ui-stage-card[data-stage-id="${stageId}"]`);
+      const selected = [...document.querySelectorAll('.ui-stage-card.is-selected')].map((n) => n.dataset.stageId);
+      const grid = document.querySelector('.ui-stage-grid').getBoundingClientRect();
+      const r = card.getBoundingClientRect();
+      const hero = document.querySelector('.ui-stage-detail-hero');
+      const actions = document.querySelector('.ui-stage-actions').getBoundingClientRect();
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      const hit = document.elementFromPoint(cx, cy);
+      return {
+        selected,
+        pressed: card.getAttribute('aria-pressed'),
+        heroTitle: hero?.querySelector('h3')?.textContent ?? '',
+        heroBadge: hero?.querySelector('.ui-badge')?.textContent ?? '',
+        homeTag: card.querySelector('.ui-stage-home-tag')?.textContent ?? '',
+        desc: document.querySelector('.ui-stage-detail-desc')?.textContent?.length ?? 0,
+        chips: document.querySelectorAll('.ui-stage-chips-block .ui-tag').length,
+        specs: document.querySelectorAll('.ui-stage-specs .ui-spec-item').length,
+        cardClipped: card.scrollHeight > card.clientHeight + 2,
+        heroClipped: hero ? hero.scrollHeight > hero.clientHeight + 1 : true,
+        inGrid: r.top >= grid.top - 1 && r.bottom <= grid.bottom + 1 && r.left >= grid.left - 1 && r.right <= grid.right + 1,
+        hitSelf: !!hit && card.contains(hit),
+        actionsVisible: actions.bottom <= innerHeight + 1 && actions.top >= 0,
+      };
+    }, id);
+    const home = FIGHTERS[STAGE_HOME[id]];
+    const ok =
+      info.selected.length === 1 && info.selected[0] === id && info.pressed === 'true' && info.heroTitle === STAGES[id] && info.heroBadge.includes(home) && info.homeTag.includes(home) &&
+      info.desc > 20 && info.chips >= 2 && info.specs === 3 && !info.cardClipped && !info.heroClipped && info.inGrid && info.hitSelf && info.actionsVisible;
+    if (!ok) bad.push({ id, ...info });
   }
-  await page.locator('.ui-stage-card', { hasText: STAGES[stageId] }).click();
+  check(`選場地：逐一點選 ${STAGE_IDS.length} 張場地卡，選取與詳情（名稱／主場職業／描述／規格／動態細節）同步、捲入可視且不裁切`, bad.length === 0, bad.length ? bad.slice(0, 2) : `${STAGE_IDS.length}/${STAGE_IDS.length}`);
+  // 鍵盤導覽：依實際欄數上下移動、左右逐張、R 隨機
+  await stageCard(STAGE_IDS[0]).click();
+  const cols = await page.evaluate(() => getComputedStyle(document.querySelector('.ui-stage-grid')).gridTemplateColumns.split(' ').filter(Boolean).length);
+  const selectedId = () => page.evaluate(() => document.querySelector('.ui-stage-card.is-selected')?.dataset.stageId);
+  await page.keyboard.press('ArrowRight');
+  const right = await selectedId();
+  await page.keyboard.press('ArrowDown');
+  const down = await selectedId();
+  await page.keyboard.press('KeyR');
+  const random = await selectedId();
+  check(
+    `選場地鍵盤導覽：→ 下一張、↓ 移動 ${cols} 欄、R 隨機換場地`,
+    cols >= 2 && right === STAGE_IDS[1] && down === STAGE_IDS[1 + cols] && random && random !== down,
+    { cols, right, down, random },
+  );
+  await sleep(500);
+  await screenshot('05-stage-select');
+}
+
+async function scenarioStageSelect(stageId, inspect) {
+  if (inspect) await inspectStageGrid();
+  await stageCard(stageId).click();
   await clickButton('進入競技場開戰');
   const loadStart = Date.now();
   const s = await waitScreen('battle', 60000);
   const loadMs = Date.now() - loadStart;
   check(`場地「${STAGES[stageId]}」載入進入對戰`, s.stageId === stageId, `${loadMs} ms`);
-  perf[stageId] = { ...(perf[stageId] ?? {}), loadMs };
+  perf.stageLoads ??= {};
+  (perf.stageLoads[stageId] ??= []).push(loadMs);
+  if (perf[stageId]?.loadMs === undefined) perf[stageId] = { ...(perf[stageId] ?? {}), loadMs };
   return s;
 }
 
@@ -673,7 +1003,7 @@ async function pause() {
 }
 
 async function scenarioPauseMenu() {
-  log('情境：暫停選單、暫停內教學、繼續');
+  log('情境：暫停選單、暫停內 12 職業出招表、繼續');
   await pause();
   check('Esc 暫停：pause overlay 顯示', await visible('.ui-pause-overlay:not(.is-hidden)'));
   const tickA = (await snap()).tick;
@@ -683,6 +1013,9 @@ async function scenarioPauseMenu() {
   await screenshot('pause-menu');
   await page.locator('.ui-pause-overlay').getByRole('button', { name: '操作教學與出招表', exact: true }).click();
   check('暫停內開啟教學與出招表', await visible('.ui-modal-backdrop:not(.is-hidden) .ui-modal-title'));
+  const inMatch = (await snap()).fighters;
+  await auditMoveGuide('暫停出招表', inMatch);
+  await screenshot('pause-guide');
   await closeModal();
   await page.locator('.ui-pause-overlay').getByRole('button', { name: '繼續對戰', exact: true }).click();
   const s = await waitFor((x) => x.paused === false, 'resume');
@@ -747,30 +1080,57 @@ async function scenarioGamepad() {
 }
 
 async function scenarioLeakLoop(stageCycle) {
-  log('情境：重複開戰 GPU 記憶體洩漏檢查');
+  log(`情境：重複開戰 GPU 記憶體洩漏檢查（${stageCycle.length / 2} 場地 × 2 輪，新舊職業交錯）`);
   const samples = [];
   for (let i = 0; i < stageCycle.length; i += 1) {
     const stageId = stageCycle[i];
-    await switchStage('chef', 'firefighter', stageId);
+    const [p1, p2] = STAGE_PAIRS[stageId];
+    await switchStage(p1, p2, stageId);
     await sleep(1500);
     const s = await snap();
-    samples.push({ stageId, geometries: s.render.geometries, textures: s.render.textures, programs: s.render.programs, gl: await glLive(), heapMB: await heapMB() });
+    samples.push({ stageId, fighters: [p1, p2], geometries: s.render.geometries, textures: s.render.textures, programs: s.render.programs, gl: await glLive(), heapMB: await heapMB() });
   }
   log(`洩漏迴圈樣本：${JSON.stringify(samples)}`);
-  // 同一場地第 1 次與第 2 次進場比較（存活 GL 物件不應成長）
+  // 同一場地＋同陣容第 1 輪與第 2 輪進場比較（存活 GL 物件與 three geometries 不應成長）
   const first = samples.slice(0, samples.length / 2);
   const second = samples.slice(samples.length / 2);
   let worst = { textures: 0, buffers: 0, geometries: 0 };
+  const perStage = {};
   first.forEach((a, i) => {
     const b = second[i];
+    const g = { textures: b.gl.textures - a.gl.textures, buffers: b.gl.buffers - a.gl.buffers, geometries: b.geometries - a.geometries };
+    perStage[a.stageId] = g;
     worst = {
-      textures: Math.max(worst.textures, b.gl.textures - a.gl.textures),
-      buffers: Math.max(worst.buffers, b.gl.buffers - a.gl.buffers),
-      geometries: Math.max(worst.geometries, b.geometries - a.geometries),
+      textures: Math.max(worst.textures, g.textures),
+      buffers: Math.max(worst.buffers, g.buffers),
+      geometries: Math.max(worst.geometries, g.geometries),
     };
   });
-  perf.leakLoop = { samples, worstGrowthSecondPass: worst };
-  check('重複開戰同場地：GL texture／buffer 與 three geometries 不成長', worst.textures <= 0 && worst.buffers <= 0 && worst.geometries <= 0, worst);
+  perf.leakLoop = { samples, perStage, worstGrowthSecondPass: worst };
+  check(
+    `重複開戰 ${first.length} 張場地 × 2 輪（新舊職業／場地）：GL texture／buffer 與 three geometries 成長皆 0`,
+    worst.textures <= 0 && worst.buffers <= 0 && worst.geometries <= 0,
+    { worst, perStage },
+  );
+}
+
+/** 逐一載入 12 張場地：3D 場景實際算繪、量測幀率（60 FPS 目標）與 draw calls。 */
+async function scenarioAllStages(bots, durationMs) {
+  log(`情境：逐一載入 ${STAGE_IDS.length} 張場地（新舊職業交錯）並量測效能`);
+  for (const stageId of STAGE_IDS) {
+    const [p1, p2] = STAGE_PAIRS[stageId];
+    const s0 = await switchStage(p1, p2, stageId);
+    check(`場地「${STAGES[stageId]}」開戰陣容 ${FIGHTERS[p1]} vs ${FIGHTERS[p2]}`, s0.fighters[0] === p1 && s0.fighters[1] === p2, s0.fighters);
+    await sleep(1500);
+    await screenshot(`07-battle-${stageId}`);
+    const s = await measurePerf(stageId, bots(), durationMs, { fighters: [p1, p2] });
+    const p = perf[stageId];
+    check(
+      `場地「${STAGES[stageId]}」3D 場景算繪且 ≈60 FPS（avg ≥ ${FPS_TARGET.avgFps}、p95 ≤ ${FPS_TARGET.p95Ms} ms）`,
+      s.screen === 'battle' && s.stageId === stageId && p.drawCallsAvg > 20 && p.trianglesAvg > 20000 && p.avgFps >= FPS_TARGET.avgFps && p.p95Ms <= FPS_TARGET.p95Ms,
+      `${p.avgFps} FPS，p95 ${p.p95Ms} ms，calls ${p.drawCallsAvg}/${p.drawCallsMax}，tris ${p.trianglesAvg}/${p.trianglesMax}，載入 ${p.loadMs} ms`,
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -904,17 +1264,17 @@ async function main() {
       loadedAppChunk,
     });
 
-    // 2. PvE 基礎：主廚 vs 消防員 @ 廚房，完整 BO3
-    await scenarioCharacterSelectPve('basic', 'chef', 'firefighter', true);
-    await scenarioStageSelect('kitchen', true);
+    // 2. PvE 基礎（新職業）：鎮暴警員 vs 汽修技師（基礎 AI）@ 深夜捷運月台，完整 BO3
+    await scenarioCharacterSelectPve('basic', 'police', 'mechanic', true);
+    await scenarioStageSelect('subway_station', true);
     await checkHud();
     await checkDesktopNoTouch();
-    await screenshot('06-battle-kitchen');
+    await screenshot('06-battle-subway_station');
     const soloBot = () => [{ bot: createBot('solo', 11), slot: 0 }];
-    await measurePerf('kitchen', soloBot(), QUICK ? 6000 : 12000);
     if (!QUICK) await playBo3(soloBot(), 'PvE基礎', 1);
+    else await fight(soloBot(), { durationMs: 5000 });
 
-    // 3. 再戰：回到第 1 回合 0–0
+    // 3. 再戰：回到第 1 回合 0–0；暫停選單與 12 職業出招表
     if (!QUICK) {
       await clickButton('再戰一場');
     } else {
@@ -925,31 +1285,28 @@ async function main() {
     await sleep(2000);
     await scenarioPauseMenu();
 
-    // 4. 其餘 3 張場地切換與效能（更換場地）
-    for (const stageId of ['warehouse', 'operating_room', 'construction_site']) {
-      await switchStage('chef', 'firefighter', stageId);
-      await sleep(1500);
-      await screenshot(`07-battle-${stageId}`);
-      await measurePerf(stageId, soloBot(), QUICK ? 6000 : 12000);
-    }
+    // 4. 逐一載入全部 12 張場地（3D 場景、60 FPS、draw calls）
+    await scenarioAllStages(soloBot, QUICK ? 4000 : 10000);
 
-    // 5. CPU 4× 降速（模擬一般筆電 CPU）下的幀率
+    // 5. CPU 4× 降速（模擬一般筆電 CPU）下的幀率（最後一張：現代化學實驗室）
     await cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
-    await measurePerf('construction_site_cpu4x', soloBot(), QUICK ? 5000 : 10000, { cpuThrottle: 4 });
+    const cpuKey = `${STAGE_IDS.at(-1)}_cpu4x`;
+    await measurePerf(cpuKey, soloBot(), QUICK ? 5000 : 10000, { cpuThrottle: 4 });
     await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+    check(`CPU 4× 降速（${STAGES[STAGE_IDS.at(-1)]}）≈60 FPS（avg ≥ ${FPS_TARGET.avgFps}）`, perf[cpuKey].avgFps >= FPS_TARGET.avgFps, `${perf[cpuKey].avgFps} FPS，p95 ${perf[cpuKey].p95Ms} ms`);
 
-    // 6. 重複開戰洩漏檢查（4 場地 × 2 輪）
-    const cycle = QUICK ? ['kitchen', 'warehouse', 'kitchen', 'warehouse'] : ['kitchen', 'warehouse', 'operating_room', 'construction_site', 'kitchen', 'warehouse', 'operating_room', 'construction_site'];
-    await scenarioLeakLoop(cycle);
+    // 6. 重複開戰洩漏檢查（12 場地 × 2 輪；快速模式 4 場地 × 2 輪）
+    const leakStages = QUICK ? ['kitchen', 'subway_station', 'boxing_gym', 'chemistry_lab'] : STAGE_IDS;
+    await scenarioLeakLoop([...leakStages, ...leakStages]);
 
-    // 7. 重新選角 → PvE 進階：外科醫師 vs 建築工人 @ 工地
+    // 7. 重新選角 → PvE 進階（新職業）：高壓電工 vs 城市外送員（進階 AI）@ 熱鬧夜市巷口
     await pauseAnd('重新選角');
     await waitScreen('character_select');
     await page.getByRole('button', { name: '← 返回模式', exact: true }).click();
     await waitScreen('mode_select');
     const titleHeap = await heapMB();
-    await scenarioCharacterSelectPve('advanced', 'surgeon', 'worker', false);
-    await scenarioStageSelect('construction_site', false);
+    await scenarioCharacterSelectPve('advanced', 'electrician', 'courier', false);
+    await scenarioStageSelect('night_market', false);
     if (!QUICK) await playBo3(soloBot(), 'PvE進階', 1);
     else {
       const ai = createAiTracker();
@@ -957,7 +1314,7 @@ async function main() {
       aiStats['PvE進階'] = ai.result();
     }
 
-    // 8. 換角 → Local PvP：建築工人 vs 外科醫師 @ 手術室
+    // 8. Local PvP（新職業）：12 職業鏡像異色 → 職業拳擊手 vs 精品咖啡師 @ 工業風咖啡烘焙館
     if (!QUICK) await clickButton('返回標題');
     else await pauseAnd('返回標題');
     await waitScreen('title');
@@ -965,13 +1322,17 @@ async function main() {
     await waitScreen('mode_select');
     await page.locator('.ui-mode-card', { hasText: '同機雙人對戰' }).click();
     await waitScreen('character_select');
-    await page.locator('.ui-roster-card', { hasText: FIGHTERS.worker }).getByRole('button', { name: 'P1', exact: true }).click();
-    await page.locator('.ui-roster-card', { hasText: FIGHTERS.surgeon }).getByRole('button', { name: 'P2', exact: true }).click();
+    await checkRosterDock('選角列（PvP）');
+    await scenarioMirrorAlt();
+    await screenshot('08-pvp-mirror');
+    await rosterCard('boxer').getByRole('button', { name: 'P1', exact: true }).click();
+    await rosterCard('barista').getByRole('button', { name: 'P2', exact: true }).click();
+    await sleep(600);
     await screenshot('08-pvp-select');
     await clickButton('確認雙方並選場地 →');
     let s = await waitScreen('stage_select');
-    check('PvP 選角：P1 建築工人、P2 外科醫師', s.mode === 'pvp' && s.fighters[0] === 'worker' && s.fighters[1] === 'surgeon', s.fighters);
-    await scenarioStageSelect('operating_room', false);
+    check('PvP 選角：P1 職業拳擊手、P2 精品咖啡師', s.mode === 'pvp' && s.fighters[0] === 'boxer' && s.fighters[1] === 'barista', s.fighters);
+    await scenarioStageSelect('coffee_roastery', false);
     await waitFor((x) => x.phase === 'fighting', 'pvp fighting', 15000);
     // 單鍵盤雙人分區：先隔離測試移動與出招，再雙方同時亂鬥
     const pos0 = (await snap()).fighterDetail;
@@ -1004,8 +1365,10 @@ async function main() {
       { bot: createBot('split_p1', 21), slot: 0 },
       { bot: createBot('split_p2', 37), slot: 1 },
     ];
-    s = await fight(pvpBots(), { durationMs: 8000 });
-    check('PvP 雙方同時操作皆造成傷害', s.hp[0] < hpStart[0] && s.hp[1] < hpStart[1], `${hpStart} → ${s.hp}`);
+    // 近戰職業（拳擊手）需先貼近：最多 25 秒，雙方都受到傷害即停止
+    const pvpStart = Date.now();
+    s = await fight(pvpBots(), { durationMs: 25000, stopWhen: (x) => x?.hp && x.hp[0] < hpStart[0] && x.hp[1] < hpStart[1] });
+    check('PvP 雙方同時操作皆造成傷害', s.hp[0] < hpStart[0] && s.hp[1] < hpStart[1], `${hpStart} → ${s.hp}（${((Date.now() - pvpStart) / 1000).toFixed(1)} s）`);
     await screenshot('09-pvp-battle');
     await scenarioGamepad();
     if (!QUICK) {

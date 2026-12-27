@@ -186,3 +186,53 @@ export function forEachWorldTriangleSample(
     }
   }
 }
+
+// ---------------------------------------------------------------------------
+// licenses/stages.md 解析（assetsAndLicenses 與 measure.report 共用）
+// ---------------------------------------------------------------------------
+
+export interface LicenseEntry {
+  headingId: string;
+  fields: Record<string, string>;
+}
+
+export const REQUIRED_LICENSE_FIELDS = ['ID', '名稱', '作者', '來源網址', '授權', '使用檔案', '修改說明'] as const;
+
+export function parseStageLicenses(markdown: string): Map<string, LicenseEntry> {
+  const entries = new Map<string, LicenseEntry>();
+  const sections = markdown.split(/^###\s+/m).slice(1);
+  for (const section of sections) {
+    const lines = section.split(/\r?\n/);
+    const headingId = (lines[0] ?? '').trim();
+    if (!headingId) continue;
+    const fields: Record<string, string> = {};
+    for (const line of lines.slice(1)) {
+      const m = line.match(/^-\s+\*\*(.+?)\*\*:\s*(.+)$/);
+      if (m && m[1] && m[2]) {
+        fields[m[1].trim()] = m[2].trim();
+      }
+    }
+    entries.set(headingId, { headingId, fields });
+  }
+  return entries;
+}
+
+/** 依 licenses/stages.md「使用檔案」欄位，反查某個 public/assets/stages 相對路徑所屬的授權 ID。 */
+export function licenseIdsForPaths(
+  entries: Map<string, LicenseEntry>,
+  relPaths: Iterable<string>,
+): Set<string> {
+  const fileToId = new Map<string, string>();
+  for (const [id, entry] of entries) {
+    const used = entry.fields['使用檔案'] ?? '';
+    for (const m of used.matchAll(/public\/assets\/stages\/([^\s`,]+)/g)) {
+      if (m[1]) fileToId.set(m[1], id);
+    }
+  }
+  const out = new Set<string>();
+  for (const rel of relPaths) {
+    const id = fileToId.get(rel);
+    if (id) out.add(id);
+  }
+  return out;
+}

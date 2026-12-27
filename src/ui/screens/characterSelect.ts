@@ -1,8 +1,10 @@
 /**
- * 4 職業 3D 選角預覽與出招說明畫面。
+ * 多職業 3D 選角預覽與出招說明畫面（資料驅動 ROSTER_ORDER，完整支援 12 職業）。
  * - 中央留出完全透明的 3D 展示台視窗（pointer-events: none），讓 ShowroomView 清楚顯示寫實角色與裝備。
+ * - 底部 .ui-roster-cards 採高度受控的響應式設計（桌機緊湊 6×2 網格、行動單列橫向捲動軌道），
+ *   保留既有 DOM 節點與捲動位置，並於選中／切換時自動 scrollIntoView，避免擠壓中央 3D 展示台與腳部。
  * - PvE：兩段式（先選自己獨秀預覽 → 鎖定後選 CPU 對手雙人同台，支援隨機對手）。
- * - Local PvP：雙人同時選角（P1 WASD + F/G，P2 方向鍵 + K/L，亦可滑鼠點選與鎖定）。
+ * - Local PvP：雙人同時選角（P1 WASD + F/G，P2 方向鍵 + K/L，亦可滑鼠／觸控點選 P1/P2 與鎖定）。
  * - 點擊任意招式列可即時透過 preview_fighters（pose = 招式槽位）在 3D 舞台試演動作。
  */
 
@@ -10,7 +12,15 @@ import { ROSTER, ROSTER_ORDER } from '../../data/roster';
 import type { InputStatus, ShowroomPose, UiIntent } from '../../game/contracts';
 import type { AIDifficulty, FighterId, GameMode, PlayerSlot } from '../../types/combat';
 import type { KeyboardLayoutId } from '../../types/input';
-import { button, clearElement, el } from '../dom';
+import {
+  button,
+  clearElement,
+  el,
+  measureGridColumns,
+  revealInSnapRail,
+  scrollElementIntoView,
+  setTextIfChanged,
+} from '../dom';
 import { buildFighterMoveRows, FIGHTER_STAT_LABELS } from '../format';
 import type { GuideTabId } from '../modals';
 import {
@@ -19,9 +29,10 @@ import {
   confirmSelectSlot,
   createCharacterSelectState,
   getConfirmedFighters,
-  moveSelectCursor,
+  moveSelectCursorInGrid,
   pickRandomFighter,
   pickSelectFighter,
+  type GridNavDirection,
 } from '../selectState';
 
 export interface CharacterSelectContext {
@@ -57,6 +68,37 @@ export function renderCharacterSelectScreen(
   const centerStage = el('div', { className: 'ui-showroom-window' });
   const rightPanel = el('aside', { className: 'ui-dossier ui-dossier-right' });
   const bottomDock = el('div', { className: 'ui-select-dock' });
+  const cardsRail = el('div', {
+    className: `ui-roster-cards${data.mode === 'pvp' ? ' is-pvp' : ''}`,
+    attrs: { role: 'listbox', 'aria-label': `職業角色列（共 ${ROSTER_ORDER.length} 位）` },
+  });
+  const dockActions = el('div', { className: 'ui-select-actions' });
+  bottomDock.append(cardsRail, dockActions);
+
+  interface RosterCardRefs {
+    readonly card: HTMLElement;
+    readonly p1Tag: HTMLElement;
+    readonly p2Tag: HTMLElement;
+    readonly p1PickBtn: HTMLButtonElement | null;
+    readonly p2PickBtn: HTMLButtonElement | null;
+  }
+
+  const cardRefs = new Map<FighterId, RosterCardRefs>();
+
+  const getActiveSlot = (): PlayerSlot =>
+    data.mode === 'pve' ? state.pveStep : !state.locked[0] ? 0 : 1;
+
+  const scrollSlotCardIntoView = (
+    slot: PlayerSlot,
+    inline: ScrollLogicalPosition = 'center',
+    instant = false,
+  ): void => {
+    const ref = cardRefs.get(state.cursors[slot]);
+    if (!ref) return;
+    // 行動單排橫滑軌道（scroll-snap）：nearest 改用吸附點感知的捲入，避免半露卡片被吸回原位
+    if (inline === 'nearest' && revealInSnapRail(cardsRail, ref.card)) return;
+    scrollElementIntoView(ref.card, { block: 'nearest', inline, instant });
+  };
 
   const emitPreview = (poseOverride?: { readonly slot: PlayerSlot; readonly pose: ShowroomPose }): void => {
     ctx.emit({
@@ -325,100 +367,48 @@ export function renderCharacterSelectScreen(
     });
     centerStage.appendChild(stagePlates);
 
-    // 4. Bottom Roster Dock + Actions
-    clearElement(bottomDock);
-    const activeSlot: PlayerSlot =
-      data.mode === 'pve' ? state.pveStep : !state.locked[0] ? 0 : 1;
-
-    const cards = el('div', {
-      className: 'ui-roster-cards',
-      children: ROSTER_ORDER.map((id) => {
-        const spec = ROSTER[id];
+    // 4. Bottom Roster Dock + Actions（保留既有 12 張職業卡 DOM 與橫滑位置，僅就地同步選中／鎖定標記）
+    const syncRosterCards = (): void => {
+      for (const id of ROSTER_ORDER) {
+        const ref = cardRefs.get(id);
+        if (!ref) continue;
         const isP1 = state.cursors[0] === id;
         const isP2 = !soloView && state.cursors[1] === id;
 
-        const card = el('div', {
-          className: `ui-roster-card ${isP1 ? 'is-p1' : ''} ${isP2 ? 'is-p2' : ''}`,
-          attrs: { style: `--card-accent: ${spec.visual.palette.accent}` },
-          children: [
-            el('div', {
-              className: 'ui-roster-card-top',
-              children: [
-                el('strong', { text: spec.name }),
-                el('div', {
-                  className: 'ui-cursor-markers',
-                  children: [
-                    isP1
-                      ? el('span', {
-                          className: `ui-cursor-tag is-p1 ${state.locked[0] ? 'is-locked' : ''}`,
-                          text: state.locked[0] ? 'P1 ✓' : 'P1',
-                        })
-                      : null,
-                    isP2
-                      ? el('span', {
-                          className: `ui-cursor-tag is-p2 ${state.locked[1] ? 'is-locked' : ''}`,
-                          text: `${data.mode === 'pve' ? 'CPU' : 'P2'}${state.locked[1] ? ' ✓' : ''}`,
-                        })
-                      : null,
-                  ],
-                }),
-              ],
-            }),
-            el('div', {
-              className: 'ui-roster-card-bottom',
-              children: [
-                el('span', { className: 'ui-roster-card-role', text: spec.role }),
-                data.mode === 'pvp'
-                  ? el('div', {
-                      className: 'ui-pvp-pick-row',
-                      children: [
-                        button(
-                          'P1',
-                          `ui-mini-pick is-p1 ${isP1 ? 'is-active' : ''}`,
-                          () => {
-                            if (state.locked[0]) cancelSelectSlot(state, 0);
-                            pickSelectFighter(state, 0, id);
-                            ctx.emit({ type: 'ui_sound', cue: 'confirm' });
-                            emitPreview();
-                            renderAll();
-                          },
-                          { onHover: hover, attrs: { title: '設為 P1 角色' } },
-                        ),
-                        button(
-                          'P2',
-                          `ui-mini-pick is-p2 ${isP2 ? 'is-active' : ''}`,
-                          () => {
-                            if (state.locked[1]) cancelSelectSlot(state, 1);
-                            pickSelectFighter(state, 1, id);
-                            ctx.emit({ type: 'ui_sound', cue: 'confirm' });
-                            emitPreview();
-                            renderAll();
-                          },
-                          { onHover: hover, attrs: { title: '設為 P2 角色' } },
-                        ),
-                      ],
-                    })
-                  : null,
-              ],
-            }),
-          ],
-        });
+        ref.card.classList.toggle('is-p1', isP1);
+        ref.card.classList.toggle('is-p2', isP2);
+        ref.card.setAttribute('aria-selected', String(isP1 || isP2));
 
-        card.addEventListener('click', (e) => {
-          if ((e.target as HTMLElement).closest('button')) return;
-          if (pickSelectFighter(state, activeSlot, id)) {
-            ctx.emit({ type: 'ui_sound', cue: 'confirm' });
-            emitPreview();
-            renderAll();
-          }
-        });
-        card.addEventListener('mouseenter', hover);
+        ref.p1Tag.classList.toggle('is-hidden', !isP1);
+        ref.p1Tag.classList.toggle('is-locked', state.locked[0]);
+        setTextIfChanged(ref.p1Tag, state.locked[0] ? 'P1 ✓' : 'P1');
 
-        return card;
-      }),
-    });
+        ref.p2Tag.classList.toggle('is-hidden', !isP2);
+        ref.p2Tag.classList.toggle('is-locked', state.locked[1]);
+        setTextIfChanged(
+          ref.p2Tag,
+          `${data.mode === 'pve' ? 'CPU' : 'P2'}${state.locked[1] ? ' ✓' : ''}`,
+        );
 
-    const dockActions = el('div', { className: 'ui-select-actions' });
+        ref.p1PickBtn?.classList.toggle('is-active', isP1);
+        ref.p2PickBtn?.classList.toggle('is-active', isP2);
+      }
+    };
+
+    syncRosterCards();
+
+    clearElement(dockActions);
+    const totalFighters = ROSTER_ORDER.length;
+    const p1Idx = ROSTER_ORDER.indexOf(state.cursors[0]) + 1;
+    const p2Idx = ROSTER_ORDER.indexOf(state.cursors[1]) + 1;
+    const counterText =
+      data.mode === 'pve'
+        ? state.pveStep === 0
+          ? `P1 ${p1Idx}/${totalFighters}・${p1Spec.name}`
+          : `CPU ${p2Idx}/${totalFighters}・${p2Spec.name}`
+        : `P1 ${p1Idx}/${totalFighters} · P2 ${p2Idx}/${totalFighters}`;
+    dockActions.appendChild(el('span', { className: 'ui-roster-counter ui-mono-value', text: counterText }));
+
     if (data.mode === 'pve' && state.pveStep === 0) {
       dockActions.append(
         button(
@@ -429,6 +419,7 @@ export function renderCharacterSelectScreen(
             confirmSelectSlot(state, 0);
             emitPreview({ slot: 0, pose: 'victory' });
             renderAll();
+            scrollSlotCardIntoView(1, 'center');
           },
           { onHover: hover },
         ),
@@ -444,6 +435,7 @@ export function renderCharacterSelectScreen(
             ctx.emit({ type: 'ui_sound', cue: 'confirm' });
             emitPreview();
             renderAll();
+            scrollSlotCardIntoView(1, 'center');
           },
           { onHover: hover },
         ),
@@ -515,9 +507,99 @@ export function renderCharacterSelectScreen(
       );
     }
 
-    bottomDock.append(cards, dockActions);
     ctx.onLayoutChange?.();
   };
+
+  // 一次性建立全部 12 張職業卡，保留橫向捲動位置並避免點擊重繪造成閃爍
+  for (const id of ROSTER_ORDER) {
+    const spec = ROSTER[id];
+    const p1Tag = el('span', { className: 'ui-cursor-tag is-p1 is-hidden', text: 'P1' });
+    const p2Tag = el('span', {
+      className: 'ui-cursor-tag is-p2 is-hidden',
+      text: data.mode === 'pve' ? 'CPU' : 'P2',
+    });
+
+    let p1PickBtn: HTMLButtonElement | null = null;
+    let p2PickBtn: HTMLButtonElement | null = null;
+    let pvpPickRow: HTMLElement | null = null;
+
+    if (data.mode === 'pvp') {
+      p1PickBtn = button(
+        'P1',
+        'ui-mini-pick is-p1',
+        () => {
+          if (state.locked[0]) cancelSelectSlot(state, 0);
+          pickSelectFighter(state, 0, id);
+          ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+          emitPreview();
+          renderAll();
+          scrollSlotCardIntoView(0, 'nearest');
+        },
+        { onHover: hover, attrs: { title: '設為 P1 角色' } },
+      );
+      p2PickBtn = button(
+        'P2',
+        'ui-mini-pick is-p2',
+        () => {
+          if (state.locked[1]) cancelSelectSlot(state, 1);
+          pickSelectFighter(state, 1, id);
+          ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+          emitPreview();
+          renderAll();
+          scrollSlotCardIntoView(1, 'nearest');
+        },
+        { onHover: hover, attrs: { title: '設為 P2 角色' } },
+      );
+      pvpPickRow = el('div', {
+        className: 'ui-pvp-pick-row',
+        children: [p1PickBtn, p2PickBtn],
+      });
+    }
+
+    const card = el('div', {
+      className: 'ui-roster-card',
+      attrs: {
+        role: 'option',
+        'aria-selected': 'false',
+        style: `--card-accent: ${spec.visual.palette.accent}`,
+      },
+      dataset: { fighterId: id },
+      children: [
+        el('div', {
+          className: 'ui-roster-card-top',
+          children: [
+            el('strong', { text: spec.name }),
+            el('div', {
+              className: 'ui-cursor-markers',
+              children: [p1Tag, p2Tag],
+            }),
+          ],
+        }),
+        el('div', {
+          className: 'ui-roster-card-bottom',
+          children: [
+            el('span', { className: 'ui-roster-card-role', text: spec.role }),
+            pvpPickRow,
+          ],
+        }),
+      ],
+    });
+
+    card.addEventListener('click', (e) => {
+      if ((e.target as HTMLElement).closest('button')) return;
+      const slot = getActiveSlot();
+      if (pickSelectFighter(state, slot, id)) {
+        ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+        emitPreview();
+        renderAll();
+        scrollSlotCardIntoView(slot, 'nearest');
+      }
+    });
+    card.addEventListener('mouseenter', hover);
+
+    cardsRail.appendChild(card);
+    cardRefs.set(id, { card, p1Tag, p2Tag, p1PickBtn, p2PickBtn });
+  }
 
   const middle = el('div', {
     className: 'ui-select-middle',
@@ -525,9 +607,22 @@ export function renderCharacterSelectScreen(
   });
   root.append(headerBar, middle, bottomDock);
 
-  // 初始化即送出 3D 展示台預覽
+  // 初始化即送出 3D 展示台預覽，並將預設焦點角色捲入可視範圍
   emitPreview();
   renderAll();
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => scrollSlotCardIntoView(getActiveSlot(), 'center', true));
+  }
+
+  const navigateSlot = (slot: PlayerSlot, direction: GridNavDirection): void => {
+    const cols = measureGridColumns(cardsRail);
+    if (moveSelectCursorInGrid(state, slot, direction, cols)) {
+      ctx.emit({ type: 'ui_sound', cue: 'hover' });
+      emitPreview();
+      renderAll();
+      scrollSlotCardIntoView(slot, 'center');
+    }
+  };
 
   return {
     element: root,
@@ -541,6 +636,7 @@ export function renderCharacterSelectScreen(
         cancelSelectSlot(state, 1);
         emitPreview();
         renderAll();
+        scrollSlotCardIntoView(0, 'center');
         return true;
       }
       return false;
@@ -550,19 +646,19 @@ export function renderCharacterSelectScreen(
       if (data.mode === 'pve') {
         const slot: PlayerSlot = state.pveStep;
         if (code === 'ArrowRight' || code === 'KeyD') {
-          if (moveSelectCursor(state, slot, 1)) {
-            ctx.emit({ type: 'ui_sound', cue: 'hover' });
-            emitPreview();
-            renderAll();
-          }
+          navigateSlot(slot, 'right');
           return true;
         }
         if (code === 'ArrowLeft' || code === 'KeyA') {
-          if (moveSelectCursor(state, slot, -1)) {
-            ctx.emit({ type: 'ui_sound', cue: 'hover' });
-            emitPreview();
-            renderAll();
-          }
+          navigateSlot(slot, 'left');
+          return true;
+        }
+        if (code === 'ArrowDown' || code === 'KeyS') {
+          navigateSlot(slot, 'down');
+          return true;
+        }
+        if (code === 'ArrowUp' || code === 'KeyW') {
+          navigateSlot(slot, 'up');
           return true;
         }
         if (code === 'KeyR' && state.pveStep === 1) {
@@ -572,6 +668,7 @@ export function renderCharacterSelectScreen(
           ctx.emit({ type: 'ui_sound', cue: 'confirm' });
           emitPreview();
           renderAll();
+          scrollSlotCardIntoView(1, 'center');
           return true;
         }
         if (code === 'Enter' || code === 'Space' || code === 'KeyF' || code === 'KeyJ') {
@@ -583,6 +680,7 @@ export function renderCharacterSelectScreen(
           } else {
             emitPreview({ slot, pose: 'victory' });
             renderAll();
+            scrollSlotCardIntoView(1, 'center');
           }
           return true;
         }
@@ -595,27 +693,28 @@ export function renderCharacterSelectScreen(
           } else {
             emitPreview();
             renderAll();
+            scrollSlotCardIntoView(0, 'center');
           }
           return true;
         }
         return false;
       }
 
-      // Local PvP: P1 WASD + F/G; P2 Arrow + K/L
-      if (code === 'KeyA' || code === 'KeyW') {
-        if (moveSelectCursor(state, 0, -1)) {
-          ctx.emit({ type: 'ui_sound', cue: 'hover' });
-          emitPreview();
-          renderAll();
-        }
+      // Local PvP: P1 WASD + F/G; P2 Arrow + K/L（依實際欄數對齊上下步進）
+      if (code === 'KeyA') {
+        navigateSlot(0, 'left');
         return true;
       }
-      if (code === 'KeyD' || code === 'KeyS') {
-        if (moveSelectCursor(state, 0, 1)) {
-          ctx.emit({ type: 'ui_sound', cue: 'hover' });
-          emitPreview();
-          renderAll();
-        }
+      if (code === 'KeyD') {
+        navigateSlot(0, 'right');
+        return true;
+      }
+      if (code === 'KeyW') {
+        navigateSlot(0, 'up');
+        return true;
+      }
+      if (code === 'KeyS') {
+        navigateSlot(0, 'down');
         return true;
       }
       if (code === 'KeyF') {
@@ -641,20 +740,20 @@ export function renderCharacterSelectScreen(
         return true;
       }
 
-      if (code === 'ArrowLeft' || code === 'ArrowUp') {
-        if (moveSelectCursor(state, 1, -1)) {
-          ctx.emit({ type: 'ui_sound', cue: 'hover' });
-          emitPreview();
-          renderAll();
-        }
+      if (code === 'ArrowLeft') {
+        navigateSlot(1, 'left');
         return true;
       }
-      if (code === 'ArrowRight' || code === 'ArrowDown') {
-        if (moveSelectCursor(state, 1, 1)) {
-          ctx.emit({ type: 'ui_sound', cue: 'hover' });
-          emitPreview();
-          renderAll();
-        }
+      if (code === 'ArrowRight') {
+        navigateSlot(1, 'right');
+        return true;
+      }
+      if (code === 'ArrowUp') {
+        navigateSlot(1, 'up');
+        return true;
+      }
+      if (code === 'ArrowDown') {
+        navigateSlot(1, 'down');
         return true;
       }
       if (code === 'KeyK') {

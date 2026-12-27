@@ -22,7 +22,7 @@ import { screenMoveToWorld } from '../types/input';
 import { canStartMove } from './availability';
 import { CORE_CONSTANTS } from './constants';
 import type { InternalFighter } from './fighter';
-import { FIGHTER_TUNING, getMoveFrameData, scaleFrameDataForAdrenaline } from './frameData';
+import { FIGHTER_TUNING, getMoveFrameData, resolveMoveVariant, scaleFrameDataForAdrenaline } from './frameData';
 import type { MoveFrameData } from './frameData';
 import {
   BUFFER_BUTTON_PRIORITY,
@@ -33,10 +33,11 @@ import type { BufferedButton } from './inputBuffer';
 import { cloneVec3, normalizeXZ, rightFromYaw } from './math';
 import {
   consumeChefHeatForSkill2,
+  consumeExpansionMoveResources,
   consumeFirefighterWater,
   consumeSurgeonAedForSkill2,
 } from './mechanics';
-import { hasStatus, syncSuperArmorStatus } from './status';
+import { dashDistanceFactor, hasStatus, syncSuperArmorStatus, walkSpeedFactor } from './status';
 
 export function isReactionAction(state: ActionState): boolean {
   return (REACTION_ACTION_STATES as readonly ActionState[]).includes(state);
@@ -47,7 +48,7 @@ export function getLastActiveFrame(move: MoveFrameData, heatEnhanced: boolean): 
   let last = move.startup;
   let foundWindow = false;
   for (const w of move.windows) {
-    if (w.requiresHeatEnhanced && !heatEnhanced) continue;
+    if ((w.requiresHeatEnhanced || w.requiresEnhanced) && !heatEnhanced) continue;
     foundWindow = true;
     if (w.end > last) last = w.end;
   }
@@ -82,7 +83,7 @@ export function syncActionProgress(internal: InternalFighter): void {
   } else {
     a.normalized = a.totalFrames > 0 ? Math.min(1, a.frame / a.totalFrames) : 1;
     a.phase = isAttackAction(a.state)
-      ? computeMovePhase(internal.activeMoveData, a.frame, internal.heatEnhancedMove)
+      ? computeMovePhase(internal.activeMoveData, a.frame, internal.enhancedMove)
       : 'none';
   }
   syncInvulnerableFrames(internal);
@@ -131,11 +132,11 @@ export function enterAction(
   internal.executedSpawns.clear();
   internal.hasConnected = false;
   internal.hasHit = false;
-  internal.heatEnhancedMove = false;
-  internal.waterProjectileWeak = false;
+  internal.enhancedMove = false;
+  internal.moveWeak = false;
   internal.ultimateLockedTarget = null;
   internal.counterTriggered = false;
-  internal.helmetCounterArmed = false;
+  internal.counterArmed = false;
   internal.moveTargetPos = null;
   internal.moveSideBackDir = null;
 
@@ -361,37 +362,41 @@ function startAttackMove(
 ): void {
   const f = internal.state;
   const moveId = moveIdOf(f.fighterId, slot);
-  const baseData = getMoveFrameData(moveId);
+  // 機制驅動變體依「扣資源前」的狀態挑選（docs/expansion-12-spec.md §2.3、§3），再套用腎上腺素縮放
+  const baseData = resolveMoveVariant(getMoveFrameData(moveId), f);
   const moveData = hasStatus(f, 'adrenaline') ? scaleFrameDataForAdrenaline(baseData) : baseData;
 
   // 扣減資源與記錄招式執行旗標
-  let heatEnhanced = false;
-  let waterWeak = false;
+  let enhanced = false;
+  let weak = false;
 
   if (slot === 'ultimate') {
     f.meter = Math.max(0, f.meter - COMBAT_BASELINE.ultimateMeterCost);
     if (f.fighterId === 'firefighter') {
-      waterWeak = consumeFirefighterWater(internal, 'water_dragon', tick, events);
+      weak = consumeFirefighterWater(internal, 'water_dragon', tick, events);
     }
   } else if (moveId === 'chef:skill_2') {
-    heatEnhanced = consumeChefHeatForSkill2(internal, tick, events);
+    enhanced = consumeChefHeatForSkill2(internal, tick, events);
   } else if (moveId === 'firefighter:skill_1') {
-    waterWeak = consumeFirefighterWater(internal, 'water_jet', tick, events);
+    weak = consumeFirefighterWater(internal, 'water_jet', tick, events);
   } else if (moveId === 'surgeon:skill_2') {
     consumeSurgeonAedForSkill2(internal, tick, events);
   }
+  const expansion = consumeExpansionMoveResources(internal, moveId, tick, events);
+  enhanced = enhanced || expansion.enhanced;
+  weak = weak || expansion.weak;
 
   enterAction(internal, slot, moveId, moveData.totalFrames, moveData);
-  internal.heatEnhancedMove = heatEnhanced;
-  internal.waterProjectileWeak = waterWeak;
+  internal.enhancedMove = enhanced;
+  internal.moveWeak = weak;
 
   // 若為建築工人必殺，鎖定起手時對手位置
   if (moveId === 'worker:ultimate') {
     internal.moveTargetPos = { x: opponent.state.position.x, z: opponent.state.position.z };
   }
 
-  // 若為消防員濃煙掩護，計算側後位移方向
-  if (moveId === 'firefighter:skill_3') {
+  // 側後位移招式（消防員濃煙掩護、電工絕緣閃步、研究員中和氣幕）：計算側後位移方向
+  if (moveData.motion.some((m) => m.direction === 'side_back')) {
     const fwd = forwardFromYaw(f.facingYaw);
     const right = rightFromYaw(f.facingYaw);
     // 依移動輸入決定偏左或偏右，無輸入預設偏右後
@@ -451,6 +456,8 @@ function startDash(
   enterAction(internal, 'dash', null, tuning.dashFrames);
   internal.dashDir.x = dir.x;
   internal.dashDir.z = dir.z;
+  // chill_slow 於衝刺開始時鎖定衝刺距離倍率（§4.1）
+  internal.dashScale = dashDistanceFactor(f);
   f.velocity.x = 0;
   f.velocity.z = 0;
   syncActionProgress(internal);
@@ -472,9 +479,7 @@ function startJump(
 ): void {
   const f = internal.state;
   const tuning = FIGHTER_TUNING[f.fighterId];
-  const slow = hasStatus(f, 'burn_slow') ? CORE_CONSTANTS.HOT_OIL_BURN_SLOW_MAGNITUDE : 0;
-  const adren = hasStatus(f, 'adrenaline') ? 1 + CORE_CONSTANTS.SURGEON_ADRENALINE_MAGNITUDE : 1;
-  const speed = tuning.walkSpeed * (1 - slow) * adren;
+  const speed = tuning.walkSpeed * walkSpeedFactor(f);
 
   enterAction(internal, 'jump', null, CORE_CONSTANTS.JUMP_TOTAL_FRAMES);
   f.grounded = false;

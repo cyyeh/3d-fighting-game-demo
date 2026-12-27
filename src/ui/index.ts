@@ -561,14 +561,19 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
 export {
   buildControlBindingRows,
   buildFighterMoveRows,
+  buildLoadingTips,
   formatCooldownSeconds,
   formatGamepadButton,
   formatKeyCode,
   formatKeyList,
+  formatMoveListTabLabel,
   formatRoundEndReason,
   formatRoundTimer,
+  formatTitleSubtitle,
   formatUltimateReadyLabel,
   getKeyHintForButton,
+  LOADING_TIPS,
+  STATUS_META,
   TOUCH_BUTTON_SHORT_LABELS,
 } from './format';
 export {
@@ -586,8 +591,12 @@ export {
   createCharacterSelectState,
   getConfirmedFighters,
   moveSelectCursor,
+  moveSelectCursorInGrid,
   pickRandomFighter,
+  pickRandomStage,
   pickSelectFighter,
+  stepGridIndex,
+  stepStageSelection,
 } from './selectState';
 export {
   areNormalizedRectsEqual,

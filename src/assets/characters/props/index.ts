@@ -1,5 +1,5 @@
 /**
- * 四職業道具建構工廠與靜態三角面量測輔助函式。
+ * 12 職業道具建構工廠與靜態三角面量測輔助函式。
  * 每位角色的道具共享 ≤ 2 個材質（metal + composite），每件道具為 1 個 draw call、三角面 ≤ 3,000。
  */
 
@@ -27,11 +27,22 @@ import {
   buildImpactDrillGeometry,
   buildSledgehammerGeometry,
 } from './workerProps';
+import { BARISTA_PROP_KIT } from './baristaProps';
+import { BOXER_PROP_KIT } from './boxerProps';
+import { COURIER_PROP_KIT } from './courierProps';
+import { ELECTRICIAN_PROP_KIT } from './electricianProps';
+import { LUMBERJACK_PROP_KIT } from './lumberjackProps';
+import { MECHANIC_PROP_KIT } from './mechanicProps';
+import { POLICE_PROP_KIT } from './policeProps';
+import { SCIENTIST_PROP_KIT } from './scientistProps';
 import {
   createPropMaterialPair,
   geometryTriangleCount,
   makePropMesh,
+  type FighterPropKit,
 } from './propBuilder';
+
+export type { FighterPropKit, PropBuildEntry } from './propBuilder';
 
 export interface BuiltFighterProps {
   /** 主道具節點（以 propId 為鍵）。 */
@@ -45,59 +56,56 @@ export interface BuiltFighterProps {
   readonly totalTriangles: number;
 }
 
-const COMPOSITE_TEX_BY_FIGHTER: Readonly<Record<FighterId, TextureSetId>> = {
-  chef: 'cotton_fabric',
-  firefighter: 'rubber_plastic',
-  surgeon: 'rubber_plastic',
-  worker: 'rubber_plastic',
+/** 12 職業道具套件：composite 貼圖組 + 道具清單（新增 8 職業由 `props/<id>Props.ts` 匯出 `<ID>_PROP_KIT`）。 */
+const PROP_KITS: Readonly<Record<FighterId, FighterPropKit>> = {
+  chef: {
+    compositeTexture: 'cotton_fabric',
+    defs: [
+      { id: 'spatula', materialKind: 'metal', buildGeometry: () => buildSpatulaGeometry() },
+      { id: 'wok', materialKind: 'metal', buildGeometry: () => buildWokGeometry() },
+      { id: 'chef_hat', materialKind: 'composite', buildGeometry: (p) => buildChefHatGeometry(p) },
+    ],
+  },
+  firefighter: {
+    compositeTexture: 'rubber_plastic',
+    defs: [
+      { id: 'fire_axe', materialKind: 'metal', buildGeometry: (p) => buildFireAxeGeometry(p) },
+      { id: 'water_nozzle', materialKind: 'metal', buildGeometry: () => buildWaterNozzleGeometry() },
+      { id: 'water_tank', materialKind: 'metal', buildGeometry: (p) => buildWaterTankGeometry(p) },
+      { id: 'helmet', materialKind: 'composite', buildGeometry: (p) => buildFireHelmetGeometry(p) },
+    ],
+  },
+  surgeon: {
+    compositeTexture: 'rubber_plastic',
+    defs: [
+      { id: 'scalpel', materialKind: 'metal', buildGeometry: () => buildScalpelGeometry() },
+      { id: 'aed_paddles', materialKind: 'composite', buildGeometry: (p) => buildAedPaddleGeometry(p), paired: true },
+      { id: 'adrenaline_pen', materialKind: 'composite', buildGeometry: (p) => buildAdrenalinePenGeometry(p) },
+      { id: 'stethoscope', materialKind: 'metal', buildGeometry: () => buildStethoscopeGeometry() },
+    ],
+  },
+  worker: {
+    compositeTexture: 'rubber_plastic',
+    defs: [
+      { id: 'sledgehammer', materialKind: 'metal', buildGeometry: (p) => buildSledgehammerGeometry(p) },
+      { id: 'impact_drill', materialKind: 'composite', buildGeometry: (p) => buildImpactDrillGeometry(p) },
+      { id: 'hard_hat', materialKind: 'composite', buildGeometry: (p) => buildHardHatGeometry(p), markHardHat: true },
+    ],
+  },
+  police: POLICE_PROP_KIT,
+  mechanic: MECHANIC_PROP_KIT,
+  electrician: ELECTRICIAN_PROP_KIT,
+  courier: COURIER_PROP_KIT,
+  boxer: BOXER_PROP_KIT,
+  barista: BARISTA_PROP_KIT,
+  lumberjack: LUMBERJACK_PROP_KIT,
+  scientist: SCIENTIST_PROP_KIT,
 };
 
-interface PropBuildEntry {
-  readonly id: string;
-  readonly materialKind: 'metal' | 'composite';
-  readonly buildGeometry: (palette: ResolvedFighterPalette) => THREE.BufferGeometry;
-  readonly paired?: boolean;
-  readonly markHardHat?: boolean;
+/** 某角色道具套件的 composite 貼圖組（loader 的 normal 表與測試對照用）。 */
+export function propCompositeTextureOf(fighterId: FighterId): TextureSetId {
+  return PROP_KITS[fighterId].compositeTexture;
 }
-
-const PROP_DEFINITIONS: Readonly<Record<FighterId, readonly PropBuildEntry[]>> = {
-  chef: [
-    { id: 'spatula', materialKind: 'metal', buildGeometry: () => buildSpatulaGeometry() },
-    { id: 'wok', materialKind: 'metal', buildGeometry: () => buildWokGeometry() },
-    { id: 'chef_hat', materialKind: 'composite', buildGeometry: (p) => buildChefHatGeometry(p) },
-  ],
-  firefighter: [
-    { id: 'fire_axe', materialKind: 'metal', buildGeometry: (p) => buildFireAxeGeometry(p) },
-    { id: 'water_nozzle', materialKind: 'metal', buildGeometry: () => buildWaterNozzleGeometry() },
-    { id: 'water_tank', materialKind: 'metal', buildGeometry: (p) => buildWaterTankGeometry(p) },
-    { id: 'helmet', materialKind: 'composite', buildGeometry: (p) => buildFireHelmetGeometry(p) },
-  ],
-  surgeon: [
-    { id: 'scalpel', materialKind: 'metal', buildGeometry: () => buildScalpelGeometry() },
-    {
-      id: 'aed_paddles',
-      materialKind: 'composite',
-      buildGeometry: (p) => buildAedPaddleGeometry(p),
-      paired: true,
-    },
-    {
-      id: 'adrenaline_pen',
-      materialKind: 'composite',
-      buildGeometry: (p) => buildAdrenalinePenGeometry(p),
-    },
-    { id: 'stethoscope', materialKind: 'metal', buildGeometry: () => buildStethoscopeGeometry() },
-  ],
-  worker: [
-    { id: 'sledgehammer', materialKind: 'metal', buildGeometry: (p) => buildSledgehammerGeometry(p) },
-    { id: 'impact_drill', materialKind: 'composite', buildGeometry: (p) => buildImpactDrillGeometry(p) },
-    {
-      id: 'hard_hat',
-      materialKind: 'composite',
-      buildGeometry: (p) => buildHardHatGeometry(p),
-      markHardHat: true,
-    },
-  ],
-};
 
 export function buildFighterProps(
   fighterId: FighterId,
@@ -107,12 +115,12 @@ export function buildFighterProps(
 ): BuiltFighterProps {
   const mats = createPropMaterialPair(
     fighterId,
-    COMPOSITE_TEX_BY_FIGHTER[fighterId],
+    PROP_KITS[fighterId].compositeTexture,
     palette,
     textures,
     quality,
   );
-  const defs = PROP_DEFINITIONS[fighterId];
+  const defs = PROP_KITS[fighterId].defs;
   const meshes: Record<string, THREE.Mesh> = {};
   const pairedMeshes: Record<string, THREE.Mesh> = {};
   const triangleCounts: Record<string, number> = {};
@@ -157,7 +165,7 @@ export function measureFighterProps(fighterId: FighterId): {
   readonly propMaterials: number;
 } {
   const palette = resolveFighterPalette(fighterId, 'primary');
-  const defs = PROP_DEFINITIONS[fighterId];
+  const defs = PROP_KITS[fighterId].defs;
   const perProp: Record<string, number> = {};
   let totalTriangles = 0;
   for (const def of defs) {

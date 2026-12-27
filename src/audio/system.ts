@@ -49,12 +49,34 @@ function createNoop(initial: AudioSettings): AudioSystem {
   };
 }
 
-const AMBIENCE: Record<StageId, { frequency: number; type: BiquadFilterType; gain: number }> = {
-  kitchen: { frequency: 700, type: 'bandpass', gain: 0.03 },
-  warehouse: { frequency: 180, type: 'lowpass', gain: 0.04 },
-  operating_room: { frequency: 1800, type: 'highpass', gain: 0.015 },
-  construction_site: { frequency: 420, type: 'lowpass', gain: 0.035 },
+export interface AmbienceProfile {
+  frequency: number;
+  type: BiquadFilterType;
+  gain: number;
+}
+
+/**
+ * 12 張場地各一組底噪。數值對齊 src/stages/STAGE_AMBIENCE.md 的環境音描述：
+ * 低通＝轟鳴／燃燒／人聲，帶通＝工具與鋸片，高通＝蒸氣、空調與層流。
+ */
+const AMBIENCE: Record<StageId, AmbienceProfile> = {
+  kitchen: { frequency: 320, type: 'lowpass', gain: 0.038 },
+  warehouse: { frequency: 140, type: 'lowpass', gain: 0.048 },
+  operating_room: { frequency: 2200, type: 'highpass', gain: 0.012 },
+  construction_site: { frequency: 480, type: 'bandpass', gain: 0.032 },
+  subway_station: { frequency: 90, type: 'lowpass', gain: 0.05 },
+  auto_garage: { frequency: 240, type: 'bandpass', gain: 0.036 },
+  substation: { frequency: 70, type: 'lowpass', gain: 0.046 },
+  night_market: { frequency: 780, type: 'bandpass', gain: 0.034 },
+  boxing_gym: { frequency: 180, type: 'lowpass', gain: 0.03 },
+  coffee_roastery: { frequency: 1600, type: 'highpass', gain: 0.02 },
+  lumber_mill: { frequency: 1100, type: 'bandpass', gain: 0.028 },
+  chemistry_lab: { frequency: 2600, type: 'highpass', gain: 0.011 },
 };
+
+export function ambienceFor(stageId: StageId): AmbienceProfile {
+  return AMBIENCE[stageId];
+}
 
 function createLive(context: AudioContext, initial: AudioSettings): AudioSystem {
   const settings: AudioSettings = {

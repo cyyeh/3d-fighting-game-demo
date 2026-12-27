@@ -40,7 +40,7 @@
   - `public/assets/characters/textures/cotton_fabric/cotton_fabric_basecolor_1k.jpg`
   - `public/assets/characters/textures/cotton_fabric/cotton_fabric_normal_1k.jpg`
   - `public/assets/characters/textures/cotton_fabric/cotton_fabric_orm_1k.jpg`
-- **修改說明**: 下載 Poly Haven 1K JPG（`Diffuse`、`nor_gl`、`arm`）。將原圖 1024×1025 統一調整為標準 1024×1024；`basecolor` 經去飽和並亮度正規化為中性淺灰以利四職業服裝色票著色，`normal`（OpenGL +Y）與 `orm`（R=AO、G=Roughness、B=Metalness）維持線性空間並最佳化 JPEG 壓縮。
+- **修改說明**: 下載 Poly Haven 1K JPG（`Diffuse`、`nor_gl`、`arm`）。將原圖 1024×1025 統一調整為標準 1024×1024；`basecolor` 經去飽和並亮度正規化為中性淺灰以利多職業服裝色票著色，`normal`（OpenGL +Y）與 `orm`（R=AO、G=Roughness、B=Metalness）維持線性空間並最佳化 JPEG 壓縮。
 
 ### 4. `ph-denim-fabric`
 
@@ -97,7 +97,7 @@
 ### 8. `project-procedural-props`
 
 - **ID**: `project-procedural-props`
-- **名稱**: 四職業程序化 PBR 裝備道具與蒙皮服裝外殼件
+- **名稱**: 12 職業程序化 PBR 裝備道具、蒙皮服裝外殼件與語意骨骼關鍵影格片段
 - **作者**: 本專案開發團隊（原創）
 - **來源網址**: 本專案原始碼（無外部下載連結）
 - **授權**: CC0 1.0 Universal (CC0 1.0)
@@ -106,5 +106,50 @@
   - `src/assets/characters/props/firefighterProps.ts`
   - `src/assets/characters/props/surgeonProps.ts`
   - `src/assets/characters/props/workerProps.ts`
+  - `src/assets/characters/props/policeProps.ts`
+  - `src/assets/characters/props/mechanicProps.ts`
+  - `src/assets/characters/props/electricianProps.ts`
+  - `src/assets/characters/props/courierProps.ts`
+  - `src/assets/characters/props/boxerProps.ts`
+  - `src/assets/characters/props/baristaProps.ts`
+  - `src/assets/characters/props/lumberjackProps.ts`
+  - `src/assets/characters/props/scientistProps.ts`
+  - `src/assets/characters/props/propBuilder.ts`
+  - `src/assets/characters/outfits/chef.ts`
+  - `src/assets/characters/outfits/firefighter.ts`
+  - `src/assets/characters/outfits/surgeon.ts`
+  - `src/assets/characters/outfits/worker.ts`
+  - `src/assets/characters/outfits/police.ts`
+  - `src/assets/characters/outfits/mechanic.ts`
+  - `src/assets/characters/outfits/electrician.ts`
+  - `src/assets/characters/outfits/courier.ts`
+  - `src/assets/characters/outfits/boxer.ts`
+  - `src/assets/characters/outfits/barista.ts`
+  - `src/assets/characters/outfits/lumberjack.ts`
+  - `src/assets/characters/outfits/scientist.ts`
   - `src/assets/characters/outfits/shellBuilder.ts`
-- **修改說明**: 以 Three.js 幾何原語（Lathe、Extrude、Tube、Cylinder、Box、Sphere）程序化建構四職業共 14 件寫實裝備道具（鍋鏟、碳鋼鐵鍋、廚師帽、消防斧、高壓水槍瞄子、背負水箱、消防頭盔、手術刀、AED 電擊板、腎上腺素筆、聽診器、大鐵鎚、衝擊電鑽、安全帽）與身體外推蒙皮服裝外殼，皆為原創且不含過度血腥表現。
+  - `src/assets/characters/clips/chef.ts`
+  - `src/assets/characters/clips/firefighter.ts`
+  - `src/assets/characters/clips/surgeon.ts`
+  - `src/assets/characters/clips/worker.ts`
+  - `src/assets/characters/clips/police.ts`
+  - `src/assets/characters/clips/mechanic.ts`
+  - `src/assets/characters/clips/electrician.ts`
+  - `src/assets/characters/clips/courier.ts`
+  - `src/assets/characters/clips/boxer.ts`
+  - `src/assets/characters/clips/barista.ts`
+  - `src/assets/characters/clips/lumberjack.ts`
+  - `src/assets/characters/clips/scientist.ts`
+  - `src/assets/characters/clips/common.ts`
+- **修改說明**: 以 Three.js 幾何原語（Lathe、Extrude、Tube、Cylinder、Box、Sphere、Torus）程序化建構 12 職業共 42 件寫實裝備道具與身體外推蒙皮服裝外殼，並以語意骨骼姿勢 DSL 自製全部招式關鍵影格片段，皆為原創、執行期生成（不新增任何二進位素材檔），不含過度血腥或槍械造型。
+  - 首版 4 職業 14 件：鍋鏟、碳鋼鐵鍋、廚師帽、消防斧、高壓水槍瞄子、背負水箱、消防頭盔、手術刀、AED 電擊板、腎上腺素筆、聽診器、大鐵鎚、衝擊電鑽、安全帽。
+  - 12-expansion 新增 8 職業 28 件（2026-12-27）：
+    - 鎮暴警員：伸縮警棍、防暴盾、閃光震撼彈、鎮暴頭盔。
+    - 汽修技師：大扭力扳手、氣動渦輪扳手、油壓千斤頂、防濺護目鏡。
+    - 高壓電工：絕緣操作桿、高壓拉弧器、背負式電容蓄電盒、防電弧絕緣頭盔。
+    - 城市外送員：車鎖鍊、保溫外送箱、騎士安全帽。
+    - 職業拳擊手：左右職業拳擊手套、冠軍金邊腰封飾件。
+    - 精品咖啡師：沖煮把手、蒸氣奶鋼壺、背負式黃銅蒸氣鍋爐。
+    - 伐木工：雙刃巨斧、鏈鋸、抗噪耳罩毛帽。
+    - 化學研究員：液氮噴槍、液態氮杜瓦瓶、背負式液氮儲槽、防霧護目鏡。
+  - 新增 8 職業全部複用既有 `quaternius-ubc`（`ubc_male.glb`／`ubc_female.glb`）、`quaternius-ual`（`ual_core.glb`）與 5 組 1K PBR 貼圖（條目 3–7），未新增任何外部素材、二進位檔或授權條目。

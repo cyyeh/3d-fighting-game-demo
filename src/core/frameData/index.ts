@@ -1,5 +1,6 @@
 /**
- * 全部 4 職業 × 8 招幀數據與角色調校值索引（SPEC §1, §5）。
+ * 全部 12 職業 × 8 招（96 個 MoveId）幀數據與角色調校值索引
+ * （SPEC §1, §5；新增 8 職業依 docs/expansion-12-spec.md §2.3）。
  */
 
 import { ATTACK_ACTION_STATES, FIGHTER_IDS, moveIdOf } from '../../types/combat';
@@ -9,14 +10,31 @@ import { CHEF_FRAME_DATA, CHEF_TUNING } from './chef';
 import { FIREFIGHTER_FRAME_DATA, FIREFIGHTER_TUNING } from './firefighter';
 import { SURGEON_FRAME_DATA, SURGEON_TUNING } from './surgeon';
 import { WORKER_FRAME_DATA, WORKER_TUNING } from './worker';
+import { POLICE_FRAME_DATA, POLICE_TUNING } from './police';
+import { MECHANIC_FRAME_DATA, MECHANIC_TUNING } from './mechanic';
+import { ELECTRICIAN_FRAME_DATA, ELECTRICIAN_TUNING } from './electrician';
+import { COURIER_FRAME_DATA, COURIER_TUNING } from './courier';
+import { BOXER_FRAME_DATA, BOXER_TUNING } from './boxer';
+import { BARISTA_FRAME_DATA, BARISTA_TUNING } from './barista';
+import { LUMBERJACK_FRAME_DATA, LUMBERJACK_TUNING } from './lumberjack';
+import { SCIENTIST_FRAME_DATA, SCIENTIST_TUNING } from './scientist';
 
 export type { FighterTuning, HitboxShape, HitWindow, MotionSegment, MoveFrameData, MoveSpawn } from './types';
+export { resolveMoveVariant } from './variants';
 
 export const FIGHTER_TUNING: Readonly<Record<FighterId, FighterTuning>> = {
   chef: CHEF_TUNING,
   firefighter: FIREFIGHTER_TUNING,
   surgeon: SURGEON_TUNING,
   worker: WORKER_TUNING,
+  police: POLICE_TUNING,
+  mechanic: MECHANIC_TUNING,
+  electrician: ELECTRICIAN_TUNING,
+  courier: COURIER_TUNING,
+  boxer: BOXER_TUNING,
+  barista: BARISTA_TUNING,
+  lumberjack: LUMBERJACK_TUNING,
+  scientist: SCIENTIST_TUNING,
 };
 
 const BY_FIGHTER: Readonly<Record<FighterId, Readonly<Record<AttackActionState, MoveFrameData>>>> = {
@@ -24,6 +42,14 @@ const BY_FIGHTER: Readonly<Record<FighterId, Readonly<Record<AttackActionState, 
   firefighter: FIREFIGHTER_FRAME_DATA,
   surgeon: SURGEON_FRAME_DATA,
   worker: WORKER_FRAME_DATA,
+  police: POLICE_FRAME_DATA,
+  mechanic: MECHANIC_FRAME_DATA,
+  electrician: ELECTRICIAN_FRAME_DATA,
+  courier: COURIER_FRAME_DATA,
+  boxer: BOXER_FRAME_DATA,
+  barista: BARISTA_FRAME_DATA,
+  lumberjack: LUMBERJACK_FRAME_DATA,
+  scientist: SCIENTIST_FRAME_DATA,
 };
 
 const frameDataMap = {} as Record<MoveId, MoveFrameData>;
@@ -129,5 +155,9 @@ export function scaleFrameDataForAdrenaline(base: MoveFrameData, speedFactor = 1
     airborne: scaleRange(base.airborne),
     chainWindowEnd: base.chainWindowEnd !== undefined ? Math.min(totalFrames - 1, shiftFrame(base.chainWindowEnd)) : undefined,
     whiffJumpTo: base.whiffJumpTo !== undefined ? Math.min(totalFrames - 1, shiftFrame(base.whiffJumpTo)) : undefined,
+    counterJumpTo:
+      base.counterJumpTo !== undefined ? Math.min(totalFrames - 1, shiftFrame(base.counterJumpTo)) : undefined,
+    armorCounterJumpTo:
+      base.armorCounterJumpTo !== undefined ? Math.min(totalFrames - 1, shiftFrame(base.armorCounterJumpTo)) : undefined,
   };
 }

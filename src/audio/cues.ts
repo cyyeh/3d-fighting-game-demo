@@ -2,7 +2,7 @@
  * 戰鬥／介面事件對應到程序化音色。沒有音檔；合成參數由 AudioSystem 讀這張表。
  */
 
-import type { CombatEvent, ImpactStrength } from '../types/combat';
+import type { CombatEvent, GroundZoneKind, ImpactStrength, ProjectileKind } from '../types/combat';
 import type { UiSoundCue } from '../game/contracts';
 
 export type CueId =
@@ -18,6 +18,16 @@ export type CueId =
   | 'water'
   | 'shock'
   | 'metal'
+  | 'shield'
+  | 'wrench'
+  | 'arc'
+  | 'wind'
+  | 'fist'
+  | 'steam'
+  | 'chop'
+  | 'cryo'
+  | 'slick'
+  | 'flash'
   | 'ultimate'
   | 'ko'
   | 'announce.round'
@@ -57,6 +67,16 @@ const VOICES: Record<CueId, CueVoice> = {
   water: { wave: 'noise', frequency: 1400, duration: 0.16, gain: 0.16 },
   shock: { wave: 'square', frequency: 90, duration: 0.14, gain: 0.18 },
   metal: { wave: 'sawtooth', frequency: 160, slideTo: 70, duration: 0.12, gain: 0.22 },
+  shield: { wave: 'square', frequency: 180, slideTo: 90, duration: 0.09, gain: 0.2 },
+  wrench: { wave: 'sawtooth', frequency: 240, slideTo: 80, duration: 0.08, gain: 0.22 },
+  arc: { wave: 'square', frequency: 90, slideTo: 640, duration: 0.1, gain: 0.16 },
+  wind: { wave: 'noise', frequency: 1600, duration: 0.08, gain: 0.1 },
+  fist: { wave: 'sine', frequency: 95, slideTo: 48, duration: 0.06, gain: 0.34 },
+  steam: { wave: 'noise', frequency: 2200, duration: 0.14, gain: 0.14 },
+  chop: { wave: 'noise', frequency: 220, duration: 0.11, gain: 0.26 },
+  cryo: { wave: 'sine', frequency: 1400, slideTo: 700, duration: 0.12, gain: 0.14 },
+  slick: { wave: 'noise', frequency: 300, duration: 0.12, gain: 0.16 },
+  flash: { wave: 'noise', frequency: 2400, duration: 0.09, gain: 0.22 },
   ultimate: { wave: 'sawtooth', frequency: 220, slideTo: 55, duration: 0.45, gain: 0.3 },
   ko: { wave: 'sine', frequency: 160, slideTo: 36, duration: 0.55, gain: 0.42 },
   'announce.round': { wave: 'sine', frequency: 523, duration: 0.12, gain: 0.18 },
@@ -80,19 +100,91 @@ export function cueForUi(cue: UiSoundCue): CueId {
   return `ui.${cue}`;
 }
 
+const SIGNATURE_SLOTS = new Set(['heavy', 'skill_1', 'skill_2', 'skill_3', 'ultimate']);
+
 function fighterOf(moveId: string | null): string {
   if (!moveId) return '';
   const index = moveId.indexOf(':');
   return index < 0 ? '' : moveId.slice(0, index);
 }
 
+function slotOf(moveId: string | null): string {
+  if (!moveId) return '';
+  const index = moveId.indexOf(':');
+  return index < 0 ? '' : moveId.slice(index + 1);
+}
+
+function themeCue(fighter: string): CueId | null {
+  switch (fighter) {
+    case 'chef':
+      return 'fire';
+    case 'firefighter':
+      return 'water';
+    case 'surgeon':
+      return 'shock';
+    case 'worker':
+      return 'metal';
+    case 'police':
+      return 'shield';
+    case 'mechanic':
+      return 'wrench';
+    case 'electrician':
+      return 'arc';
+    case 'courier':
+      return 'wind';
+    case 'boxer':
+      return 'fist';
+    case 'barista':
+      return 'steam';
+    case 'lumberjack':
+      return 'chop';
+    case 'scientist':
+      return 'cryo';
+    default:
+      return null;
+  }
+}
+
+/** 重擊、技能與必殺才疊職業音色；輕擊只留通用打擊聲。 */
 function skillCue(moveId: string | null): CueId | null {
-  const fighter = fighterOf(moveId);
-  if (fighter === 'chef') return 'fire';
-  if (fighter === 'firefighter') return 'water';
-  if (fighter === 'surgeon') return 'shock';
-  if (fighter === 'worker') return 'metal';
-  return null;
+  if (!SIGNATURE_SLOTS.has(slotOf(moveId))) return null;
+  return themeCue(fighterOf(moveId));
+}
+
+function projectileCue(kind: ProjectileKind): CueId {
+  switch (kind) {
+    case 'oil_splash':
+      return 'fire';
+    case 'water_jet':
+    case 'water_dragon':
+      return 'water';
+    case 'flashbang':
+      return 'whoosh';
+    case 'arc_bolt':
+      return 'arc';
+    case 'steam_blast':
+      return 'steam';
+    case 'cryo_flask':
+    case 'cryo_beam':
+      return 'cryo';
+  }
+}
+
+function zoneCue(kind: GroundZoneKind): CueId {
+  switch (kind) {
+    case 'hot_oil':
+      return 'fire';
+    case 'smoke_screen':
+      return 'whoosh';
+    case 'oil_slick':
+      return 'slick';
+    case 'arc_coil':
+      return 'arc';
+    case 'steam_cloud':
+      return 'steam';
+    case 'cryo_field':
+      return 'cryo';
+  }
 }
 
 function hitCue(strength: ImpactStrength): CueId {
@@ -106,7 +198,7 @@ export function cuesForCombatEvent(event: CombatEvent): readonly CueId[] {
   switch (event.type) {
     case 'hit': {
       const cues: CueId[] = [hitCue(event.feedback.strength)];
-      const themed = skillCue(event.moveId);
+      const themed = themeCue(fighterOf(event.moveId));
       if (themed && event.feedback.strength !== 'light') cues.push(themed);
       return cues;
     }
@@ -131,13 +223,17 @@ export function cuesForCombatEvent(event: CombatEvent): readonly CueId[] {
     case 'ultimate_start':
       return ['ultimate', skillCue(event.moveId) ?? 'hit.ultimate'];
     case 'projectile_spawn':
-      return [event.kind === 'oil_splash' ? 'fire' : 'water'];
+      return [projectileCue(event.kind)];
+    case 'projectile_end':
+      return event.kind === 'flashbang' ? ['flash'] : [];
     case 'zone_spawn':
-      return [event.kind === 'hot_oil' ? 'fire' : 'whoosh'];
+      return [zoneCue(event.kind)];
     case 'status_applied':
       if (event.status === 'paralysis') return ['shock'];
       if (event.status === 'adrenaline') return ['meter'];
       if (event.status === 'burn_slow') return ['fire'];
+      if (event.status === 'chill_slow') return ['cryo'];
+      if (event.status === 'fortify') return ['shield'];
       return [];
     case 'meter_full':
       return ['meter'];

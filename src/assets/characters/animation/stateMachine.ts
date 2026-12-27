@@ -74,12 +74,29 @@ interface Layer {
 export function directionalWeights(
   locomotion: { readonly forward: number; readonly right: number } | undefined,
 ): [number, number, number, number] {
-  if (!locomotion) return [1, 0, 0, 0];
-  const f = Number.isFinite(locomotion.forward) ? locomotion.forward : 0;
-  const r = Number.isFinite(locomotion.right) ? locomotion.right : 0;
+  return directionalWeightsInto([0, 0, 0, 0], locomotion);
+}
+
+/** 同 directionalWeights，但寫入既有陣列（每幀熱路徑用，不配置）。 */
+export function directionalWeightsInto(
+  out: [number, number, number, number],
+  locomotion: { readonly forward: number; readonly right: number } | undefined,
+): [number, number, number, number] {
+  const f = locomotion && Number.isFinite(locomotion.forward) ? locomotion.forward : 0;
+  const r = locomotion && Number.isFinite(locomotion.right) ? locomotion.right : 0;
   const sum = Math.abs(f) + Math.abs(r);
-  if (sum < 1e-4) return [1, 0, 0, 0];
-  return [Math.max(0, f) / sum, Math.max(0, -f) / sum, Math.max(0, -r) / sum, Math.max(0, r) / sum];
+  if (sum < 1e-4) {
+    out[0] = 1;
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 0;
+    return out;
+  }
+  out[0] = Math.max(0, f) / sum;
+  out[1] = Math.max(0, -f) / sum;
+  out[2] = Math.max(0, -r) / sum;
+  out[3] = Math.max(0, r) / sum;
+  return out;
 }
 
 export class RigAnimator {
@@ -88,6 +105,8 @@ export class RigAnimator {
   private readonly pool = new Map<THREE.AnimationClip, THREE.AnimationAction[]>();
   private readonly busy = new Set<THREE.AnimationAction>();
   private readonly clones: THREE.AnimationClip[] = [];
+  /** update() 每幀的四向權重暫存（不配置新陣列）。 */
+  private readonly dirScratch: [number, number, number, number] = [1, 0, 0, 0];
 
   constructor(
     readonly root: THREE.Object3D,
@@ -226,11 +245,11 @@ export class RigAnimator {
       (top.adrenaline && top.entry.adrenalineSync ? top.entry.adrenalineSync : top.entry.defaultSync);
     top.sync = sync;
     if (top.entry.directional) {
-      const w = directionalWeights(state.locomotion);
+      const w = directionalWeightsInto(this.dirScratch, state.locomotion);
       const moving = state.locomotion !== undefined && Math.abs(state.locomotion.forward) + Math.abs(state.locomotion.right) > 1e-3;
       if (top.state === 'dash') {
         if (!top.dirLatched && moving) {
-          top.dirWeights = w;
+          for (let i = 0; i < 4; i++) top.dirWeights[i] = w[i] ?? 0;
           top.dirLatched = true;
         }
       } else {
@@ -279,12 +298,12 @@ export class RigAnimator {
     // 套用
     for (const layer of this.layers) {
       const lw = layer.weight / total;
-      layer.actions.forEach((action, i) => {
-        const clip = action.getClip();
+      for (let i = 0; i < layer.actions.length; i++) {
+        const action = layer.actions[i] as THREE.AnimationAction;
         const sub = layer.entry.directional ? (layer.dirWeights[i] ?? 0) : 1;
         action.setEffectiveWeight(lw * sub);
-        action.time = this.clipTime(layer, clip, i);
-      });
+        action.time = this.clipTime(layer, action.getClip(), i);
+      }
     }
     this.mixer.update(0);
   }

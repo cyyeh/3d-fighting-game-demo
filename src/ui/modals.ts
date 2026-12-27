@@ -8,8 +8,13 @@ import { ROSTER, ROSTER_ORDER } from '../data/roster';
 import type { GameSettings, InputStatus, TouchControlsSetting, UiIntent } from '../game/contracts';
 import type { QualityTier } from '../types/assets';
 import type { FighterId } from '../types/combat';
-import { button, clearElement, el, setTextIfChanged } from './dom';
-import { buildControlBindingRows, buildFighterMoveRows, FIGHTER_STAT_LABELS } from './format';
+import { button, clearElement, el, scrollElementIntoView, setTextIfChanged } from './dom';
+import {
+  buildControlBindingRows,
+  buildFighterMoveRows,
+  FIGHTER_STAT_LABELS,
+  formatMoveListTabLabel,
+} from './format';
 import { buildTouchControlRows, formatTouchControlsSetting } from './touchModel';
 
 export type GuideTabId = 'controls' | 'touch' | 'moves' | 'rules';
@@ -564,111 +569,144 @@ export function createModalController(ctx: ModalHostContext): ModalController {
     guideControlsRefs = null;
     guideTouchRefs = null;
     const highlighted = ctx.getHighlightedFighters();
-    const spec = ROSTER[guideFighter];
-    const inputStatus = ctx.getInputStatus();
-    const layout = inputStatus.players[0].keyboardLayoutId ?? 'solo';
-    const hasGp = inputStatus.gamepads.length > 0;
-    const hasTouch = Boolean(inputStatus.players[0].touch);
-    const moves = buildFighterMoveRows(guideFighter, layout, hasGp, hasTouch);
+    const tabButtons = new Map<FighterId, HTMLButtonElement>();
+    const fighterContent = el('div', { className: 'ui-guide-fighter-content' });
+
+    const renderFighterDetail = (): void => {
+      clearElement(fighterContent);
+      const spec = ROSTER[guideFighter];
+      const inputStatus = ctx.getInputStatus();
+      const layout = inputStatus.players[0].keyboardLayoutId ?? 'solo';
+      const hasGp = inputStatus.gamepads.length > 0;
+      const hasTouch = Boolean(inputStatus.players[0].touch);
+      const moves = buildFighterMoveRows(guideFighter, layout, hasGp, hasTouch);
+
+      const mechanicBox = el('div', {
+        className: 'ui-guide-mechanic',
+        children: [
+          el('div', {
+            className: 'ui-guide-fighter-head',
+            children: [
+              el('div', {
+                children: [
+                  el('strong', { text: `${spec.name}・${spec.title}` }),
+                  el('span', { className: 'ui-badge', text: spec.role }),
+                ],
+              }),
+              el('div', {
+                className: 'ui-mini-stats',
+                children: FIGHTER_STAT_LABELS.map((s) =>
+                  el('span', { text: `${s.label} ${spec.stats[s.key]}/5` }),
+                ),
+              }),
+            ],
+          }),
+          el('div', {
+            className: 'ui-mechanic-callout',
+            children: [
+              el('span', { className: 'ui-mechanic-tag', text: `專屬機制｜${spec.mechanic.name}` }),
+              el('span', { text: spec.mechanic.description }),
+            ],
+          }),
+        ],
+      });
+
+      const moveList = el('div', {
+        className: 'ui-guide-move-list',
+        children: moves.map((m) =>
+          el('div', {
+            className: `ui-guide-move-card ${m.isUltimate ? 'is-ultimate' : ''}`,
+            children: [
+              el('div', {
+                className: 'ui-move-top',
+                children: [
+                  el('div', {
+                    className: 'ui-move-title-group',
+                    children: [
+                      el('span', { className: 'ui-move-name', text: m.name }),
+                      el('span', { className: 'ui-move-cmd', text: m.command }),
+                    ],
+                  }),
+                  el('div', {
+                    className: 'ui-move-meta',
+                    children: [
+                      el('kbd', { className: 'ui-kbd', text: m.keyHint }),
+                      el('span', {
+                        className: 'ui-frame-pill',
+                        text: `發生 ${m.startupFrames}f / 總幀 ${m.totalFrames}f`,
+                      }),
+                      m.meterCost > 0
+                        ? el('span', { className: 'ui-meter-pill', text: `消耗滿氣 ${m.meterCost}` })
+                        : null,
+                    ],
+                  }),
+                ],
+              }),
+              el('p', { className: 'ui-move-desc', text: m.description }),
+              el('div', {
+                className: 'ui-move-tags',
+                children: [
+                  el('span', { className: 'ui-tag', text: `段數 ${m.hitCount}` }),
+                  m.reachMeters > 0
+                    ? el('span', { className: 'ui-tag', text: `距離 ${m.reachMeters.toFixed(1)}m` })
+                    : null,
+                  ...m.tagLabels.map((t) => el('span', { className: 'ui-tag is-accent', text: t })),
+                ],
+              }),
+            ],
+          }),
+        ),
+      });
+
+      fighterContent.append(mechanicBox, moveList);
+    };
 
     const fighterTabs = el('div', {
       className: 'ui-fighter-tabs',
+      attrs: { role: 'tablist', 'aria-label': `全部 ${ROSTER_ORDER.length} 位職業出招表分頁` },
       children: ROSTER_ORDER.map((id) => {
         const f = ROSTER[id];
         const inMatch = highlighted.includes(id);
-        return button(
+        const btn = button(
           `${f.name}${inMatch ? ' ★' : ''}`,
           `ui-pill-tab ${guideFighter === id ? 'is-active' : ''}`,
           () => {
+            if (guideFighter === id) return;
             ctx.emit({ type: 'ui_sound', cue: 'confirm' });
             guideFighter = id;
-            renderGuide();
+            for (const [fid, tabEl] of tabButtons) {
+              const active = fid === guideFighter;
+              tabEl.classList.toggle('is-active', active);
+              tabEl.setAttribute('aria-selected', String(active));
+            }
+            renderFighterDetail();
+            scrollElementIntoView(tabButtons.get(id), { block: 'nearest', inline: 'center' });
           },
-          { onHover: playHover },
+          {
+            onHover: playHover,
+            attrs: { role: 'tab', 'aria-selected': String(guideFighter === id) },
+          },
         );
+        btn.dataset.fighterId = id;
+        tabButtons.set(id, btn);
+        return btn;
       }),
     });
 
-    const mechanicBox = el('div', {
-      className: 'ui-guide-mechanic',
-      children: [
-        el('div', {
-          className: 'ui-guide-fighter-head',
-          children: [
-            el('div', {
-              children: [
-                el('strong', { text: `${spec.name}・${spec.title}` }),
-                el('span', { className: 'ui-badge', text: spec.role }),
-              ],
-            }),
-            el('div', {
-              className: 'ui-mini-stats',
-              children: FIGHTER_STAT_LABELS.map((s) =>
-                el('span', { text: `${s.label} ${spec.stats[s.key]}/5` }),
-              ),
-            }),
-          ],
+    renderFighterDetail();
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() =>
+        scrollElementIntoView(tabButtons.get(guideFighter), {
+          block: 'nearest',
+          inline: 'center',
+          instant: true,
         }),
-        el('div', {
-          className: 'ui-mechanic-callout',
-          children: [
-            el('span', { className: 'ui-mechanic-tag', text: `專屬機制｜${spec.mechanic.name}` }),
-            el('span', { text: spec.mechanic.description }),
-          ],
-        }),
-      ],
-    });
-
-    const moveList = el('div', {
-      className: 'ui-guide-move-list',
-      children: moves.map((m) =>
-        el('div', {
-          className: `ui-guide-move-card ${m.isUltimate ? 'is-ultimate' : ''}`,
-          children: [
-            el('div', {
-              className: 'ui-move-top',
-              children: [
-                el('div', {
-                  className: 'ui-move-title-group',
-                  children: [
-                    el('span', { className: 'ui-move-name', text: m.name }),
-                    el('span', { className: 'ui-move-cmd', text: m.command }),
-                  ],
-                }),
-                el('div', {
-                  className: 'ui-move-meta',
-                  children: [
-                    el('kbd', { className: 'ui-kbd', text: m.keyHint }),
-                    el('span', {
-                      className: 'ui-frame-pill',
-                      text: `發生 ${m.startupFrames}f / 總幀 ${m.totalFrames}f`,
-                    }),
-                    m.meterCost > 0
-                      ? el('span', { className: 'ui-meter-pill', text: `消耗滿氣 ${m.meterCost}` })
-                      : null,
-                  ],
-                }),
-              ],
-            }),
-            el('p', { className: 'ui-move-desc', text: m.description }),
-            el('div', {
-              className: 'ui-move-tags',
-              children: [
-                el('span', { className: 'ui-tag', text: `段數 ${m.hitCount}` }),
-                m.reachMeters > 0
-                  ? el('span', { className: 'ui-tag', text: `距離 ${m.reachMeters.toFixed(1)}m` })
-                  : null,
-                ...m.tagLabels.map((t) => el('span', { className: 'ui-tag is-accent', text: t })),
-              ],
-            }),
-          ],
-        }),
-      ),
-    });
+      );
+    }
 
     return el('div', {
       className: 'ui-guide-section',
-      children: [fighterTabs, mechanicBox, moveList],
+      children: [fighterTabs, fighterContent],
     });
   };
 
@@ -755,7 +793,7 @@ export function createModalController(ctx: ModalHostContext): ModalController {
           { onHover: playHover },
         ),
         button(
-          '4 職業出招表與機制',
+          formatMoveListTabLabel(),
           `ui-tab-btn ${guideTab === 'moves' ? 'is-active' : ''}`,
           () => {
             ctx.emit({ type: 'ui_sound', cue: 'confirm' });

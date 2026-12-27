@@ -17,7 +17,7 @@ import type {
 import { INPUT_BUTTONS } from '../types/input';
 import type { ButtonState, InputButton, MoveAxes, PlayerInputState } from '../types/input';
 import { canStartMove } from '../core/availability';
-import { getMoveFrameData } from '../core/frameData';
+import { getMoveFrameData, scaleFrameDataForAdrenaline } from '../core/frameData';
 import { normalizeXZ, worldToScreenMove } from '../core/math';
 import type { AIObservation } from './perception';
 import type { AIIntent } from './strategies';
@@ -156,6 +156,11 @@ export function createInputSynthesizer(): InputSynthesizer {
           worldZ = -obs.toOppZ;
           break;
 
+        case 'move_dir':
+          worldX = intent.dirX;
+          worldZ = intent.dirZ;
+          break;
+
         case 'strafe_l': {
           // 面向對手的左側（右手座標 forward × up = right，故左 = -right）
           const left = normalizeXZ(obs.toOppZ, -obs.toOppX, 1, 0);
@@ -263,7 +268,9 @@ export function createInputSynthesizer(): InputSynthesizer {
               comboStepPressed = false;
               if (comboIndex >= slots.length) completed = true;
             } else if (liveSelf.action.state === prevSlot && liveSelf.action.moveId) {
-              const fd = getMoveFrameData(moveIdOf(liveSelf.fighterId, prevSlot));
+              const baseFd = getMoveFrameData(moveIdOf(liveSelf.fighterId, prevSlot));
+              const hasAdren = liveSelf.statusEffects.some((s) => s.kind === 'adrenaline');
+              const fd = hasAdren ? scaleFrameDataForAdrenaline(baseFd) : baseFd;
               const frame = liveSelf.action.frame;
 
               const isLightChain = nextSlot === 'light_2' || nextSlot === 'light_3';
@@ -281,8 +288,7 @@ export function createInputSynthesizer(): InputSynthesizer {
                 const oppConnected =
                   isReaction(liveOpp.action.state) ||
                   (liveOpp.action.state === 'guard' && liveOpp.stunFrames > 0);
-                const adrenCancel =
-                  liveSelf.statusEffects.some((s) => s.kind === 'adrenaline') && frame >= fd.startup;
+                const adrenCancel = hasAdren && frame >= fd.startup;
                 if ((oppConnected || adrenCancel) && !comboStepPressed) {
                   if (tryPressAttack(nextSlot, liveSelf, desired)) {
                     comboStepPressed = true;

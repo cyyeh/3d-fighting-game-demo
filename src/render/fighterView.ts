@@ -151,13 +151,18 @@ export function buildRigPlayInto(sample: FighterViewSample, timeScale: number, s
   return play;
 }
 
+/** 濃煙與蒸氣幕都會把站在裡面的人從鎖定與畫面上藏起來。 */
+export function isConcealingZone(kind: GroundZoneKind): boolean {
+  return kind === 'smoke_screen' || kind === 'steam_cloud';
+}
+
 export function isInsideSmoke(
   position: { x: number; z: number },
   zones: FighterViewSample['zones'],
 ): boolean {
   for (let i = 0; i < zones.length; i += 1) {
     const zone = zones[i]!;
-    if (zone.kind !== 'smoke_screen') continue;
+    if (!isConcealingZone(zone.kind)) continue;
     const distance = Math.hypot(position.x - zone.position.x, position.z - zone.position.z);
     if (distance <= zone.radius) return true;
   }
@@ -173,6 +178,10 @@ export interface VisualFlagState {
   burn: boolean;
   paralysis: boolean;
   adrenaline: boolean;
+  /** chill_slow：交給 rig 的冷色邊緣光；本層同時略降不透明度。 */
+  chill: boolean;
+  /** fortify：交給 rig 的鋼藍邊緣光。不透明度維持實心。 */
+  fortify: boolean;
   invulnerable: boolean;
   meterFull: boolean;
 }
@@ -187,6 +196,8 @@ export function createVisualFlagState(): VisualFlagState {
     burn: false,
     paralysis: false,
     adrenaline: false,
+    chill: false,
+    fortify: false,
     invulnerable: false,
     meterFull: false,
   };
@@ -203,21 +214,28 @@ export function buildVisualFlagsInto(
   let burn = false;
   let paralysis = false;
   let adrenaline = false;
+  let chill = false;
+  let fortify = false;
   for (let i = 0; i < sample.statusEffects.length; i += 1) {
     const kind = sample.statusEffects[i]!.kind;
     if (kind === 'super_armor') superArmor = true;
     else if (kind === 'burn_slow') burn = true;
     else if (kind === 'paralysis') paralysis = true;
     else if (kind === 'adrenaline') adrenaline = true;
+    else if (kind === 'chill_slow') chill = true;
+    else if (kind === 'fortify') fortify = true;
   }
+  const concealed = isInsideSmoke(sample.position, sample.zones) || isInsideSmoke(sample.position, opponentZones);
   out.visible = true;
   out.castShadow = true;
   out.hitFlash = Math.min(1, Math.max(0, hitFlash));
-  out.opacity = isInsideSmoke(sample.position, opponentZones) ? 0.55 : 1;
+  out.opacity = concealed ? 0.55 : chill ? 0.9 : 1;
   out.superArmor = superArmor;
   out.burn = burn;
   out.paralysis = paralysis;
   out.adrenaline = adrenaline;
+  out.chill = chill;
+  out.fortify = fortify;
   out.invulnerable = sample.invulnerableFrames > 0;
   out.meterFull = sample.maxMeter > 0 && sample.meter >= sample.maxMeter;
   return out;

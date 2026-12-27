@@ -23,9 +23,17 @@ import type {
   StageSceneInstance,
   StageSceneStats,
 } from '../types/stage';
+import { buildAutoGarageStage } from './autoGarage';
+import { buildBoxingGymStage } from './boxingGym';
+import { buildChemistryLabStage } from './chemistryLab';
+import { buildCoffeeRoasteryStage } from './coffeeRoastery';
 import { buildConstructionSiteStage } from './constructionSite';
 import { buildKitchenStage } from './kitchen';
+import { buildLumberMillStage } from './lumberMill';
+import { buildNightMarketStage } from './nightMarket';
 import { buildOperatingRoomStage } from './operatingRoom';
+import { buildSubstationStage } from './substation';
+import { buildSubwayStationStage } from './subwayStation';
 import { buildWarehouseStage } from './warehouse';
 import {
   ResourceTracker,
@@ -34,6 +42,7 @@ import {
   releaseSceneGpuResources,
 } from './common/resources';
 import { BrowserTextureSource } from './common/textures';
+import { disableMeshShadowCasting, stageMeshesCastShadow } from './common/lighting';
 import type {
   BakedEnvHandle,
   StageBuild,
@@ -55,11 +64,20 @@ export type {
   TextureSource,
 } from './types';
 
+/** 12 張場地建構器（首版 4 張 + 新增 8 張，皆為正式實作）。 */
 const STAGE_BUILDERS: Readonly<Record<StageId, StageBuilder>> = {
   kitchen: buildKitchenStage,
   warehouse: buildWarehouseStage,
   operating_room: buildOperatingRoomStage,
   construction_site: buildConstructionSiteStage,
+  subway_station: buildSubwayStationStage,
+  auto_garage: buildAutoGarageStage,
+  substation: buildSubstationStage,
+  night_market: buildNightMarketStage,
+  boxing_gym: buildBoxingGymStage,
+  coffee_roastery: buildCoffeeRoasteryStage,
+  lumber_mill: buildLumberMillStage,
+  chemistry_lab: buildChemistryLabStage,
 };
 
 function createAbortError(signal?: AbortSignal): Error {
@@ -93,7 +111,12 @@ export function buildStage(id: StageId, opts: StageBuildOptions): StageBuild {
   if (!builder) {
     throw new Error(`Unknown stage id: ${String(id)}`);
   }
-  return builder(opts);
+  const build = builder(opts);
+  // low 畫質：場地靜態網格不進陰影 pass（12 張一致；陰影主光只投射角色陰影）
+  if (!stageMeshesCastShadow(opts.quality)) {
+    disableMeshShadowCasting(build.root);
+  }
+  return build;
 }
 
 /**

@@ -122,6 +122,10 @@ export interface RigVisualFlags {
   burn: boolean;
   paralysis: boolean;
   adrenaline: boolean;
+  /** 12-expansion：低溫／油漬緩速（chill_slow）。選用，未實作的 rig 可忽略。 */
+  chill?: boolean;
+  /** 12-expansion：防禦減傷強化（fortify）。選用，未實作的 rig 可忽略。 */
+  fortify?: boolean;
   /** 起身保護無敵閃爍。 */
   invulnerable: boolean;
   /** 滿氣光暈。 */

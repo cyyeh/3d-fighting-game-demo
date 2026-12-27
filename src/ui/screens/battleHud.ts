@@ -144,6 +144,7 @@ function createFighterHudDom(
     const timeNode = el('span', { className: 'hud-status-time ui-mono-value', text: '0.0s' });
     const pillRoot = el('span', {
       className: `hud-status-pill is-${meta.tone} is-hidden`,
+      dataset: { status: kind },
       children: [el('span', { text: meta.label }), timeNode],
     });
     statusPills[kind] = { root: pillRoot, timeNode };

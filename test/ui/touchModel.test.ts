@@ -2,7 +2,9 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { ScreenId } from '../../src/game/contracts';
+import { STATUS_EFFECT_KINDS } from '../../src/types/combat';
 import { DEFAULT_TOUCH_LAYOUT, INPUT_BUTTONS } from '../../src/types/input';
+import { STATUS_META } from '../../src/ui/format';
 import {
   areNormalizedRectsEqual,
   buildTouchControlRows,
@@ -313,9 +315,52 @@ describe('行動前端邊界與樣式回歸保護', () => {
     expect(css).toMatch(/\.ui-stage-actions\s*\{[^}]*background:\s*#0c1017/s);
     expect(css).not.toMatch(/\.ui-stage-actions\s*\{[^}]*linear-gradient\([^)]*rgba\([^)]*,\s*0\)/s);
 
-    // D4: 直向（max-width: 900px）場地布局以 auto 高度讓 2×2 卡片完整顯示且 banner 不壓縮
+    // D4: 直向（max-width: 900px）12 場地網格具獨立捲動高度預算且 banner／卡片列高不壓縮（避免卡片被壓扁裁切）
     expect(css).toMatch(/\.ui-stage-banner\s*\{[^}]*flex-shrink:\s*0/s);
-    expect(css).toMatch(/@media\s*\(max-width:\s*900px\)\s*\{[\s\S]*?\.ui-stage-layout\s*\{[^}]*grid-template-rows:\s*auto\s+minmax\(/);
+    expect(css).toMatch(/\.ui-stage-grid\s*\{[^}]*grid-auto-rows:\s*max-content[^}]*min-height:\s*0[^}]*overflow-y:\s*auto/s);
+    expect(css).toMatch(/@media\s*\(max-width:\s*900px\)\s*\{[\s\S]*?\.ui-stage-layout\s*\{[^}]*grid-template-rows:\s*minmax\(/);
+  });
+
+  it('12 職業 × 12 場地 UI 升級保護：無寫死四職業文案、補齊全部狀態膠囊樣式、保留捲動與自動捲入視區', () => {
+    const css = readFileSync(path.join(ROOT, 'src/styles/ui.css'), 'utf8');
+    const uiFiles = walkTsFiles(path.join(ROOT, 'src/ui'));
+
+    for (const file of uiFiles) {
+      const content = readFileSync(file, 'utf8');
+      const rel = path.relative(ROOT, file);
+      expect(content, rel).not.toContain('TODO(12-expansion)');
+      expect(content, rel).not.toContain('四位現實職業');
+      expect(content, rel).not.toContain('4 職業出招表');
+    }
+
+    // 全部 6 種狀態（含 chill_slow / fortify）都在 ui.css 具備專屬 .hud-status-pill.is-<tone> 樣式
+    for (const kind of STATUS_EFFECT_KINDS) {
+      const tone = STATUS_META[kind].tone;
+      expect(css, `missing .hud-status-pill.is-${tone} for ${kind}`).toMatch(
+        new RegExp(`\\.hud-status-pill\\.is-${tone}\\s*\\{`),
+      );
+    }
+
+    // 桌機 6×2 選角列與 3 欄場地網格；行動端橫滑軌道保留 touch-action: pan-x pan-y 與 zoomGuard 相容
+    expect(css).toMatch(/\.ui-title-roster-strip\s*\{[^}]*grid-template-columns:\s*repeat\(6,/s);
+    expect(css).toMatch(/\.ui-roster-cards\s*\{[^}]*grid-template-columns:\s*repeat\(6,/s);
+    expect(css).toMatch(/\.ui-stage-grid\s*\{[^}]*grid-template-columns:\s*repeat\(3,/s);
+    expect(css).toMatch(/@media\s*\(max-height:\s*520px\)\s*and\s*\(orientation:\s*landscape\)[\s\S]*?\.ui-roster-cards\s*\{[^}]*overflow-x:\s*auto[^}]*touch-action:\s*pan-x pan-y/s);
+    expect(css).toMatch(/@media\s*\(max-height:\s*520px\)\s*and\s*\(orientation:\s*landscape\)[\s\S]*?\.ui-title-roster-strip\s*\{[^}]*overflow-x:\s*auto[^}]*touch-action:\s*pan-x pan-y/s);
+    expect(css).toMatch(/@media\s*\(max-height:\s*520px\)\s*and\s*\(orientation:\s*landscape\)[\s\S]*?\.ui-fighter-tabs\s*\{[^}]*overflow-x:\s*auto[^}]*touch-action:\s*pan-x pan-y/s);
+
+    // 選角、選場地與出招表皆使用 scrollElementIntoView，且選場地不再寫死 ±2 步進
+    const selectSrc = readFileSync(path.join(ROOT, 'src/ui/screens/characterSelect.ts'), 'utf8');
+    const menuSrc = readFileSync(path.join(ROOT, 'src/ui/screens/menuScreens.ts'), 'utf8');
+    const modalSrc = readFileSync(path.join(ROOT, 'src/ui/modals.ts'), 'utf8');
+    expect(selectSrc).toContain('scrollElementIntoView');
+    expect(selectSrc).toContain('measureGridColumns');
+    expect(menuSrc).toContain('scrollElementIntoView');
+    expect(menuSrc).toContain('measureGridColumns');
+    expect(menuSrc).not.toContain('idx + 2');
+    expect(menuSrc).not.toContain('idx - 2');
+    expect(modalSrc).toContain('scrollElementIntoView');
+    expect(modalSrc).toContain('formatMoveListTabLabel');
   });
 
   it('src/ui/ 不直接匯入 render / audio / game / input 執行期實作，且不含僅限桌機字樣', () => {

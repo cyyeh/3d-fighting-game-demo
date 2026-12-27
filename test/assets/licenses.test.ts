@@ -3,7 +3,7 @@
  * 所有 licenseRef 皆已登錄，public/assets/characters 底下每個檔案都逐筆列出。
  */
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { CHARACTER_ASSETS } from '../../src/assets/characters/manifest';
@@ -58,6 +58,14 @@ describe('licenses/characters.md', () => {
     expect(files.length).toBeGreaterThan(0);
     const missing = files.filter((f) => !text.includes(f));
     expect(missing).toEqual([]);
+  });
+
+  it.each(FIGHTER_IDS)('lists the procedural prop / outfit / clip sources of %s under project-procedural-props', (fid) => {
+    const sec = sections.find((x) => x.includes('`project-procedural-props`')) ?? '';
+    for (const f of [`props/${fid}Props.ts`, `outfits/${fid}.ts`, `clips/${fid}.ts`]) {
+      expect(existsSync(path.join(REPO_ROOT, 'src/assets/characters', f)), f).toBe(true);
+      expect(sec.includes(`src/assets/characters/${f}`), f).toBe(true);
+    }
   });
 
   it('lists every runtime URL referenced by the manifest and texture sets', () => {

@@ -16,6 +16,7 @@ import type {
   MoveId,
   PlayerSlot,
   ProjectileKind,
+  ProjectileState,
   StatusEffectKind,
   Vec3,
 } from '../types/combat';
@@ -37,13 +38,20 @@ import {
   absorbWithWorkerHelmet,
   addMeter,
   addSurgeonAed,
+  applyMoveMechanicDelta,
   onChefMeleeHit,
+  onExpansionArmorAbsorb,
+  onExpansionGuardSuccess,
+  onExpansionHitTaken,
+  onExpansionMeleeContact,
 } from './mechanics';
 import { endProjectile, spawnProjectile } from './projectiles';
 import type { ProjectileIdAllocator } from './projectiles';
+import type { ProjectileMeta } from './fighter';
 import {
   applyStatusEffect,
   hasStatus,
+  incomingDamageFactor,
   removeStatusEffect,
   syncSuperArmorStatus,
 } from './status';
@@ -78,6 +86,10 @@ interface PendingHit {
   projectileKind?: ProjectileKind;
   projectileWeak?: boolean;
   projectileVelocity?: Vec3;
+  /** 命中時守方速度直接設為此值（水柱／蒸氣／噴流帶著走）；未指定則依 knockback。 */
+  pushVelocity?: Vec3;
+  /** 被防時守方速度直接設為此值（防禦也推）；未指定則取半擊退。 */
+  guardPushVelocity?: Vec3;
   appliesStatus?: {
     kind: StatusEffectKind;
     durationFrames: number;
@@ -134,17 +146,36 @@ export function processMoveSpawns(
       spawnProjectile(internal, sp.projectile, move.moveId, allocator, tick, events);
     }
     if (sp.zone) {
-      spawnGroundZone(internal, sp.zone, cloneVec3(f.position), allocator, tick, events);
+      const pos = cloneVec3(f.position);
+      if (sp.zoneForward !== undefined) {
+        const fwd = forwardFromYaw(f.facingYaw);
+        pos.x += fwd.x * sp.zoneForward;
+        pos.z += fwd.z * sp.zoneForward;
+      }
+      const opts: { radius?: number; durationFrames?: number } = {};
+      if (sp.zoneRadius !== undefined) opts.radius = sp.zoneRadius;
+      if (sp.zoneDurationFrames !== undefined) opts.durationFrames = sp.zoneDurationFrames;
+      spawnGroundZone(internal, sp.zone, pos, allocator, tick, events, opts);
     }
     if (sp.status === 'adrenaline') {
       applyStatusEffect(
         f,
         'adrenaline',
-        CORE_CONSTANTS.SURGEON_ADRENALINE_FRAMES,
-        CORE_CONSTANTS.SURGEON_ADRENALINE_MAGNITUDE,
+        sp.statusFrames ?? CORE_CONSTANTS.SURGEON_ADRENALINE_FRAMES,
+        sp.statusMagnitude ?? CORE_CONSTANTS.SURGEON_ADRENALINE_MAGNITUDE,
         f.slot,
         tick,
         events,
+      );
+    }
+    if (sp.mechanicDelta !== undefined) {
+      applyMoveMechanicDelta(internal, sp.mechanicDelta, tick, events);
+    }
+    if (sp.counterBuffAfterEnd !== undefined) {
+      // 「招式結束後 N 幀內」：剩餘招式幀 + N（沿用 smoke_screen 反擊旗標）
+      internal.smokeCounterFrames = Math.max(
+        internal.smokeCounterFrames,
+        sp.counterBuffAfterEnd + Math.max(0, move.totalFrames - frame),
       );
     }
   }
@@ -196,7 +227,7 @@ function collectMeleeHits(
   for (let wi = 0; wi < move.windows.length; wi++) {
     const w = move.windows[wi];
     if (!w) continue;
-    if (w.requiresHeatEnhanced && !attacker.heatEnhancedMove) continue;
+    if ((w.requiresHeatEnhanced || w.requiresEnhanced) && !attacker.enhancedMove) continue;
     if (frame < w.start || frame > w.end) continue;
 
     if (w.requiresLock) {
@@ -256,6 +287,14 @@ function collectMeleeHits(
       fwd.z,
     );
 
+    // 拳擊手連擊節奏滿值：輕攻擊擊中硬直 +4（docs/expansion-12-spec.md §3）
+    const rhythmBonus =
+      att.fighterId === 'boxer' &&
+      att.mechanic.active &&
+      (att.action.state === 'light_1' || att.action.state === 'light_2' || att.action.state === 'light_3')
+        ? CORE_CONSTANTS.BOXER_RHYTHM_LIGHT_HITSTUN_BONUS
+        : 0;
+
     out.push({
       attackerSlot: att.slot,
       defenderSlot: def.slot,
@@ -265,7 +304,7 @@ function collectMeleeHits(
       isUltimate: isUlt,
       rawDamage: w.damage,
       guardDamage: w.guardDamage,
-      hitstun: w.hitstun,
+      hitstun: w.hitstun + rhythmBonus,
       blockstun: w.blockstun,
       reaction: w.reaction,
       strength: w.strength,
@@ -282,6 +321,180 @@ function collectMeleeHits(
       hitDirection: { x: dirXZ.x, y: 0, z: dirXZ.z },
       appliesStatus: w.appliesStatus,
     });
+  }
+}
+
+type ProjectileHitParams = Pick<
+  PendingHit,
+  | 'isUltimate'
+  | 'rawDamage'
+  | 'guardDamage'
+  | 'hitstun'
+  | 'blockstun'
+  | 'reaction'
+  | 'strength'
+  | 'hitstopFrames'
+  | 'knockback'
+  | 'launchVy'
+  | 'launchVh'
+  | 'appliesStatus'
+  | 'pushVelocity'
+  | 'guardPushVelocity'
+>;
+
+function scaleVec(v: Vec3, k: number): Vec3 {
+  return { x: v.x * k, y: 0, z: v.z * k };
+}
+
+/** 投射物每段命中參數（SPEC §6.5、docs/expansion-12-spec.md §4.3）。 */
+function projectileHitParams(proj: ProjectileState, meta: ProjectileMeta, dir: Vec3): ProjectileHitParams {
+  const isFinalHit = proj.hitsRemaining === 1;
+  switch (proj.kind) {
+    case 'oil_splash':
+      return {
+        isUltimate: false,
+        rawDamage: 40,
+        guardDamage: 10,
+        hitstun: 18,
+        blockstun: 12,
+        reaction: 'hit_light',
+        strength: 'light',
+        hitstopFrames: CORE_CONSTANTS.HITSTOP_LIGHT,
+        knockback: 2.5,
+      };
+    case 'water_jet': {
+      const push = scaleVec(proj.velocity, meta.weak ? 0.5 : 1.0);
+      return {
+        isUltimate: false,
+        rawDamage: 12,
+        guardDamage: 6,
+        hitstun: 10,
+        blockstun: 8,
+        reaction: 'hit_light',
+        strength: 'light',
+        hitstopFrames: CORE_CONSTANTS.HITSTOP_MULTI_PROJECTILE,
+        knockback: meta.weak ? 6 : 12,
+        pushVelocity: push,
+        guardPushVelocity: push,
+      };
+    }
+    case 'water_dragon': {
+      const dmgMult = meta.weak ? 0.6 : 1.0;
+      return {
+        isUltimate: true,
+        rawDamage: Math.round((isFinalHit ? 100 : 40) * dmgMult),
+        guardDamage: 12,
+        hitstun: 16,
+        blockstun: 10,
+        reaction: isFinalHit ? 'launch' : 'hit_heavy',
+        strength: 'ultimate',
+        hitstopFrames: isFinalHit ? CORE_CONSTANTS.HITSTOP_ULTIMATE_FINAL : CORE_CONSTANTS.HITSTOP_MULTI_PROJECTILE,
+        knockback: isFinalHit ? 14 : 15,
+        launchVy: isFinalHit ? 5 : undefined,
+        launchVh: isFinalHit ? 14 : undefined,
+        pushVelocity: scaleVec(proj.velocity, 1),
+        guardPushVelocity: scaleVec(proj.velocity, 0.7),
+      };
+    }
+    case 'flashbang':
+      // 爆閃：未防禦 30 + hit_light + paralysis 40；被防削血 10%、bs 12、無麻痺
+      return {
+        isUltimate: false,
+        rawDamage: 30,
+        guardDamage: 8,
+        hitstun: CORE_CONSTANTS.FLASHBANG_PARALYSIS_FRAMES,
+        blockstun: 12,
+        reaction: 'hit_light',
+        strength: 'heavy',
+        hitstopFrames: CORE_CONSTANTS.HITSTOP_SINGLE_PROJECTILE,
+        knockback: 1.5,
+        appliesStatus: { kind: 'paralysis', durationFrames: CORE_CONSTANTS.FLASHBANG_PARALYSIS_FRAMES, magnitude: 1 },
+      };
+    case 'arc_bolt':
+      // 55 + hit_heavy（kb 3）+ paralysis 30（弱化時無麻痺）；被防 gd 15、bs 14
+      return {
+        isUltimate: false,
+        rawDamage: 55,
+        guardDamage: 15,
+        hitstun: meta.weak ? 20 : CORE_CONSTANTS.ARC_BOLT_PARALYSIS_FRAMES,
+        blockstun: 14,
+        reaction: 'hit_heavy',
+        strength: 'heavy',
+        hitstopFrames: CORE_CONSTANTS.HITSTOP_SINGLE_PROJECTILE,
+        knockback: 3,
+        appliesStatus: meta.weak
+          ? undefined
+          : { kind: 'paralysis', durationFrames: CORE_CONSTANTS.ARC_BOLT_PARALYSIS_FRAMES, magnitude: 1 },
+      };
+    case 'steam_blast': {
+      if (meta.moveId === 'barista:ultimate') {
+        const mult = meta.weak ? CORE_CONSTANTS.STEAM_BLAST_ULT_WEAK_DAMAGE : 1;
+        return {
+          isUltimate: true,
+          rawDamage: Math.round((isFinalHit ? 125 : 35) * mult),
+          guardDamage: 12,
+          hitstun: 16,
+          blockstun: 10,
+          reaction: isFinalHit ? 'launch' : 'hit_heavy',
+          strength: 'ultimate',
+          hitstopFrames: isFinalHit ? CORE_CONSTANTS.HITSTOP_ULTIMATE_FINAL : CORE_CONSTANTS.HITSTOP_MULTI_PROJECTILE,
+          knockback: isFinalHit ? 14 : 16,
+          launchVy: isFinalHit ? 5 : undefined,
+          launchVh: isFinalHit ? 14 : undefined,
+          pushVelocity: scaleVec(proj.velocity, 1),
+          guardPushVelocity: scaleVec(proj.velocity, 0.7),
+        };
+      }
+      // skill_1：每段 14，接觸時守方速度 = 6 m/s 沿投射方向（防禦也推）
+      const push = scaleVec(dir, CORE_CONSTANTS.STEAM_BLAST_PUSH_SPEED);
+      return {
+        isUltimate: false,
+        rawDamage: 14,
+        guardDamage: 6,
+        hitstun: 14,
+        blockstun: 10,
+        reaction: 'hit_light',
+        strength: 'light',
+        hitstopFrames: CORE_CONSTANTS.HITSTOP_MULTI_PROJECTILE,
+        knockback: CORE_CONSTANTS.STEAM_BLAST_PUSH_SPEED,
+        pushVelocity: push,
+        guardPushVelocity: push,
+      };
+    }
+    case 'cryo_flask':
+      return {
+        isUltimate: false,
+        rawDamage: 35,
+        guardDamage: 8,
+        hitstun: 18,
+        blockstun: 12,
+        reaction: 'hit_light',
+        strength: 'light',
+        hitstopFrames: CORE_CONSTANTS.HITSTOP_SINGLE_PROJECTILE,
+        knockback: 2,
+      };
+    case 'cryo_beam': {
+      // 每段 12 + chill_slow（60、0.25；被防無緩速）；接觸後噴流減速壓住守方
+      const press = scaleVec(dir, CORE_CONSTANTS.CRYO_BEAM_PRESS_SPEED);
+      return {
+        isUltimate: false,
+        rawDamage: 12,
+        guardDamage: 5,
+        hitstun: 12,
+        blockstun: 8,
+        reaction: 'hit_light',
+        strength: 'light',
+        hitstopFrames: CORE_CONSTANTS.HITSTOP_MULTI_PROJECTILE,
+        knockback: CORE_CONSTANTS.CRYO_BEAM_PRESS_SPEED,
+        appliesStatus: {
+          kind: 'chill_slow',
+          durationFrames: CORE_CONSTANTS.CRYO_BEAM_CHILL_FRAMES,
+          magnitude: CORE_CONSTANTS.CRYO_BEAM_CHILL_MAGNITUDE,
+        },
+        pushVelocity: press,
+        guardPushVelocity: press,
+      };
+    }
   }
 }
 
@@ -306,103 +519,37 @@ function collectProjectileHits(
 
     const fwd = forwardFromYaw(att.facingYaw);
     const dirXZ = normalizeXZ(proj.velocity.x, proj.velocity.z, fwd.x, fwd.z);
-    const isFinalHit = proj.hitsRemaining === 1;
+    const dir: Vec3 = { x: dirXZ.x, y: 0, z: dirXZ.z };
+    // 爆閃中的 flashbang 已停住：方向改為爆心 → 守方
+    const hitDir =
+      proj.kind === 'flashbang' && meta.detonating
+        ? (() => {
+            const d = normalizeXZ(def.position.x - proj.position.x, def.position.z - proj.position.z, dir.x, dir.z);
+            return { x: d.x, y: 0, z: d.z };
+          })()
+        : dir;
+    const params = projectileHitParams(proj, meta, hitDir);
 
-    if (proj.kind === 'oil_splash') {
-      out.push({
-        attackerSlot: att.slot,
-        defenderSlot: def.slot,
-        source: 'projectile',
-        moveId: meta.moveId,
-        isSkillOrUlt: true,
-        isUltimate: false,
-        rawDamage: 40,
-        guardDamage: 10,
-        hitstun: 18,
-        blockstun: 12,
-        reaction: 'hit_light',
-        strength: 'light',
-        hitstopFrames: CORE_CONSTANTS.HITSTOP_LIGHT,
-        knockback: 2.5,
-        guardBreak: false,
-        unblockable: false,
-        lockTrigger: false,
-        requiresLock: false,
-        isFinalLockedHit: false,
-        contactPoint: geom.contactPoint,
-        threatOrigin: cloneVec3(proj.position),
-        hitDirection: { x: dirXZ.x, y: 0, z: dirXZ.z },
-        projectileId: proj.id,
-        projectileKind: proj.kind,
-        projectileWeak: meta.weak,
-        projectileVelocity: cloneVec3(proj.velocity),
-      });
-    } else if (proj.kind === 'water_jet') {
-      out.push({
-        attackerSlot: att.slot,
-        defenderSlot: def.slot,
-        source: 'projectile',
-        moveId: meta.moveId,
-        isSkillOrUlt: true,
-        isUltimate: false,
-        rawDamage: 12,
-        guardDamage: 6,
-        hitstun: 10,
-        blockstun: 8,
-        reaction: 'hit_light',
-        strength: 'light',
-        hitstopFrames: CORE_CONSTANTS.HITSTOP_MULTI_PROJECTILE,
-        knockback: meta.weak ? 6 : 12,
-        guardBreak: false,
-        unblockable: false,
-        lockTrigger: false,
-        requiresLock: false,
-        isFinalLockedHit: false,
-        contactPoint: geom.contactPoint,
-        threatOrigin: cloneVec3(proj.position),
-        hitDirection: { x: dirXZ.x, y: 0, z: dirXZ.z },
-        projectileId: proj.id,
-        projectileKind: proj.kind,
-        projectileWeak: meta.weak,
-        projectileVelocity: cloneVec3(proj.velocity),
-      });
-    } else {
-      // water_dragon
-      const dmgMult = meta.weak ? 0.6 : 1.0;
-      const rawDamage = Math.round((isFinalHit ? 100 : 40) * dmgMult);
-      out.push({
-        attackerSlot: att.slot,
-        defenderSlot: def.slot,
-        source: 'projectile',
-        moveId: meta.moveId,
-        isSkillOrUlt: true,
-        isUltimate: true,
-        rawDamage,
-        guardDamage: 12,
-        hitstun: 16,
-        blockstun: 10,
-        reaction: isFinalHit ? 'launch' : 'hit_heavy',
-        strength: 'ultimate',
-        hitstopFrames: isFinalHit
-          ? CORE_CONSTANTS.HITSTOP_ULTIMATE_FINAL
-          : CORE_CONSTANTS.HITSTOP_MULTI_PROJECTILE,
-        knockback: isFinalHit ? 14 : 15,
-        launchVy: isFinalHit ? 5 : undefined,
-        launchVh: isFinalHit ? 14 : undefined,
-        guardBreak: false,
-        unblockable: false,
-        lockTrigger: false,
-        requiresLock: false,
-        isFinalLockedHit: false,
-        contactPoint: geom.contactPoint,
-        threatOrigin: cloneVec3(proj.position),
-        hitDirection: { x: dirXZ.x, y: 0, z: dirXZ.z },
-        projectileId: proj.id,
-        projectileKind: proj.kind,
-        projectileWeak: meta.weak,
-        projectileVelocity: cloneVec3(proj.velocity),
-      });
-    }
+    out.push({
+      attackerSlot: att.slot,
+      defenderSlot: def.slot,
+      source: 'projectile',
+      moveId: meta.moveId,
+      isSkillOrUlt: true,
+      guardBreak: false,
+      unblockable: false,
+      lockTrigger: false,
+      requiresLock: false,
+      isFinalLockedHit: false,
+      contactPoint: geom.contactPoint,
+      threatOrigin: cloneVec3(proj.position),
+      hitDirection: hitDir,
+      projectileId: proj.id,
+      projectileKind: proj.kind,
+      projectileWeak: meta.weak,
+      projectileVelocity: cloneVec3(proj.velocity),
+      ...params,
+    });
   }
 }
 
@@ -446,6 +593,18 @@ function consumeProjectileHit(
   meta.hitsDealt += 1;
   meta.hitCooldown = meta.hitInterval;
 
+  // 急凍噴流接觸後減速壓住守方，並保證剩餘段數能在壽命內打完（核心調校，docs/expansion-12-spec.md §4.3）
+  if (proj.kind === 'cryo_beam' && proj.hitsRemaining > 0) {
+    const speed = Math.hypot(proj.velocity.x, proj.velocity.z);
+    if (speed > 1e-6) {
+      const k = CORE_CONSTANTS.CRYO_BEAM_PRESS_SPEED / speed;
+      proj.velocity.x *= k;
+      proj.velocity.z *= k;
+    }
+    meta.pressing = true;
+    proj.remainingFrames = Math.max(proj.remainingFrames, proj.hitsRemaining * meta.hitInterval + 1);
+  }
+
   if (proj.hitsRemaining <= 0) {
     endProjectile(attacker, proj.id, reason, allocator, tick, events);
   }
@@ -478,9 +637,28 @@ export function resolveCombatHits(
     const att = attacker.state;
     const def = defender.state;
 
-    // 1. 外科醫師必殺反制架式（SPEC §5.2）
+    // 1. 反制架式（SPEC §5.2 外科醫師必殺；docs/expansion-12-spec.md §2.3 警員防線反制、咖啡師旋風打發）
     if (defSnap.inCounterStance && !h.requiresLock) {
       defender.counterTriggered = true;
+      const stanceMove = defender.activeMoveData;
+      if (stanceMove?.counterJumpTo !== undefined && def.action.frame < stanceMove.counterJumpTo) {
+        // 吸收成功：不受傷，立即跳到反擊幀；下一次近戰命中算反擊（×1.2 + counter）
+        def.action.frame = stanceMove.counterJumpTo;
+        defender.counterArmed = true;
+        syncActionProgress(defender);
+        syncSuperArmorStatus(defender, tick, events);
+        if (def.fighterId === 'police') {
+          applyStatusEffect(
+            def,
+            'fortify',
+            CORE_CONSTANTS.POLICE_FORTIFY_FRAMES,
+            CORE_CONSTANTS.POLICE_FORTIFY_MAGNITUDE,
+            def.slot,
+            tick,
+            events,
+          );
+        }
+      }
       consumeProjectileHit(attacker, h.projectileId, 'hit', allocator, tick, events);
       continue;
     }
@@ -508,23 +686,29 @@ export function resolveCombatHits(
       const stillGuarding = def.action.state === 'guard';
       if (h.source === 'melee') attacker.hasConnected = true;
 
-      const chipDamage = h.isSkillOrUlt ? Math.round(h.rawDamage * CORE_CONSTANTS.CHIP_RATIO) : 0;
+      const fortify = incomingDamageFactor(def);
+      const chipDamage = h.isSkillOrUlt ? Math.round(h.rawDamage * CORE_CONSTANTS.CHIP_RATIO * fortify) : 0;
+      // 削防修正：技師扭力超載近戰 ×1.5、警員防線韌性滿值受到 ×0.5、fortify ×(1 − m)
+      let guardDamage = h.guardDamage;
+      if (h.source === 'melee' && att.fighterId === 'mechanic' && att.mechanic.active) {
+        guardDamage *= CORE_CONSTANTS.MECHANIC_OVERDRIVE_GUARD_DAMAGE_MULT;
+      }
+      if (def.fighterId === 'police' && def.mechanic.active) {
+        guardDamage *= CORE_CONSTANTS.POLICE_RIOT_GUARD_DAMAGE_TAKEN_RATIO;
+      }
+      guardDamage = Math.round(guardDamage * fortify);
       def.hp = Math.max(0, def.hp - chipDamage);
-      def.guard = Math.max(0, def.guard - h.guardDamage);
+      def.guard = Math.max(0, def.guard - guardDamage);
       defender.framesSinceGuardDamage = 0;
       if (stillGuarding) {
         def.stunFrames = Math.max(def.stunFrames, h.blockstun);
       }
 
-      // 防禦推擠（水柱／水龍帶著走，其他取半擊退）
+      // 防禦推擠（水柱／水龍／蒸氣／噴流帶著走，其他取半擊退）
       if (stillGuarding) {
-        if (h.projectileKind === 'water_jet' && h.projectileVelocity) {
-          const pushScale = h.projectileWeak ? 0.5 : 1.0;
-          def.velocity.x = h.projectileVelocity.x * pushScale;
-          def.velocity.z = h.projectileVelocity.z * pushScale;
-        } else if (h.projectileKind === 'water_dragon' && h.projectileVelocity) {
-          def.velocity.x = h.projectileVelocity.x * 0.7;
-          def.velocity.z = h.projectileVelocity.z * 0.7;
+        if (h.guardPushVelocity) {
+          def.velocity.x = h.guardPushVelocity.x;
+          def.velocity.z = h.guardPushVelocity.z;
         } else {
           def.velocity.x = h.hitDirection.x * h.knockback * 0.5;
           def.velocity.z = h.hitDirection.z * h.knockback * 0.5;
@@ -536,6 +720,10 @@ export function resolveCombatHits(
       if (def.fighterId === 'surgeon') {
         addSurgeonAed(defender, CORE_CONSTANTS.SURGEON_AED_GUARD_GAIN, tick, events);
       }
+      onExpansionGuardSuccess(defender, tick, events);
+      if (h.source === 'melee') {
+        onExpansionMeleeContact(attacker, h.moveId, 'guarded', tick, events);
+      }
 
       applyHitstop(attacker, defender, h.hitstopFrames, h.source);
 
@@ -546,7 +734,7 @@ export function resolveCombatHits(
         defender: def.slot,
         moveId: h.moveId,
         position: cloneVec3(h.contactPoint),
-        guardDamage: h.guardDamage,
+        guardDamage,
         chipDamage,
         feedback,
       });
@@ -578,15 +766,14 @@ export function resolveCombatHits(
 
     // 3. 霸體吸收判定（必殺技可擊破霸體，SPEC §5.3 & §6.3）
     if (!h.isUltimate && hasStatus(def, 'super_armor')) {
+      // 安全帽耐久只作用於建築工人；其他職業霸體不消耗機制（absorbWithWorkerHelmet 內判斷）
       const survived = absorbWithWorkerHelmet(defender, h.rawDamage, tick, events);
       if (survived) {
         if (h.source === 'melee') attacker.hasConnected = true;
 
-        const isHelmetStance = def.action.moveId === 'worker:skill_3';
-        const ratio = isHelmetStance
-          ? CORE_CONSTANTS.WORKER_HELMET_STANCE_DAMAGE_RATIO
-          : CORE_CONSTANTS.WORKER_ARMOR_DAMAGE_RATIO;
-        const dmg = Math.round(h.rawDamage * ratio);
+        const armorMove = defender.activeMoveData;
+        const ratio = armorMove?.armorDamageRatio ?? CORE_CONSTANTS.DEFAULT_ARMOR_DAMAGE_RATIO;
+        const dmg = Math.round(h.rawDamage * ratio * incomingDamageFactor(def));
         def.hp = Math.max(0, def.hp - dmg);
 
         addMeter(attacker, dmg * CORE_CONSTANTS.METER_ON_HIT, tick, events);
@@ -594,6 +781,10 @@ export function resolveCombatHits(
         if (att.fighterId === 'chef' && h.source === 'melee') {
           onChefMeleeHit(attacker, tick, events);
         }
+        if (h.source === 'melee') {
+          onExpansionMeleeContact(attacker, h.moveId, 'absorbed', tick, events);
+        }
+        onExpansionArmorAbsorb(defender, tick, events);
 
         applyHitstop(attacker, defender, h.hitstopFrames, h.source);
 
@@ -605,10 +796,11 @@ export function resolveCombatHits(
           damage: dmg,
         });
 
-        // 建築工人安全帽硬抗吸收攻擊 → 立即跳到第 72 幀派生反擊頭槌（SPEC §5.2 & §11）
-        if (isHelmetStance && def.action.frame < CORE_CONSTANTS.WORKER_HELMET_COUNTER_JUMP_FRAME) {
-          def.action.frame = CORE_CONSTANTS.WORKER_HELMET_COUNTER_JUMP_FRAME;
-          defender.helmetCounterArmed = true;
+        // 霸體架式吸收攻擊 → 立即跳到反擊幀（建築工人安全帽硬抗第 72 幀、伐木工護林硬架第 44 幀；SPEC §5.2 & §11）
+        const armorJumpTo = armorMove?.armorCounterJumpTo;
+        if (armorJumpTo !== undefined && def.action.frame < armorJumpTo) {
+          def.action.frame = armorJumpTo;
+          defender.counterArmed = true;
           syncActionProgress(defender);
           syncSuperArmorStatus(defender, tick, events);
         }
@@ -621,12 +813,14 @@ export function resolveCombatHits(
 
     // 4. 一般命中結算
     const isSmokeCounter = attacker.smokeCounterFrames > 0;
-    const isHelmetCounter = h.moveId === 'worker:skill_3' && attacker.helmetCounterArmed;
+    // 架式吸收後的反擊（安全帽硬抗頭槌、護林硬架反揮、防線反制盾擊、旋風打發迴旋擊）
+    const isStanceCounter =
+      attacker.counterArmed && h.source === 'melee' && h.moveId === att.action.moveId;
     const isSurgeonUltCounter = h.lockTrigger && attacker.counterTriggered;
-    const counter = defSnap.inStartup || isSmokeCounter || isHelmetCounter || isSurgeonUltCounter;
+    const counter = defSnap.inStartup || isSmokeCounter || isStanceCounter || isSurgeonUltCounter;
 
     if (isSmokeCounter) attacker.smokeCounterFrames = 0;
-    if (isHelmetCounter) attacker.helmetCounterArmed = false;
+    if (isStanceCounter) attacker.counterArmed = false;
 
     const continuesCombo = defSnap.inReaction || isReactionAction(def.action.state);
     if (continuesCombo) {
@@ -647,7 +841,7 @@ export function resolveCombatHits(
       : CORE_CONSTANTS.COMBO_SCALING_MIN;
     const comboScale = n <= 2 ? 1 : Math.max(minScale, 1 - CORE_CONSTANTS.COMBO_SCALING_STEP * (n - 2));
 
-    const finalDamage = Math.round(h.rawDamage * counterMult * comboScale);
+    const finalDamage = Math.round(h.rawDamage * counterMult * comboScale * incomingDamageFactor(def));
     def.hp = Math.max(0, def.hp - finalDamage);
     att.combo.damage += finalDamage;
 
@@ -666,6 +860,10 @@ export function resolveCombatHits(
     if (att.fighterId === 'chef' && h.source === 'melee') {
       onChefMeleeHit(attacker, tick, events);
     }
+    if (h.source === 'melee') {
+      onExpansionMeleeContact(attacker, h.moveId, 'hit', tick, events);
+    }
+    onExpansionHitTaken(defender, tick, events);
     if (h.moveId === 'surgeon:skill_1') {
       addSurgeonAed(
         attacker,
@@ -734,13 +932,9 @@ export function resolveCombatHits(
       enterAction(defender, h.reaction, null, stun);
       def.stunFrames = stun;
 
-      if (h.projectileKind === 'water_jet' && h.projectileVelocity) {
-        const pushScale = h.projectileWeak ? 0.5 : 1.0;
-        def.velocity.x = h.projectileVelocity.x * pushScale;
-        def.velocity.z = h.projectileVelocity.z * pushScale;
-      } else if (h.projectileKind === 'water_dragon' && h.projectileVelocity) {
-        def.velocity.x = h.projectileVelocity.x;
-        def.velocity.z = h.projectileVelocity.z;
+      if (h.pushVelocity) {
+        def.velocity.x = h.pushVelocity.x;
+        def.velocity.z = h.pushVelocity.z;
       } else {
         def.velocity.x = h.hitDirection.x * h.knockback;
         def.velocity.z = h.hitDirection.z * h.knockback;

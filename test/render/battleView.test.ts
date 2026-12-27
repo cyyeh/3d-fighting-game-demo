@@ -211,6 +211,8 @@ interface FakeRendererHandle {
   resize(width: number, height: number): void;
   log: string[];
   compiles: number;
+  /** 每次 compile 的目標物件（驗證先整個場景、後遮擋扇區）。 */
+  compileTargets: unknown[];
   lost: boolean;
 }
 
@@ -219,6 +221,7 @@ function fakeGameRenderer(width: number, height: number): FakeRendererHandle {
   const handle: FakeRendererHandle = {
     log: [],
     compiles: 0,
+    compileTargets: [],
     lost: false,
     resize(w, h) {
       for (const listener of listeners) listener(w, h, w / h);
@@ -233,8 +236,9 @@ function fakeGameRenderer(width: number, height: number): FakeRendererHandle {
       return handle.lost;
     },
     renderer: {
-      compile() {
+      compile(target: unknown) {
         handle.compiles += 1;
+        handle.compileTargets.push(target);
         return new Set();
       },
     },
@@ -363,9 +367,12 @@ describe('戰鬥畫面：觸控安全構圖、context 恢復與每幀矩陣更�
     expect(() => view.setTouchFraming(true)).not.toThrow();
   });
 
-  it('開戰預熱遮擋透明 shader；context 恢復依序重烘 envMap → applyStage → 重新預熱；仍遺失或已 dispose 時 no-op', () => {
+  it('開戰預熱整個場景與遮擋透明 shader；context 恢復依序重烘 envMap → applyStage → 重新預熱；仍遺失或已 dispose 時 no-op', () => {
     const { view, gl, stage } = makeView(844, 390);
-    expect(gl.compiles).toBe(1);
+    // 1) 整個對戰場景（含隱藏 VFX 物件池）2) 遮擋扇區透明版；假 rig 無材質，不需透明預熱。
+    expect(gl.compiles).toBe(2);
+    expect(gl.compileTargets[0]).toBe(view.scene);
+    expect(gl.compileTargets[1]).not.toBe(view.scene);
     const firstEnv = stage.envMap;
     gl.log.length = 0;
 
@@ -377,7 +384,8 @@ describe('戰鬥畫面：觸控安全構圖、context 恢復與每幀矩陣更�
     view.handleContextRestored();
     expect(gl.log).toEqual(['rebuildEnvironment', 'applyStage']);
     expect(stage.envMap).not.toBe(firstEnv);
-    expect(gl.compiles).toBe(2);
+    expect(gl.compiles).toBe(4);
+    expect(gl.compileTargets[2]).toBe(view.scene);
 
     view.dispose();
     gl.log.length = 0;

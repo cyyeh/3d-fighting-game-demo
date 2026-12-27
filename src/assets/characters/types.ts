@@ -43,7 +43,7 @@ export interface CharacterRigInstanceExt extends CharacterRigInstance {
    * 白閃（hit）或冰藍邊緣光（guard），約 0.1 秒衰減，不影響動作時間軸。
    */
   pulseReaction(kind: 'hit' | 'guard', strength?: number): void;
-  /** 目前已取出（activeIn）的道具 ID。 */
+  /** 目前已取出（activeIn）的道具 ID（唯讀即時檢視，動作切換時更新；需保存請複製）。 */
   getActiveProps(): readonly string[];
   /** 目前生效的邊緣光通道（除錯與測試用）。 */
   getRimChannel(): 'guard' | 'superArmor' | 'paralysis' | 'burn' | 'adrenaline' | 'meterFull' | 'none';
@@ -137,9 +137,26 @@ export interface StripeBand {
   color: 'accent' | 'silver';
 }
 
+/**
+ * 露膚規則：骨骼權重分區時把下列部位改判為 skin（不設 = 長袖長褲、手部屬 gloves 區）。
+ * 座標為基礎人形原生站姿模型空間（公尺，男性 1.82m／女性 1.775m 原生高度）。
+ */
+export interface BodyExposure {
+  /** 赤手（手部改 skin，否則屬 gloves 區）。 */
+  readonly hands?: boolean;
+  /** 前臂外露（捲袖、短袖）。 */
+  readonly forearms?: boolean;
+  /** 上臂 |x| ≥ 此值外露（0 = 無袖背心；外科短袖 0.36）。 */
+  readonly upperArmsFromX?: number;
+  /** 腿部 y < 此值外露（短褲；鞋區固定為 y ≤ 0.14）。 */
+  readonly legsBelowY?: number;
+}
+
 export interface OutfitSpec {
   /** 選用的基礎人形（public/assets/characters/base/ 下的檔名 ID）。 */
   baseBody: string;
+  /** 露膚規則（見 BodyExposure）。 */
+  exposure?: BodyExposure;
   regions: Readonly<Record<BodyRegion, RegionMaterial>>;
   stripes?: readonly StripeBand[];
   /** 蒙皮外殼件（圍裙、背心、口罩、工具腰帶…），由身體頂點子集外推產生、共用骨架。 */

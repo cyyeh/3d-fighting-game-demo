@@ -70,13 +70,56 @@ export type DeepReadonly<T> = T extends (...args: never[]) => unknown
 // 識別碼與列舉
 // ---------------------------------------------------------------------------
 
-export const FIGHTER_IDS = ['chef', 'firefighter', 'surgeon', 'worker'] as const;
-/** 職業角色 ID：中華主廚、消防員、外科醫師、建築工人。 */
+/** 首版 4 職業（既有，資料與實作均已完成）。 */
+export const BASE_FIGHTER_IDS = ['chef', 'firefighter', 'surgeon', 'worker'] as const;
+/**
+ * 12-expansion 新增 8 職業（顯示與選角順序依此）：
+ * 鎮暴警員、汽修技師、高壓電工、城市外送員、職業拳擊手、精品咖啡師、伐木工、化學研究員。
+ * 下游分兩批：批次 A = police / mechanic / electrician / courier；批次 B = boxer / barista / lumberjack / scientist。
+ */
+export const EXPANSION_FIGHTER_IDS = [
+  'police',
+  'mechanic',
+  'electrician',
+  'courier',
+  'boxer',
+  'barista',
+  'lumberjack',
+  'scientist',
+] as const;
+/** 全部 12 職業（順序 = 選角顯示順序 = BASE + EXPANSION）。 */
+export const FIGHTER_IDS = [...BASE_FIGHTER_IDS, ...EXPANSION_FIGHTER_IDS] as const;
+/** 職業角色 ID（12 項）。 */
 export type FighterId = (typeof FIGHTER_IDS)[number];
+/** 首版 4 職業 ID。 */
+export type BaseFighterId = (typeof BASE_FIGHTER_IDS)[number];
+/** 12-expansion 新增的 8 個職業 ID。 */
+export type ExpansionFighterId = (typeof EXPANSION_FIGHTER_IDS)[number];
 
-export const STAGE_IDS = ['kitchen', 'warehouse', 'operating_room', 'construction_site'] as const;
-/** 場地 ID：商用開放式廚房、火場倉庫／消防演練場、現代急診／手術室、高空鋼構工地。 */
+/** 首版 4 場地。 */
+export const BASE_STAGE_IDS = ['kitchen', 'warehouse', 'operating_room', 'construction_site'] as const;
+/**
+ * 12-expansion 新增 8 場地，與 EXPANSION_FIGHTER_IDS 同索引一對一為主場：
+ * 深夜捷運月台、改裝汽修廠、變電所機房、熱鬧夜市巷口、職業拳擊擂台館、工業風咖啡烘焙館、原木鋸木廠、現代化學實驗室。
+ */
+export const EXPANSION_STAGE_IDS = [
+  'subway_station',
+  'auto_garage',
+  'substation',
+  'night_market',
+  'boxing_gym',
+  'coffee_roastery',
+  'lumber_mill',
+  'chemistry_lab',
+] as const;
+/** 全部 12 場地（順序 = 選場顯示順序；FIGHTER_IDS[i] 的主場 = STAGE_IDS[i]）。 */
+export const STAGE_IDS = [...BASE_STAGE_IDS, ...EXPANSION_STAGE_IDS] as const;
+/** 場地 ID（12 項）。 */
 export type StageId = (typeof STAGE_IDS)[number];
+/** 首版 4 場地 ID。 */
+export type BaseStageId = (typeof BASE_STAGE_IDS)[number];
+/** 12-expansion 新增的 8 個場地 ID。 */
+export type ExpansionStageId = (typeof EXPANSION_STAGE_IDS)[number];
 
 export const GAME_MODES = ['pve', 'pvp'] as const;
 /** 對戰模式：單人對 AI、同機雙人。 */
@@ -167,12 +210,22 @@ export function moveIdOf(fighterId: FighterId, slot: AttackActionState): MoveId 
 // 狀態效果、職業機制、地面區域與投射物
 // ---------------------------------------------------------------------------
 
-export const STATUS_EFFECT_KINDS = ['burn_slow', 'paralysis', 'adrenaline', 'super_armor'] as const;
+export const STATUS_EFFECT_KINDS = [
+  'burn_slow',
+  'paralysis',
+  'adrenaline',
+  'super_armor',
+  'chill_slow',
+  'fortify',
+] as const;
 /**
- * - burn_slow：灼傷緩速（中華主廚熱油區）— 持續傷害 + 移動速度下降
- * - paralysis：麻痺（外科醫師 AED）— 無法行動的硬直
- * - adrenaline：腎上腺素（外科醫師自我強化）— 攻速／移速提升
- * - super_armor：霸體（建築工人）— 受擊不進入硬直
+ * - burn_slow：灼傷緩速（中華主廚熱油區、咖啡師濃縮潑灑）— 持續傷害 + 移動速度下降
+ * - paralysis：麻痺（外科醫師 AED、警員閃光彈、電工電弧）— 無法行動的硬直
+ * - adrenaline：腎上腺素（外科醫師、拳擊手巔峰步法）— 攻速／移速提升
+ * - super_armor：霸體（建築工人、警員盾牆、伐木工護林硬架）— 受擊不進入硬直
+ * - chill_slow：低溫／油漬緩速（技師油漬、研究員液氮）— 移速與衝刺距離 ×(1 − magnitude)，不扣血、不改招式時間軸
+ * - fortify：防禦減傷強化（警員防線反制）— 受到傷害與削防 ×(1 − magnitude)，不免除硬直
+ * 精確數值見 docs/expansion-12-spec.md §4。
  */
 export type StatusEffectKind = (typeof STATUS_EFFECT_KINDS)[number];
 
@@ -186,11 +239,28 @@ export interface StatusEffectState {
   source: PlayerSlot;
 }
 
-export const FIGHTER_MECHANIC_KINDS = ['heat', 'water_pressure', 'defib_charge', 'helmet_integrity'] as const;
+export const FIGHTER_MECHANIC_KINDS = [
+  'heat',
+  'water_pressure',
+  'defib_charge',
+  'helmet_integrity',
+  'riot_stance',
+  'torque_charge',
+  'voltage_grid',
+  'delivery_combo',
+  'ring_rhythm',
+  'steam_bar',
+  'timber_momentum',
+  'cryo_gauge',
+] as const;
 /**
- * 每位職業一條 HUD 可顯示的專屬機制量表：
- * heat = 火候（主廚）、water_pressure = 水壓（消防員）、
- * defib_charge = AED 電量（外科醫師）、helmet_integrity = 安全帽耐久（建築工人）。
+ * 每位職業一條 HUD 可顯示的專屬機制量表（與 FIGHTER_IDS 同索引一對一）：
+ * heat 火候（主廚）、water_pressure 水壓（消防員）、defib_charge AED 電量（外科醫師）、
+ * helmet_integrity 安全帽耐久（建築工人）、riot_stance 防線韌性（鎮暴警員）、
+ * torque_charge 扭力增壓（汽修技師）、voltage_grid 電容蓄電（高壓電工）、
+ * delivery_combo 準點動能（城市外送員）、ring_rhythm 連擊節奏（職業拳擊手）、
+ * steam_bar 萃取蒸氣壓（精品咖啡師）、timber_momentum 巨木慣性（伐木工）、
+ * cryo_gauge 低溫液氮槽（化學研究員）。新增 8 種規則見 docs/expansion-12-spec.md §3。
  */
 export type FighterMechanicKind = (typeof FIGHTER_MECHANIC_KINDS)[number];
 
@@ -204,8 +274,20 @@ export interface FighterMechanicState {
   cooldownFrames: number;
 }
 
-export const GROUND_ZONE_KINDS = ['hot_oil', 'smoke_screen'] as const;
-/** 持續性地面區域：熱油灼傷區（主廚）、濃煙掩護區（消防員）。 */
+export const GROUND_ZONE_KINDS = [
+  'hot_oil',
+  'smoke_screen',
+  'oil_slick',
+  'arc_coil',
+  'steam_cloud',
+  'cryo_field',
+] as const;
+/**
+ * 持續性地面區域：hot_oil 熱油灼傷區（主廚）、smoke_screen 濃煙掩護區（消防員）、
+ * oil_slick 潤滑機油漬（技師，chill_slow）、arc_coil 電弧線圈（電工，週期 paralysis）、
+ * steam_cloud 蒸氣幕（咖啡師，遮蔽鎖定 + 小額持續傷害）、cryo_field 低溫場（研究員，chill_slow + 持續傷害）。
+ * 區域持續傷害一律不發 `hit` 事件（只扣 hp），規則見 docs/expansion-12-spec.md §4。
+ */
 export type GroundZoneKind = (typeof GROUND_ZONE_KINDS)[number];
 
 export interface GroundZoneState {
@@ -220,8 +302,23 @@ export interface GroundZoneState {
   totalFrames: number;
 }
 
-export const PROJECTILE_KINDS = ['oil_splash', 'water_jet', 'water_dragon'] as const;
-/** 投射物：熱油飛濺（落地後生成 hot_oil）、高壓水柱、水龍破壁。 */
+export const PROJECTILE_KINDS = [
+  'oil_splash',
+  'water_jet',
+  'water_dragon',
+  'flashbang',
+  'arc_bolt',
+  'steam_blast',
+  'cryo_flask',
+  'cryo_beam',
+] as const;
+/**
+ * 投射物：oil_splash 熱油飛濺（落地後生成 hot_oil）、water_jet 高壓水柱、water_dragon 水龍破壁、
+ * flashbang 閃光震撼彈（警員，拋物線、爆閃 paralysis）、arc_bolt 高壓拉弧（電工，直線電擊）、
+ * steam_blast 9 Bar 高壓蒸氣（咖啡師，短程扇形擊退、結束生成 steam_cloud）、
+ * cryo_flask 液態氮投擲（研究員，拋物線、落地生成 cryo_field）、cryo_beam 急凍噴流（研究員，直線多段）。
+ * 規則見 docs/expansion-12-spec.md §4。
+ */
 export type ProjectileKind = (typeof PROJECTILE_KINDS)[number];
 
 export interface ProjectileState {

@@ -66,6 +66,8 @@ export interface HitWindow {
   };
   /** 僅在特定機制強化下生效（主廚滿火候猛火翻炒第 4 段）。 */
   readonly requiresHeatEnhanced?: boolean;
+  /** 僅在本次出招為機制強化版時生效（通用；外送員準點動能強化的極速甩尾第 3 段）。 */
+  readonly requiresEnhanced?: boolean;
 }
 
 export interface MotionSegment {
@@ -80,7 +82,19 @@ export interface MoveSpawn {
   readonly frame: number;
   readonly projectile?: ProjectileKind;
   readonly zone?: GroundZoneKind;
+  /** 區域生成於自身前方的距離（公尺；未指定 = 腳下）。 */
+  readonly zoneForward?: number;
+  /** 覆寫區域半徑／壽命（未指定時依區域種類預設值）。 */
+  readonly zoneRadius?: number;
+  readonly zoneDurationFrames?: number;
+  /** 自我狀態（adrenaline 等）。 */
   readonly status?: StatusEffectKind;
+  readonly statusFrames?: number;
+  readonly statusMagnitude?: number;
+  /** 本幀自身機制量表增減（電工絕緣閃步 +10）。 */
+  readonly mechanicDelta?: number;
+  /** 招式結束後 N 幀內下一次命中算反擊（研究員中和氣幕；同 smoke_screen 規則）。 */
+  readonly counterBuffAfterEnd?: number;
 }
 
 export interface MoveFrameData {
@@ -94,7 +108,13 @@ export interface MoveFrameData {
   readonly armor?: readonly [number, number];
   /** 霸體不受安全帽耐久影響（建築工人必殺技）。 */
   readonly armorIgnoresHelmet?: boolean;
+  /** 霸體受擊傷害倍率（未指定 = WORKER_ARMOR_DAMAGE_RATIO 0.7）。 */
+  readonly armorDamageRatio?: number;
+  /** 霸體架式吸收任一擊後立即跳到此幀出反擊（建築工人安全帽硬抗、伐木工護林硬架）。 */
+  readonly armorCounterJumpTo?: number;
   readonly counterStance?: readonly [number, number];
+  /** 反制架式被擊中（不受傷）後立即跳到此幀出反擊（警員防線反制、咖啡師旋風打發）。 */
+  readonly counterJumpTo?: number;
   readonly chainWindowEnd?: number;
   readonly spawns?: readonly MoveSpawn[];
   /** 必殺技未鎖定時跳至此幀收招。 */

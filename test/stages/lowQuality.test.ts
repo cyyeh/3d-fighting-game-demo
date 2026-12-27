@@ -15,13 +15,20 @@ import { STAGE_IDS, type CombatEvent, type StageId } from '../../src/types/comba
 import type { QualityTier } from '../../src/types/assets';
 import { buildStage, measureStage, type StageBuild } from '../../src/stages/index';
 import { RecordingTextureSource } from './helpers';
-
-/** low 畫質保留的唯一核心氛圍光（陰影主光以外）。 */
+/** low 畫質保留的唯一核心氛圍光（陰影主光以外）；新增 8 場地命名見 src/stages/EXPANSION_SPEC.md §3。 */
 const LOW_CORE_ACCENT: Readonly<Record<StageId, string>> = {
   kitchen: 'kitchen_burner_fire_light_a',
   warehouse: 'warehouse_burn_pit_light',
   operating_room: 'or_monitor_cyan_green_light',
   construction_site: 'cs_welding_arc_light',
+  subway_station: 'subway_train_headlight_spot',
+  auto_garage: 'garage_beacon_amber_spot',
+  substation: 'substation_arc_flash_light',
+  night_market: 'market_neon_pink_light',
+  boxing_gym: 'boxing_red_corner_spot',
+  coffee_roastery: 'roastery_roaster_fire_light',
+  lumber_mill: 'mill_saw_work_light',
+  chemistry_lab: 'lab_reagent_glow_light',
 };
 
 function makeSampleCombatEvents(): CombatEvent[] {
@@ -166,14 +173,19 @@ describe('low 畫質降載：normal 貼圖', () => {
 
 describe('low 畫質降載：次要動態光', () => {
   for (const id of STAGE_IDS as readonly StageId[]) {
-    it(`${id}：low 只保留陰影主光 + 唯一核心氛圍光，動態光少於 high`, () => {
+    it(`${id}：low 只保留陰影主光 + 唯一核心氛圍光，有次要光時動態光少於 high`, () => {
       const low = build(id, 'low');
       const high = build(id, 'high');
       const lowStats = measureStage(low.build.root);
       const highStats = measureStage(high.build.root);
 
-      expect(lowStats.dynamicLights).toBeLessThan(highStats.dynamicLights);
+      // 規格只有主光 + 1 盞補光（例：lumber_mill）時沒有次要光可省，low = high = 2。
       expect(lowStats.dynamicLights).toBe(2);
+      if (highStats.dynamicLights > 2) {
+        expect(lowStats.dynamicLights).toBeLessThan(highStats.dynamicLights);
+      } else {
+        expect(lowStats.dynamicLights).toBe(highStats.dynamicLights);
+      }
       expect(lowStats.shadowCastingLights).toBe(1);
       expect(lowStats.shadowCastingLights).toBe(highStats.shadowCastingLights);
 

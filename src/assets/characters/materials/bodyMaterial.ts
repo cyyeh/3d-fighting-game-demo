@@ -15,7 +15,7 @@
 import * as THREE from 'three';
 import type { QualityTier } from '../../../types/assets';
 import type { FighterId } from '../../../types/combat';
-import type { BodyRegion, OutfitSpec, RegionMaterial, StripeBand } from '../types';
+import type { BodyExposure, BodyRegion, OutfitSpec, RegionMaterial, StripeBand } from '../types';
 import type { ResolvedFighterPalette, TextureSetId } from './palettes';
 import { resolveTintColor } from './palettes';
 
@@ -92,11 +92,11 @@ function isLegBone(name: string): boolean {
 
 /**
  * 依據骨骼權重與靜止站姿 Y 高度，判定 UBC 身體每個頂點的分區。
- * 同時考量各職業袖長（主廚捲袖露前臂、外科醫師短袖刷手服露前臂與部分上臂、消防員／工人長袖）。
+ * 袖長、赤手與短褲由 `OutfitSpec.exposure` 決定（主廚赤手捲袖、外科醫師短袖、拳擊手無袖短褲…）。
  */
 export function classifyBodyVertices(
   mesh: THREE.SkinnedMesh,
-  fighterId: FighterId,
+  exposure: BodyExposure = {},
 ): BodyVertexClassification {
   const geom = mesh.geometry;
   const posAttr = geom.getAttribute('position');
@@ -164,13 +164,16 @@ export function classifyBodyVertices(
     } else if (footW >= 0.35 || py <= 0.14) {
       region = 'shoes';
     } else if (handW >= 0.42 || absX >= 0.66) {
-      // 主廚赤手掌勺（手部為 skin），其餘職業戴手套（gloves）
-      region = fighterId === 'chef' ? 'skin' : 'gloves';
-    } else if (lowerArmW >= 0.45 && (fighterId === 'chef' || fighterId === 'surgeon')) {
-      // 主廚捲袖、外科醫師短袖刷手服露出前臂
+      // 赤手（例：主廚掌勺）為 skin，其餘戴手套（gloves）
+      region = exposure.hands ? 'skin' : 'gloves';
+    } else if (lowerArmW >= 0.45 && exposure.forearms) {
+      // 捲袖／短袖露出前臂
       region = 'skin';
-    } else if (upperArmW >= 0.5 && fighterId === 'surgeon' && absX >= 0.36) {
-      // 外科醫師短袖止於上臂中段
+    } else if (upperArmW >= 0.5 && exposure.upperArmsFromX !== undefined && absX >= exposure.upperArmsFromX) {
+      // 短袖止於上臂中段（外科 0.36）或無袖背心（0）
+      region = 'skin';
+    } else if (legW >= 0.45 && exposure.legsBelowY !== undefined && py < exposure.legsBelowY) {
+      // 短褲以下外露
       region = 'skin';
     } else if (legW >= 0.45 || (pelvisW >= 0.5 && py < 0.96) || py < 0.92) {
       region = 'bottom';
@@ -225,7 +228,7 @@ export function applyBodyMaterial(
   const geom = mesh.geometry.clone();
   mesh.geometry = geom;
 
-  const classification = classifyBodyVertices(mesh, fighterId);
+  const classification = classifyBodyVertices(mesh, outfit.exposure);
   const { regions, restY } = classification;
   const count = regions.length;
 

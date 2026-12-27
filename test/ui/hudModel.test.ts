@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createCombatSimulation, createMatchConfig } from '../../src/core';
+import { ROSTER, ROSTER_ORDER } from '../../src/data/roster';
+import { STAGE_ORDER } from '../../src/data/stages';
 import {
   COMBO_HOLD_SECONDS,
   DAMAGE_TRAIL_DECAY_PER_SECOND,
@@ -159,5 +161,82 @@ describe('ui/hudModel', () => {
     };
     const koSnap = stepHudTracker(tracker, { state: round3Ko, dt: 1 / 60, paused: false }, prevHp);
     expect(koSnap.isFinalRound).toBe(true);
+  });
+
+  it('renders HUD snapshots for all 12 fighters/stages and emits distinct chill_slow & fortify status pills', () => {
+    for (let i = 0; i < ROSTER_ORDER.length; i += 2) {
+      const f0 = ROSTER_ORDER[i]!;
+      const f1 = ROSTER_ORDER[i + 1]!;
+      const stageId = STAGE_ORDER[i]!;
+      const sim = createCombatSimulation(
+        createMatchConfig({
+          mode: 'pve',
+          aiDifficulty: 'basic',
+          fighters: [f0, f1],
+          stageId,
+          seed: 100 + i,
+        }),
+      );
+      const tracker = createHudTracker();
+      const prevHp: [number, number] = [1, 1];
+      const snap = stepHudTracker(tracker, { state: sim.state, dt: 1 / 60, paused: false }, prevHp);
+
+      expect(snap.fighters[0].name).toBe(ROSTER[f0].name);
+      expect(snap.fighters[0].mechanicName).toBe(ROSTER[f0].mechanic.name);
+      expect(snap.fighters[1].name).toBe(ROSTER[f1].name);
+      expect(snap.fighters[1].mechanicName).toBe(ROSTER[f1].mechanic.name);
+    }
+
+    // Verify new chill_slow and fortify status pill mapping + expansion announcement
+    const sim = createCombatSimulation(
+      createMatchConfig({
+        mode: 'pve',
+        aiDifficulty: 'advanced',
+        fighters: ['police', 'scientist'],
+        stageId: 'chemistry_lab',
+        seed: 21,
+      }),
+    );
+    const stateWithStatuses = {
+      ...sim.state,
+      fighters: [
+        {
+          ...sim.state.fighters[0],
+          statusEffects: [
+            { kind: 'fortify' as const, remainingFrames: 240, totalFrames: 300, magnitude: 0.3, source: 0 as const },
+            { kind: 'chill_slow' as const, remainingFrames: 45, totalFrames: 60, magnitude: 0.35, source: 1 as const },
+          ],
+        },
+        sim.state.fighters[1],
+      ] as const,
+    };
+
+    const tracker = createHudTracker();
+    const snap = stepHudTracker(tracker, { state: stateWithStatuses, dt: 1 / 60, paused: false }, [1, 1]);
+    expect(snap.fighters[0].statuses).toEqual([
+      {
+        kind: 'fortify',
+        label: '防禦強化',
+        short: '減傷',
+        tone: 'fortify',
+        ratio: 0.8,
+        remainingText: '4.0s',
+      },
+      {
+        kind: 'chill_slow',
+        label: '低溫緩速',
+        short: '緩速',
+        tone: 'chill',
+        ratio: 0.75,
+        remainingText: '0.8s',
+      },
+    ]);
+
+    const winAnn = createActiveAnnouncement(
+      { kind: 'match_winner', winner: 1 },
+      ['police', 'scientist'],
+      ['human', 'ai'],
+    );
+    expect(winAnn.headline).toContain('化學研究員');
   });
 });

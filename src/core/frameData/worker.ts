@@ -177,6 +177,8 @@ export const WORKER_FRAME_DATA: Readonly<Record<AttackActionState, MoveFrameData
     startup: 78,
     totalFrames: 100,
     armor: [0, 71],
+    armorDamageRatio: CORE_CONSTANTS.WORKER_HELMET_STANCE_DAMAGE_RATIO,
+    armorCounterJumpTo: CORE_CONSTANTS.WORKER_HELMET_COUNTER_JUMP_FRAME,
     windows: [
       {
         start: 78,

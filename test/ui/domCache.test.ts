@@ -300,6 +300,26 @@ describe('ui/domCache — battleHud write caching', () => {
     resetAll();
     applyFighterHudCached(dom, cache, comboSnap, 1, false);
     expect(sumWrites()).toBe(0);
+
+    // Frame 6: switch to chill_slow & fortify statuses -> only changed status pills write
+    resetAll();
+    const expansionStatusSnap = makeFighterSnapshot({
+      hp: 780,
+      hpPct: 78,
+      trailPct: 92,
+      statuses: [
+        { kind: 'chill_slow', label: '低溫緩速', short: '緩速', tone: 'chill', ratio: 0.75, remainingText: '0.8s' },
+        { kind: 'fortify', label: '防禦強化', short: '減傷', tone: 'fortify', ratio: 0.9, remainingText: '4.5s' },
+      ],
+      combo: { hits: 4, damage: 220, visible: true, opacity: 1, holdSeconds: 1.2 },
+    });
+    applyFighterHudCached(dom, cache, expansionStatusSnap, 1, false);
+    expect(sumWrites()).toBeGreaterThan(0);
+
+    // Frame 7: steady chill_slow & fortify frame -> ZERO DOM writes
+    resetAll();
+    applyFighterHudCached(dom, cache, expansionStatusSnap, 1, false);
+    expect(sumWrites()).toBe(0);
   });
 
   it('caches global HUD timer, cinematic letterbox and announcement dataset/opacity writes', () => {

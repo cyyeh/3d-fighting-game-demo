@@ -37,6 +37,17 @@ export class MaterialLibrary {
   standard(key: string, params: MeshStandardMaterialParameters): MeshStandardMaterial {
     return this.getOrCreate(key, () => new MeshStandardMaterial(params));
   }
+
+  /**
+   * 遮擋扇區專用：每次呼叫都建立獨立、常態不透明的 MeshStandardMaterial（強制 transparent = false、
+   * depthWrite = true、opacity = 1），走 opaque pass 與 Early-Z；淡出由整合層 src/render/occlusion.ts 按需切換。
+   * 外環玻璃請以深色高光不透明材質（低 roughness、envMap 反射）表現，或移到 r ≥ 20m 的非遮擋區。
+   */
+  sectorOpaque(params: MeshStandardMaterialParameters): MeshStandardMaterial {
+    return this.createIndependent(
+      () => new MeshStandardMaterial({ ...params, transparent: false, depthWrite: true, opacity: 1 }),
+    );
+  }
 }
 
 export function normalScaleVec(strength: number): Vector2 {

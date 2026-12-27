@@ -4,7 +4,8 @@
  */
 
 import { getMoveFrameData } from '../core';
-import { ROSTER } from '../data/roster';
+import { ROSTER, ROSTER_ORDER } from '../data/roster';
+import { STAGE_ORDER } from '../data/stages';
 import {
   ATTACK_ACTION_STATES,
   SIMULATION_HZ,
@@ -266,10 +267,18 @@ export function formatRoundEndReason(reason: RoundEndReason): string {
   }
 }
 
+export type StatusBadgeTone =
+  | 'burn'
+  | 'paralysis'
+  | 'adrenaline'
+  | 'armor'
+  | 'chill'
+  | 'fortify';
+
 export interface StatusBadgeMeta {
   readonly label: string;
   readonly short: string;
-  readonly tone: 'burn' | 'paralysis' | 'adrenaline' | 'armor';
+  readonly tone: StatusBadgeTone;
 }
 
 export const STATUS_META: Readonly<Record<StatusEffectKind, StatusBadgeMeta>> = {
@@ -277,7 +286,48 @@ export const STATUS_META: Readonly<Record<StatusEffectKind, StatusBadgeMeta>> = 
   paralysis: { label: '麻痺硬直', short: '麻痺', tone: 'paralysis' },
   adrenaline: { label: '腎上腺素', short: '加速', tone: 'adrenaline' },
   super_armor: { label: '霸體', short: '霸體', tone: 'armor' },
+  chill_slow: { label: '低溫緩速', short: '緩速', tone: 'chill' },
+  fortify: { label: '防禦強化', short: '減傷', tone: 'fortify' },
 };
+
+/** 標題頁副標文案（動態讀取職業與場地總數）。 */
+export function formatTitleSubtitle(
+  fighterCount: number = ROSTER_ORDER.length,
+  stageCount: number = STAGE_ORDER.length,
+): string {
+  return `${fighterCount} 位現實職業專家化身格鬥家，在 ${stageCount} 張寫實主題場地展開 360° 自由鎖定近身攻防。`;
+}
+
+/** 出招表彈窗分頁標籤（動態讀取職業總數）。 */
+export function formatMoveListTabLabel(fighterCount: number = ROSTER_ORDER.length): string {
+  return `${fighterCount} 職業出招表與機制`;
+}
+
+/** 建置載入畫面提示清單（動態讀取總數並涵蓋全部 12 位職業重點）。 */
+export function buildLoadingTips(
+  fighterCount: number = ROSTER_ORDER.length,
+  stageCount: number = STAGE_ORDER.length,
+): readonly string[] {
+  return [
+    `共有 ${fighterCount} 位現實職業格鬥家與 ${stageCount} 張寫實主題競技場，每位角色都擁有專屬主場與獨立機制量表。`,
+    '按住防禦鍵可擋下正面連段，但注意防禦耐久歸零會觸發破防硬直。',
+    '中華主廚的「熱油潑灑」會在地面留下灼傷緩速區，累積滿火候能強化猛火翻炒。',
+    '消防員的「消防斧重劈」命中防禦中的對手可直接破防，搭配高壓水柱控場效果極佳。',
+    '外科醫師的「腎上腺素」能提升攻速與移速，並允許輕攻擊直接取消至職業技能。',
+    '建築工人的「安全帽硬抗」附帶霸體減傷，硬吃攻擊後可立刻派生頭槌反打。',
+    '鎮暴警員累積滿值防線韌性時「盾牆衝撞」附帶破防，施放「防線反制」可獲防禦強化減傷並盾擊反推。',
+    '汽修技師滿載扭力增壓進入超載後，「氣動渦輪突刺」第 4 段可直接破防；「潤滑機油漬」能有效牽制走位。',
+    '高壓電工可佈設「電弧線圈」搭配「高壓拉弧」遠距麻痺對手，並以「絕緣閃步」拉開距離同時蓄電。',
+    '城市外送員高速移動累積滿值準點動能時，「極速甩尾」將解鎖第 3 段浮空追擊，搭配「保溫箱重砸」破防突襲。',
+    '職業拳擊手連擊命中累積滿值連擊節奏後，「重砲肝臟擊」可直接破防，配合「搖閃上鉤拳」與「巔峰步法」掌控貼身戰。',
+    '精品咖啡師的「9 Bar 高壓蒸氣」會在終點留下蒸氣幕遮蔽對手鎖定，搭配「滾燙濃縮潑灑」與「旋風打發」主導中距。',
+    '伐木工累積滿值巨木慣性可將「巨木震地劈」震波半徑擴大至 6m，「鏈鋸連斬」能連續鋸破固守防線。',
+    '化學研究員的「液態氮投擲」與「急凍噴流」可層層施加低溫緩速，留意低溫液氮槽容量避免歸零冷卻。',
+    '氣條集滿 100% 時施放滿氣必殺技，享有專屬高張力特寫演出與高爆發傷害。',
+  ];
+}
+
+export const LOADING_TIPS: readonly string[] = buildLoadingTips();
 
 export const MOVE_TAG_LABELS: Readonly<Record<MoveTag, string>> = {
   combo_starter: '起手',

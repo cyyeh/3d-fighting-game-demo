@@ -18,6 +18,7 @@ import {
 
 export const SURGEON_OUTFIT: OutfitSpec = {
   baseBody: 'ubc_female',
+  exposure: { forearms: true, upperArmsFromX: 0.36 },
   regions: {
     skin: { textureSet: 'cotton_fabric', tint: 'none', roughness: 0.6, metalness: 0 },
     top: { textureSet: 'cotton_fabric', tint: 'primary', roughness: 0.86, metalness: 0 },

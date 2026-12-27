@@ -1,5 +1,6 @@
 /**
- * 狀態效果管理（burn_slow、paralysis、adrenaline、super_armor）。
+ * 狀態效果管理（burn_slow、paralysis、adrenaline、super_armor、chill_slow、fortify）。
+ * 新狀態規則見 docs/expansion-12-spec.md §4.1。
  */
 
 import type {
@@ -10,6 +11,7 @@ import type {
   StatusEffectKind,
   StatusEffectState,
 } from '../types/combat';
+import { CORE_CONSTANTS } from './constants';
 import type { InternalFighter } from './fighter';
 
 export function hasStatus(fighter: DeepReadonly<FighterState>, kind: StatusEffectKind): boolean {
@@ -23,7 +25,44 @@ export function getStatus(
   return fighter.statusEffects.find((s) => s.kind === kind);
 }
 
-/** 新增或刷新狀態效果；僅在首次掛上時發 status_applied。 */
+/** 狀態 magnitude（未掛上 = 0）。 */
+export function statusMagnitude(fighter: DeepReadonly<FighterState>, kind: StatusEffectKind): number {
+  for (const s of fighter.statusEffects) {
+    if (s.kind === kind) return s.magnitude;
+  }
+  return 0;
+}
+
+/**
+ * 走速倍率：緩速取 burn_slow 與 chill_slow 的較大 magnitude（不相乘）；腎上腺素 ×(1 + magnitude)；
+ * 外送員準點動能強化中 ×1.15。
+ */
+export function walkSpeedFactor(fighter: DeepReadonly<FighterState>): number {
+  const slow = Math.max(statusMagnitude(fighter, 'burn_slow'), statusMagnitude(fighter, 'chill_slow'));
+  let factor = 1 - slow;
+  if (hasStatus(fighter, 'adrenaline')) factor *= 1 + statusMagnitude(fighter, 'adrenaline');
+  if (fighter.fighterId === 'courier' && fighter.mechanic.active) {
+    factor *= CORE_CONSTANTS.COURIER_DELIVERY_WALK_MULT;
+  }
+  return factor;
+}
+
+/** 衝刺距離倍率：chill_slow ×(1 − magnitude)。 */
+export function dashDistanceFactor(fighter: DeepReadonly<FighterState>): number {
+  return 1 - statusMagnitude(fighter, 'chill_slow');
+}
+
+/** fortify：受到的傷害與削防 ×(1 − magnitude)。 */
+export function incomingDamageFactor(fighter: DeepReadonly<FighterState>): number {
+  return 1 - statusMagnitude(fighter, 'fortify');
+}
+
+/**
+ * 新增或刷新狀態效果；僅在首次掛上時發 status_applied。
+ * - chill_slow：剩餘幀與 magnitude 皆取大。
+ * - paralysis：麻痺中再次被施加只刷新，剩餘幀最多刷新到 60（不縮短既有剩餘）。
+ * - 其餘：剩餘幀取大、magnitude 以新值覆寫（沿用首版規則）。
+ */
 export function applyStatusEffect(
   fighter: FighterState,
   kind: StatusEffectKind,
@@ -35,9 +74,20 @@ export function applyStatusEffect(
 ): void {
   const existing = fighter.statusEffects.find((s) => s.kind === kind);
   if (existing) {
-    existing.remainingFrames = Math.max(existing.remainingFrames, durationFrames);
-    existing.totalFrames = Math.max(existing.totalFrames, durationFrames);
-    existing.magnitude = magnitude;
+    if (kind === 'paralysis') {
+      const refreshed = Math.min(durationFrames, CORE_CONSTANTS.PARALYSIS_REFRESH_CAP);
+      existing.remainingFrames = Math.max(existing.remainingFrames, refreshed);
+      existing.totalFrames = Math.max(existing.totalFrames, existing.remainingFrames);
+      existing.magnitude = magnitude;
+    } else if (kind === 'chill_slow') {
+      existing.remainingFrames = Math.max(existing.remainingFrames, durationFrames);
+      existing.totalFrames = Math.max(existing.totalFrames, durationFrames);
+      existing.magnitude = Math.max(existing.magnitude, magnitude);
+    } else {
+      existing.remainingFrames = Math.max(existing.remainingFrames, durationFrames);
+      existing.totalFrames = Math.max(existing.totalFrames, durationFrames);
+      existing.magnitude = magnitude;
+    }
     existing.source = source;
     return;
   }
@@ -128,7 +178,7 @@ export function syncSuperArmorStatus(
   if (shouldHaveArmor && armorRange) {
     const remaining = armorRange[1] - frame + 1;
     const total = armorRange[1] - armorRange[0] + 1;
-    const magnitude = move?.moveId === 'worker:skill_3' ? 0.5 : 0.3;
+    const magnitude = Math.round((1 - (move?.armorDamageRatio ?? CORE_CONSTANTS.DEFAULT_ARMOR_DAMAGE_RATIO)) * 100) / 100;
     if (!existing) {
       fighter.statusEffects.push({
         kind: 'super_armor',

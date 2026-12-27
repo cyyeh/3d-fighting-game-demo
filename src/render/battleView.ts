@@ -15,6 +15,7 @@ import { LOCK_CAMERA, createLockCamera, framingProjection, touchFramingInsets } 
 import {
   buildRigPlayInto,
   buildVisualFlagsInto,
+  isConcealingZone,
   createFighterPose,
   createRigPlayScratch,
   createVisualFlagState,
@@ -25,6 +26,7 @@ import {
   type FighterViewSample,
 } from './fighterView';
 import { createOcclusionFader } from './occlusion';
+import { prewarmBattleShaders } from './shaderPrewarm';
 
 function asSample(fighter: DeepReadonly<FighterState> | FighterState): FighterViewSample {
   return fighter;
@@ -109,6 +111,8 @@ export const createBattleView: CreateBattleView = (options: BattleViewOptions): 
   const prewarm = (): void => {
     const gl = options.gameRenderer.renderer;
     if (!gl || options.gameRenderer.contextLost) return;
+    // 先編好場景全部材質（含隱藏的物件池 VFX 與鏡頭外道具）與 rig 透明變體，再預熱遮擋扇區透明版。
+    prewarmBattleShaders(gl, scene, camera, [options.rigs[0].root, options.rigs[1].root]);
     occlusion.prewarm(gl, camera, scene);
   };
 
@@ -223,7 +227,7 @@ export const createBattleView: CreateBattleView = (options: BattleViewOptions): 
       for (let f = 0; f < state.fighters.length && !smoke; f += 1) {
         const zones = state.fighters[f]!.zones;
         for (let z = 0; z < zones.length; z += 1) {
-          if (zones[z]!.kind === 'smoke_screen') {
+          if (isConcealingZone(zones[z]!.kind)) {
             smoke = true;
             break;
           }

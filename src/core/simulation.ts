@@ -39,7 +39,7 @@ import {
 import type { MatchFlowInternal } from './match';
 import { updateFighterMechanicsAndRegen } from './mechanics';
 import { integrateFighterMovement, resolvePushAndBoundary } from './movement';
-import { updateProjectiles } from './projectiles';
+import { finalizeProjectileDetonations, updateProjectiles } from './projectiles';
 import type { ProjectileIdAllocator } from './projectiles';
 import { tickStatusEffects } from './status';
 import { updateGroundZones } from './zones';
@@ -241,6 +241,12 @@ export function createCombatSimulation(initialConfig: MatchConfig): CombatSimula
     // 步驟 7–8：命中偵測與統一結算（僅在 fighting 階段結算傷害，避免 KO 後再觸發）
     if (matchState.phase === 'fighting') {
       resolveCombatHits(internalFighters, allocator, tick, events);
+    }
+    // flashbang 本 tick 爆閃但未命中者於結算後結束（docs/expansion-12-spec.md §4.3）
+    for (let slot = 0; slot < 2; slot++) {
+      const self = internalFighters[slot as 0 | 1];
+      const opp = internalFighters[(slot === 0 ? 1 : 0) as 0 | 1];
+      finalizeProjectileDetonations(self, opp, allocator, tick, events);
     }
 
     // 步驟 9：職業機制更新與防禦值回復（僅在 fighting 階段推進；頓幀中亦照常執行，對齊 SPEC §2）

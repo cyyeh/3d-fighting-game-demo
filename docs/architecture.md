@@ -1,6 +1,9 @@
-# 架構與模組所有權（開工基準）
+# 架構與模組所有權（12 職業 × 12 場地基準）
 
 本文件是「遊戲」專案各工作緒平行開發的唯一基準：誰擁有哪些目錄、模組之間可以如何依賴、全專案共用的座標／單位／時間慣例，以及共用契約如何變更。
+
+- 陣容基準：**12 職業 × 12 場地、96 招**（首版 4 組 + 12-expansion 新增 8 組，主場一對一）。名單、新增 64 招時間軸、機制與新狀態／區域／投射物規則見 [`docs/expansion-12-spec.md`](expansion-12-spec.md)。
+- 12-expansion 期間，下游尚未完成的新增 ID 由標記 `// TODO(12-expansion): replaced by downstream thread` 的暫時 fallback 暫借首版實作。清單見 expansion-12-spec §7；可用 `grep -rn "TODO(12-expansion)" src test` 列出。
 
 - 技術基準：Vite 8、TypeScript 7（strict + `noUncheckedIndexedAccess`）、Three.js r188（`three@0.188` + `@types/three@0.188`）、Vitest 5、Node ≥ 22.12。
 - 純前端：無後端、無 CDN 熱連；所有素材與解碼器隨專案離線打包。
@@ -11,20 +14,22 @@
 
 每個路徑只有一個擁有者工作緒。**只修改自己擁有的路徑**；需要動到他人路徑時，傳訊給擁有者處理。
 
-| 擁有者工作緒 | 專屬目錄／檔案 | 主要職責 |
+| 擁有者工作緒（12-expansion 現任） | 專屬目錄／檔案 | 主要職責 |
 | --- | --- | --- |
-| 專案建置與共用架構契約（本工作緒） | `package.json`、`package-lock.json`、`tsconfig.json`、`vite.config.ts`、`.gitignore`、`Dockerfile`、`.dockerignore`、`src/types/`、`src/data/`、`docs/architecture.md`、`test/smoke.test.ts`、`licenses/.gitkeep` | 建置設定、共用型別契約、靜態職業／場地資料 |
-| 核心戰鬥引擎與 PvE AI | `src/core/`、`src/input/`、`src/ai/`、`test/core/` | 60 Hz 決定性戰鬥模擬、幀數據、BO3 流程、鍵盤／手把輸入、基礎／進階 AI、核心單元測試 |
-| 3D 寫實角色資產與裝備管線 | `public/assets/characters/`、`src/assets/characters/`、`licenses/characters.md`、`test/assets/`（另含 `public/assets/decoders/`，見 §6） | 角色 GLB、PBR 材質變體、骨骼綁定道具、`LoadCharacterRig` 實作、資產預算測試 |
-| 4 張寫實 3D 主題場地建置 | `public/assets/stages/`、`src/stages/`、`licenses/stages.md`、`test/stages/` | 4 張場地、envMap、光影與環境動態、`CreateStageScene` 實作、場地預算測試 |
-| 3D 渲染整合、鏡頭特效與 UI | `src/render/`、`src/vfx/`、`src/audio/`、`src/ui/`、`src/game/`、`LICENSES.md`；並接手 `index.html`、`src/main.ts`、`src/placeholderScene.ts`、`test/placeholder.test.ts`；建議另擁有 `public/assets/vfx/`、`public/assets/audio/` | 渲染器、單一動態鎖定鏡頭、VFX／SFX、選單與 HUD、遊戲流程、彙整 `LICENSES.md` |
-| 整合驗收、手感效能調校與測試 | 建議 `test/e2e/`、`docs/qa/` | 端對端驗收、手感／AI／效能調校（修改他人檔案前先與擁有者協調） |
+| 共用契約與 12 職業場地靜態資料擴充（承接「專案建置與共用架構契約」） | `package.json`、`package-lock.json`、`tsconfig.json`、`vite.config.ts`、`.gitignore`、`Dockerfile`、`.dockerignore`、`src/types/`、`src/data/`、`docs/architecture.md`、`docs/expansion-12-spec.md`、`test/smoke.test.ts`、`licenses/.gitkeep` | 建置設定、共用型別契約、12 職業／12 場地靜態資料、64 招時間軸基準 |
+| 12 職業核心戰鬥引擎與 PvE AI 擴充（承接「核心戰鬥引擎與 PvE AI」） | `src/core/`、`src/input/`、`src/ai/`、`test/core/` | 60 Hz 決定性戰鬥模擬、96 招幀數據、12 種機制、新狀態／區域／投射物、BO3、輸入、基礎／進階 AI、核心單元測試 |
+| 新增 8 職業 3D 角色資產與動畫擴充（承接「3D 寫實角色資產與裝備管線」） | `public/assets/characters/`、`src/assets/characters/`、`licenses/characters.md`、`test/assets/`（另含 `public/assets/decoders/`，見 §6） | 12 角色外殼、PBR 材質變體、骨骼綁定道具、keyframe 片段與 `MOVE_TIMINGS`、`LoadCharacterRig`、資產預算測試 |
+| 新增 8 張寫實 3D 主題場地建置（承接「4 張寫實 3D 主題場地建置」） | `public/assets/stages/`、`src/stages/`、`licenses/stages.md`、`test/stages/` | 12 張場地、envMap、光影與環境動態、`CreateStageScene` 實作、場地預算測試 |
+| 12 職業場地 VFX、音效與選單 UI 整合升級（承接「3D 渲染整合、鏡頭特效與 UI」） | `src/render/`、`src/vfx/`、`src/audio/`、`src/ui/`、`src/styles/`、`src/game/`、`LICENSES.md`、`public/LICENSES.md`、`index.html`、`src/main.ts`；建議另擁有 `public/assets/vfx/`、`public/assets/audio/` | 渲染器、單一動態鎖定鏡頭、VFX／SFX、12 項選單與 HUD、遊戲流程、彙整 `LICENSES.md` |
+| 12 職業場地全量回歸驗收、文件更新與 Pages 重部署（承接驗收／發布工作緒） | `e2e/`、`docs/acceptance-report.md`、`README.md`、`.github/workflows/` | 桌機／行動 E2E、驗收報告、README、GitHub Pages 部署（修改他人檔案前先與擁有者協調） |
 
 補充：
 
 - `src/placeholderScene.ts` 與 `test/placeholder.test.ts` 只是架構階段的佔位內容，整合工作緒可以整組刪除或改寫。
 - 各工作緒可以在自己的目錄內自由定義私有型別；只有**跨工作緒共用**的型別才放進 `src/types/`。
 - 精確幀數據（發生／持續／硬直／傷害／判定形狀）屬於核心，放在 `src/core/`，以 `MoveId` 當鍵；不要寫回 `src/data/roster.ts`。
+- 新增 8 職業的**時間軸**（`totalFrames`、`hits`、`activeEnd`、`whiffJumpTo`／`jumpTo`）以 `docs/expansion-12-spec.md` §2 為準。核心 `src/core/frameData/` 與角色 `src/assets/characters/clips/timings.ts` 各自抄錄，**不得互相匯入**；改動時間軸屬於契約變更。
+- 12-expansion 暫時 fallback 檔（`src/core/expansionFallback.ts`、`src/assets/characters/expansionFallback.ts`、`src/stages/expansionFallback.ts` 與各處 `TODO(12-expansion)` 分支）由所在目錄的擁有者替換、刪除，契約工作緒不再修改。
 
 ## 2. 依賴方向
 
@@ -65,7 +70,7 @@ flowchart LR
   - 前方向量 `(sin yaw, 0, cos yaw)` 一律用 `forwardFromYaw(yaw)` 取得；方向轉 yaw 一律用 `yawFromDirection(dx, dz)`。
   - 鏡頭水平前方 `(fx, fz)` 轉成 `SimulationInput.viewYaw` 時，只能用 `yawFromDirection(fx, fz)`，禁止另寫一套 `atan2`／`sin`／`cos` 換算（佔位鏡頭朝 -Z，`viewYaw = π`）。
 - 角色模型：腳底原點 y = 0，面向 +Z（glTF 慣例），解剖學右側在 -X；站高約 1.75m（±0.08m），受擊膠囊半徑 0.4m（`CHARACTER_SCALE`）。
-- 競技場（`ARENA_GEOMETRY`，4 張場地完全相同）：
+- 競技場（`ARENA_GEOMETRY`，12 張場地完全相同）：
   - r ≤ 12m：平坦戰鬥區。角色腳底原點的水平距離不得超過 12m。
   - 12–12.8m：邊界緩衝帶，只能放地面標示（≤ 5cm）。
   - r ≥ 12.8m：才可以放裝飾與建築結構。
@@ -108,9 +113,9 @@ flowchart LR
 
 | 檔案 | 內容 |
 | --- | --- |
-| `combat.ts` | `FighterId`、`StageId`、`ActionState`（20 種）、`AttackActionState`、`MoveId`（`chef:skill_1` 格式）、`GameMode`、`AIDifficulty`、`PlayerSlot`；`FighterState`（位置、速度、面向、血量、氣量、防禦值、動作進度、頓幀、硬直、無敵、狀態效果、職業機制、地面區域、投射物、連段）；BO3 `MatchConfig` / `MatchState` / `RoundResult`；28 種 `CombatEvent`（皆附 tick，打擊類附 `ImpactFeedback`：強度、頓幀、鏡頭震動）；`MoveSpec` / `FighterCombatProfile`；建議 facade `CombatSimulation`、`PveController`、`SimulationInput` |
+| `combat.ts` | `FighterId`（12）、`StageId`（12）及 `BASE_*`／`EXPANSION_*` 子集、`FighterMechanicKind`（12）、`StatusEffectKind`（6）、`GroundZoneKind`（6）、`ProjectileKind`（8）、`ActionState`（20 種）、`AttackActionState`、`MoveId`（`chef:skill_1` 格式）、`GameMode`、`AIDifficulty`、`PlayerSlot`；`FighterState`（位置、速度、面向、血量、氣量、防禦值、動作進度、頓幀、硬直、無敵、狀態效果、職業機制、地面區域、投射物、連段）；BO3 `MatchConfig` / `MatchState` / `RoundResult`；28 種 `CombatEvent`（皆附 tick，打擊類附 `ImpactFeedback`：強度、頓幀、鏡頭震動）；`MoveSpec` / `FighterCombatProfile`；建議 facade `CombatSimulation`、`PveController`、`SimulationInput` |
 | `input.ts` | `InputButton`、`PlayerInputState`、`MoveAxes`、`KeyboardLayout`（solo / split_p1 / split_p2）、`GamepadLayout`、`PlayerInputSource`、`InputConfig`、`PlayerInputProvider`、`neutralInput`、`screenMoveToWorld` |
-| `assets.ts` | `CHARACTER_SCALE`、`RENDER_CONVENTIONS`、`QualityTier`；8 個 `SocketName`；`AnimationClipBinding`（根位移必須 in-place）、`AnimationDrive`（normalized / timestep）、`RigPlayState`、`RigVisualFlags`、`CharacterRigInstance`、`LoadCharacterRig`、`CharacterAssetContract`、`CHARACTER_PERF_BUDGET`、`CharacterVisualSpec` |
+| `assets.ts` | `CHARACTER_SCALE`、`RENDER_CONVENTIONS`、`QualityTier`；8 個 `SocketName`；`AnimationClipBinding`（根位移必須 in-place）、`AnimationDrive`（normalized / timestep）、`RigPlayState`、`RigVisualFlags`（含選用 `chill`／`fortify`）、`CharacterRigInstance`、`LoadCharacterRig`、`CharacterAssetContract`、`CHARACTER_PERF_BUDGET`、`CharacterVisualSpec` |
 | `stage.ts` | `ARENA_GEOMETRY`、`CAMERA_CLEARANCE`、`OCCLUDER_USERDATA_KEY`、`StageSceneContract`、`StageSceneInstance`（root / envMap / background / fog / exposure / update / onCombatEvent? / dispose）、`CreateStageScene`、`STAGE_PERF_BUDGET`、`StageVisualSpec` |
 
 效能預算（目標：一般筆電、同屏 2 角色 + 1 場地、60 FPS）：
@@ -171,7 +176,13 @@ sequenceDiagram
 
 - Vitest 以 Node 環境執行 `test/**/*.test.ts`，不使用 DOM。`@types/node` 已安裝，可以用 `node:fs` 讀取 `public/assets/` 驗證 GLB 與預算。
 - 各工作緒的測試只放在自己的 `test/<area>/` 目錄；核心的輸入與 AI 測試也放在 `test/core/`。
-- `test/smoke.test.ts` 守護共用契約：ID、陣容與場地資料的完整性、競技場幾何、鍵位不重疊、座標輔助函式，以及契約檔不得在執行期依賴 `three`。
+- `test/smoke.test.ts` 守護共用契約：
+  - 12 職業、12 場地與 12 機制同索引一對一，主場互相對應；
+  - 96 招完整，新增 64 招與 `docs/expansion-12-spec.md` §0、§2.1 逐欄一致；
+  - 身高與掛載點、光源上限；
+  - 競技場幾何、鍵位不重疊、座標輔助函式；
+  - 契約檔不得在執行期依賴 `three`；
+  - 不匯入任何暫時 fallback 檔。
 - 測試不得連網，也不得依賴執行時間或亂數；需要亂數時固定 seed。
 
 ## 8. 契約與共用設定的變更流程
@@ -189,3 +200,7 @@ sequenceDiagram
 - **空中攻擊與投技**：`ActionState` 沒有空中專用狀態。核心可以用「`grounded = false` 加上攻擊狀態」表示空中攻擊；首版不含投技。
 - **寫實比例 vs. 鏡頭淨空**：廚房與手術室的頂棚和吊掛物需要拉高到 9m 以上，或在鏡頭環帶外改用暗部、虛空處理。
 - **同角色雙實例**：角色載入必須支援同一 GLB 建立兩個獨立實例（例如 `SkeletonUtils.clone`），以及 alternate 材質。
+- **12-expansion 暫借期**：新增 ID 在下游替換前會借用首版的幀數據、外殼、建構器（對外 ID 不變）。因此：
+  - 選到新職業或新場地時畫面是首版外觀，屬預期；
+  - 下游各自的測試若逐一走訪 `FIGHTER_IDS`／`STAGE_IDS`，在替換完成前可能出現與暫借相關的失敗，由該目錄擁有者負責轉綠。
+- **12 項 UI**：選角列、選場地網格與出招表的 12 項版面由「12 職業場地 VFX、音效與選單 UI 整合升級」負責；契約工作緒只補 `STATUS_META` 的最小顯示條目。

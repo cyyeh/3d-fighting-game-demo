@@ -24,6 +24,49 @@ export function sectorIndexForPoint(x: number, z: number): number {
   return sectorIndexForAngle(Math.atan2(z, x));
 }
 
+/** 第 i 扇區的中心角（rad）：(i + 0.5) × 45°。 */
+export function sectorCenterAngle(sectorIndex: number): number {
+  return (sectorIndex + 0.5) * SECTOR_ARC;
+}
+
+export interface RingPose {
+  readonly x: number;
+  readonly z: number;
+  readonly cos: number;
+  readonly sin: number;
+  /** 讓物件本地 +Z 朝向場地中心的 rotation.y（與既有 4 場地相同慣例）。 */
+  readonly yaw: number;
+  /** 圓周切線方向（逆時針）。 */
+  readonly tx: number;
+  readonly tz: number;
+  readonly sector: number;
+}
+
+/** 計算環上一點的位置、朝心 yaw、切線與所屬扇區（建置期使用，可配置）。 */
+export function ringPose(theta: number, radius: number): RingPose {
+  const cos = Math.cos(theta);
+  const sin = Math.sin(theta);
+  return {
+    x: cos * radius,
+    z: sin * radius,
+    cos,
+    sin,
+    yaw: Math.atan2(-cos, -sin),
+    tx: -sin,
+    tz: cos,
+    sector: sectorIndexForAngle(theta),
+  };
+}
+
+/**
+ * 以 n 段直牆／直板圍成一圈時，弦中點（最靠近場地中心處）的半徑 = radius · cos(π / n)。
+ * 回傳要讓弦中點 ≥ minRadius（預設 12.8m）所需的最小外接半徑。
+ */
+export function minRingRadiusForSegments(segments: number, minRadius = 12.8): number {
+  const n = Math.max(3, Math.floor(segments));
+  return minRadius / Math.cos(Math.PI / n);
+}
+
 interface SectorBucket {
   role: StageRole;
   geometries: BufferGeometry[];
@@ -79,6 +122,15 @@ export class OccluderSectorBuilder {
   addObject(sectorIndex: number, object: Object3D): void {
     const idx = ((sectorIndex % OCCLUDER_SECTOR_COUNT) + OCCLUDER_SECTOR_COUNT) % OCCLUDER_SECTOR_COUNT;
     this.sectors[idx]!.add(object);
+  }
+
+  /** 尚未放入任何幾何或物件的扇區索引（test/stages 要求 8 扇區全部非空）。 */
+  emptySectors(): number[] {
+    const out: number[] = [];
+    for (let s = 0; s < OCCLUDER_SECTOR_COUNT; s++) {
+      if (this.buckets[s]!.size === 0 && this.sectors[s]!.children.length === 0) out.push(s);
+    }
+    return out;
   }
 
   getSectorGroup(sectorIndex: number): Group {

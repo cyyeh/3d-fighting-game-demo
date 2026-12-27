@@ -6,6 +6,7 @@ import {
   buildVisualFlags,
   hitstopJitter,
   interpolatePose,
+  isConcealingZone,
   isInsideSmoke,
   locomotionOf,
   type FighterViewSample,
@@ -90,6 +91,39 @@ describe('角色呈現', () => {
     expect(flags.opacity).toBeCloseTo(0.55);
     expect(flags.hitFlash).toBeCloseTo(0.8);
     expect(isInsideSmoke({ x: 5, z: 5 }, [{ kind: 'smoke_screen', position: { x: 0, z: 0 }, radius: 1 }])).toBe(false);
+  });
+
+  it('蒸氣幕與濃煙一樣降低不透明度，緩速帶冷膜、強化維持實心並點亮旗標', () => {
+    expect(isConcealingZone('steam_cloud')).toBe(true);
+    expect(isConcealingZone('cryo_field')).toBe(false);
+    const hidden = buildVisualFlags(
+      sample({ position: { x: 0, y: 0, z: 0 }, zones: [{ kind: 'steam_cloud', position: { x: 0, z: 0 }, radius: 2 }] }),
+      [],
+      0,
+    );
+    expect(hidden.opacity).toBeCloseTo(0.55);
+    expect(isInsideSmoke({ x: 0, z: 0.5 }, [{ kind: 'steam_cloud', position: { x: 0, z: 0 }, radius: 2 }])).toBe(true);
+
+    const chilled = buildVisualFlags(
+      sample({ statusEffects: [{ kind: 'chill_slow' }, { kind: 'fortify' }] }),
+      [],
+      0,
+    );
+    expect(chilled.chill).toBe(true);
+    expect(chilled.fortify).toBe(true);
+    expect(chilled.opacity).toBeCloseTo(0.9);
+
+    const chilledInSteam = buildVisualFlags(
+      sample({
+        statusEffects: [{ kind: 'chill_slow' }],
+        position: { x: 1, y: 0, z: 1 },
+      }),
+      [{ kind: 'steam_cloud', position: { x: 1, z: 1 }, radius: 1.5 }],
+      0,
+    );
+    expect(chilledInSteam.opacity).toBeCloseTo(0.55);
+    expect(chilledInSteam.chill).toBe(true);
+    expect(chilledInSteam.fortify).toBe(false);
   });
 
   it('面向走最短角，頓幀只抖受擊方', () => {

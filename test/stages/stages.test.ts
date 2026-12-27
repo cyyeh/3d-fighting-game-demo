@@ -106,7 +106,7 @@ function countStageParticles(root: Scene | Mesh | object): number {
 }
 
 describe('場地註冊與契約一致性', () => {
-  it('4 張場地皆有 builder 與 STAGE_CONTRACTS，且直接引用共用常數', () => {
+  it('12 張場地皆有 builder 與 STAGE_CONTRACTS，且直接引用共用常數', () => {
     for (const id of STAGE_IDS) {
       const contract = STAGE_CONTRACTS[id];
       expect(contract).toBeDefined();

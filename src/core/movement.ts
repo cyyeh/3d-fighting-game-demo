@@ -8,19 +8,22 @@ import {
   isAttackAction,
   yawFromDirection,
 } from '../types/combat';
-import type { CombatEvent, DeepReadonly, FighterState } from '../types/combat';
+import type { CombatEvent, DeepReadonly, FighterState, GroundZoneKind } from '../types/combat';
 import { ARENA_GEOMETRY } from '../types/stage';
 import { enterAction, isReactionAction, syncActionProgress } from './actions';
 import { CORE_CONSTANTS, makeBoundaryFeedback } from './constants';
 import type { InternalFighter } from './fighter';
 import { FIGHTER_TUNING } from './frameData';
 import { DEG_TO_RAD, angleDiff, clamp, cloneVec3, horizontalDistance, wrapAngle } from './math';
-import { hasStatus } from './status';
+import { walkSpeedFactor } from './status';
 
-/** 檢查對手是否站在自己的濃煙區內（SPEC §6.1）。 */
+/** 會遮蔽鎖定的地面區域：擁有者站在區內時，對手面向不再追蹤（SPEC §6.1、docs/expansion-12-spec.md §4.2）。 */
+export const CONCEALING_ZONE_KINDS: readonly GroundZoneKind[] = ['smoke_screen', 'steam_cloud'];
+
+/** 檢查角色是否站在自己的濃煙區或蒸氣幕內（對手因此失去面向追蹤）。 */
 export function isFighterHiddenInOwnSmoke(fighter: DeepReadonly<FighterState>): boolean {
   for (const z of fighter.zones) {
-    if (z.kind !== 'smoke_screen') continue;
+    if (!CONCEALING_ZONE_KINDS.includes(z.kind)) continue;
     if (horizontalDistance(fighter.position, z.position) <= z.radius) {
       return true;
     }
@@ -37,7 +40,7 @@ function updateFacing(internal: InternalFighter, opponent: InternalFighter): voi
   const state = f.action.state;
   if (isReactionAction(state) || state === 'dash' || state === 'victory' || state === 'defeat') return;
 
-  // 對手在自家濃煙區內時失去鎖定，保持原面向
+  // 對手在自家濃煙區或蒸氣幕內時失去鎖定，保持原面向
   if (isFighterHiddenInOwnSmoke(opp)) return;
 
   const dx = opp.position.x - f.position.x;
@@ -97,9 +100,8 @@ export function integrateFighterMovement(
   // 1. 走路直接指定水平速度；防禦不可移動
   if (state === 'move' && f.grounded) {
     const tuning = FIGHTER_TUNING[f.fighterId];
-    const slow = hasStatus(f, 'burn_slow') ? CORE_CONSTANTS.HOT_OIL_BURN_SLOW_MAGNITUDE : 0;
-    const adren = hasStatus(f, 'adrenaline') ? 1 + CORE_CONSTANTS.SURGEON_ADRENALINE_MAGNITUDE : 1;
-    const speed = tuning.walkSpeed * (1 - slow) * adren;
+    // 緩速取 burn_slow／chill_slow 較大者（不相乘）、腎上腺素、外送員準點動能（docs/expansion-12-spec.md §4.1）
+    const speed = tuning.walkSpeed * walkSpeedFactor(f);
     f.velocity.x = internal.lastMoveWorld.x * speed;
     f.velocity.z = internal.lastMoveWorld.z * speed;
   } else if (state === 'idle' && f.grounded) {
@@ -197,7 +199,7 @@ export function integrateFighterMovement(
   ) {
     const tuning = FIGHTER_TUNING[f.fighterId];
     const frames = CORE_CONSTANTS.DASH_MOTION_END_FRAME - CORE_CONSTANTS.DASH_MOTION_START_FRAME + 1;
-    const stepDist = tuning.dashDistance / frames;
+    const stepDist = (tuning.dashDistance * internal.dashScale) / frames;
     f.position.x += internal.dashDir.x * stepDist;
     f.position.z += internal.dashDir.z * stepDist;
   }

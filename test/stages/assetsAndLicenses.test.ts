@@ -9,37 +9,13 @@ import {
   STAGES_LICENSE_FILE,
   STAGES_PUBLIC_DIR,
   STAGES_SRC_DIR,
+  REQUIRED_LICENSE_FIELDS,
   parseImageDimensions,
+  parseStageLicenses,
   sumUniqueFileBytes,
   toPosixRel,
   walkFiles,
 } from './helpers';
-
-interface LicenseEntry {
-  headingId: string;
-  fields: Record<string, string>;
-}
-
-const REQUIRED_LICENSE_FIELDS = ['ID', '名稱', '作者', '來源網址', '授權', '使用檔案', '修改說明'] as const;
-
-function parseStageLicenses(markdown: string): Map<string, LicenseEntry> {
-  const entries = new Map<string, LicenseEntry>();
-  const sections = markdown.split(/^###\s+/m).slice(1);
-  for (const section of sections) {
-    const lines = section.split(/\r?\n/);
-    const headingId = (lines[0] ?? '').trim();
-    if (!headingId) continue;
-    const fields: Record<string, string> = {};
-    for (const line of lines.slice(1)) {
-      const m = line.match(/^-\s+\*\*(.+?)\*\*:\s*(.+)$/);
-      if (m && m[1] && m[2]) {
-        fields[m[1].trim()] = m[2].trim();
-      }
-    }
-    entries.set(headingId, { headingId, fields });
-  }
-  return entries;
-}
 
 describe('離線貼圖資源、檔案體積與零熱連驗證', () => {
   it('每張場地請求的貼圖檔案皆存在於本地、邊長 ≤ 2048、無開頭斜線、體積與契約一致', () => {

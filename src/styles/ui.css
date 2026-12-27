@@ -331,7 +331,7 @@
 
 .ui-screen-title {
   justify-content: space-between;
-  padding: clamp(28px, 5vh, 56px) clamp(24px, 5vw, 64px) 24px;
+  padding: clamp(20px, 4vh, 44px) clamp(24px, 5vw, 64px) 18px;
   background:
     radial-gradient(ellipse 75% 55% at 18% 35%, rgba(255, 122, 26, 0.14) 0%, transparent 65%),
     radial-gradient(ellipse 60% 50% at 86% 24%, rgba(56, 189, 248, 0.11) 0%, transparent 60%),
@@ -345,8 +345,8 @@
 }
 
 .ui-title-heading {
-  margin: 10px 0 14px;
-  font-size: clamp(36px, 5.2vw, 64px);
+  margin: 10px 0 12px;
+  font-size: clamp(34px, 4.8vw, 58px);
   font-weight: 900;
   letter-spacing: 0.04em;
   line-height: 1.06;
@@ -355,11 +355,13 @@
 }
 
 .ui-title-sub {
-  margin: 0 0 28px;
-  max-width: 58ch;
-  font-size: clamp(15px, 1.4vw, 18px);
-  line-height: 1.65;
+  margin: 0 0 22px;
+  max-width: 60ch;
+  font-size: clamp(14.5px, 1.35vw, 17px);
+  line-height: 1.6;
   color: var(--ui-text-muted);
+  /* 12 職業 × 12 場地文案在 1366 寬會只剩「防。」孤字換行：平衡兩行長度 */
+  text-wrap: balance;
 }
 
 .ui-title-actions {
@@ -370,16 +372,18 @@
 
 .ui-title-roster-strip {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-  margin-top: 24px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 18px;
+  min-width: 0;
 }
 
 .ui-title-crest {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 12px 14px;
+  gap: 2px;
+  min-width: 0;
+  padding: 8px 10px;
   border-radius: var(--ui-radius-md);
   background: rgba(16, 21, 30, 0.82);
   border: 1px solid var(--ui-border);
@@ -387,20 +391,29 @@
 }
 
 .ui-crest-role {
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 700;
   color: var(--ui-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ui-crest-name {
-  font-size: 16px;
+  font-size: 14px;
   font-weight: 800;
   color: var(--ui-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ui-crest-stage {
-  font-size: 12px;
+  font-size: 11px;
   color: var(--ui-text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ui-title-footer {
@@ -408,8 +421,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  margin-top: 18px;
-  padding-top: 14px;
+  margin-top: 14px;
+  padding-top: 12px;
   border-top: 1px solid var(--ui-border);
   font-size: 12px;
   color: var(--ui-text-muted);
@@ -809,16 +822,18 @@
   font-weight: 800;
 }
 
-/* Bottom Roster Dock (compact ≤ 112px so 3D showroom feet remain unobstructed) */
+/* Bottom Roster Dock (height-bounded for 12 fighters so 3D showroom feet remain unobstructed) */
 .ui-select-dock {
   pointer-events: auto;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
   padding:
-    7px
+    6px
     max(14px, var(--safe-right))
-    max(9px, var(--safe-bottom))
+    max(8px, var(--safe-bottom))
     max(14px, var(--safe-left));
   background: linear-gradient(180deg, rgba(11, 14, 20, 0.78) 0%, rgba(8, 10, 15, 0.92) 100%);
   border-top: 1px solid var(--ui-border);
@@ -828,15 +843,17 @@
 
 .ui-roster-cards {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 6px;
+  min-width: 0;
 }
 
 .ui-roster-card {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 6px 10px;
+  gap: 2px;
+  min-width: 0;
+  padding: 4px 8px;
   border-radius: var(--ui-radius-md);
   background: rgba(20, 26, 37, 0.86);
   border: 1px solid var(--ui-border);
@@ -849,7 +866,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 5px;
+  min-width: 0;
 }
 
 .ui-roster-card:hover {
@@ -875,25 +893,31 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 5px;
+  min-width: 0;
 }
 
 .ui-roster-card-top strong {
-  font-size: 15px;
+  font-size: 13.5px;
   font-weight: 800;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ui-cursor-markers {
   display: flex;
-  gap: 4px;
+  gap: 3px;
+  flex-shrink: 0;
 }
 
 .ui-cursor-tag {
-  padding: 1px 6px;
+  padding: 1px 5px;
   border-radius: 3px;
   font-family: var(--ui-font-mono);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 800;
+  white-space: nowrap;
 }
 
 .ui-cursor-tag.is-p1 {
@@ -912,8 +936,12 @@
 }
 
 .ui-roster-card-role {
-  font-size: 12px;
+  font-size: 11px;
   color: var(--ui-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .ui-roster-card-mech {
@@ -923,18 +951,18 @@
 
 .ui-pvp-pick-row {
   display: inline-flex;
-  gap: 4px;
+  gap: 3px;
   flex-shrink: 0;
 }
 
 .ui-mini-pick {
-  padding: 2px 7px;
+  padding: 2px 6px;
   border-radius: 3px;
   border: 1px solid var(--ui-border);
   background: rgba(9, 12, 18, 0.72);
   color: var(--ui-text-muted);
   font-family: inherit;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 700;
   cursor: pointer;
 }
@@ -959,9 +987,18 @@
   gap: 8px;
 }
 
+.ui-roster-counter {
+  margin-right: auto;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ui-text-muted);
+  white-space: nowrap;
+}
+
 .ui-select-actions .ui-btn {
-  padding: 7px 14px;
-  font-size: 13px;
+  min-height: 36px;
+  padding: 6px 13px;
+  font-size: 12.5px;
 }
 
 /* --------------------------------------------------------------------------
@@ -1001,9 +1038,9 @@
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1.35fr) minmax(300px, 0.95fr);
-  gap: 18px;
-  padding: 18px 24px 22px;
+  grid-template-columns: minmax(0, 1.45fr) minmax(320px, 0.9fr);
+  gap: 16px;
+  padding: 14px 22px 18px;
   max-width: 1440px;
   width: 100%;
   margin: 0 auto;
@@ -1011,11 +1048,18 @@
 
 .ui-stage-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-auto-rows: max-content;
+  gap: 10px;
   align-content: start;
+  min-height: 0;
+  padding: 2px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   touch-action: pan-y;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 176, 58, 0.4) rgba(255, 255, 255, 0.05);
 }
 
 .ui-stage-card {
@@ -1045,8 +1089,8 @@
 
 .ui-stage-banner {
   position: relative;
-  height: 112px;
-  padding: 10px 12px;
+  height: 68px;
+  padding: 7px 9px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -1069,44 +1113,48 @@
 
 .ui-stage-home-tag {
   align-self: flex-start;
-  padding: 3px 8px;
+  padding: 2px 7px;
   border-radius: 3px;
   background: rgba(8, 11, 16, 0.72);
   border: 1px solid rgba(255, 255, 255, 0.2);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 700;
   color: #f8fafc;
 }
 
 .ui-stage-swatches {
   display: flex;
-  gap: 5px;
+  gap: 4px;
 }
 
 .ui-swatch {
-  width: 16px;
-  height: 6px;
+  width: 14px;
+  height: 5px;
   border-radius: 2px;
   border: 1px solid rgba(255, 255, 255, 0.35);
 }
 
 .ui-stage-card-body {
-  padding: 12px 14px 14px;
+  padding: 8px 10px 10px;
 }
 
 .ui-stage-card-body h3 {
-  margin: 0 0 6px;
-  font-size: 16px;
+  margin: 0 0 4px;
+  font-size: 14.5px;
   font-weight: 800;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ui-stage-card-body p {
   margin: 0;
-  font-size: 12.5px;
-  line-height: 1.5;
+  font-size: 11.5px;
+  line-height: 1.45;
   color: var(--ui-text-muted);
   display: -webkit-box;
-  -webkit-line-clamp: 3;
+  -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
@@ -1551,6 +1599,7 @@
   border-radius: 3px;
   font-size: 11px;
   font-weight: 800;
+  white-space: nowrap;
   background: rgba(11, 14, 20, 0.88);
   border: 1px solid var(--ui-border-strong);
 }
@@ -1573,6 +1622,18 @@
 .hud-status-pill.is-armor {
   border-color: #facc15;
   color: #fef08a;
+}
+
+.hud-status-pill.is-chill {
+  background: rgba(8, 51, 68, 0.92);
+  border-color: #67e8f9;
+  color: #ecfeff;
+}
+
+.hud-status-pill.is-fortify {
+  background: rgba(23, 37, 84, 0.92);
+  border-color: #818cf8;
+  color: #dbeafe;
 }
 
 .hud-status-pill.is-invuln {
@@ -2227,19 +2288,20 @@
 .ui-fighter-tabs {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
   margin-bottom: 12px;
 }
 
 .ui-pill-tab {
-  padding: 6px 14px;
+  padding: 5px 12px;
   border-radius: 999px;
   border: 1px solid var(--ui-border);
   background: rgba(18, 24, 35, 0.85);
   color: var(--ui-text-muted);
   font-family: inherit;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 700;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -2802,8 +2864,26 @@
  * -------------------------------------------------------------------------- */
 
 @media (max-width: 1120px) {
+  .ui-title-roster-strip {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
   .ui-select-middle {
     grid-template-columns: minmax(196px, 224px) minmax(0, 1fr) minmax(196px, 224px);
+  }
+  .ui-roster-card {
+    padding: 4px 6px;
+  }
+  .ui-roster-card-top strong {
+    font-size: 12.5px;
+  }
+  .ui-roster-card-role {
+    font-size: 10.5px;
+  }
+  .ui-stage-layout {
+    grid-template-columns: minmax(0, 1.25fr) minmax(300px, 0.95fr);
+  }
+  .ui-stage-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .ui-mode-grid {
     gap: 14px;
@@ -2823,14 +2903,76 @@
     overflow-y: auto;
     touch-action: pan-y;
     padding:
-      max(20px, var(--safe-top))
-      max(18px, var(--safe-right))
-      max(18px, var(--safe-bottom))
-      max(18px, var(--safe-left));
+      max(16px, var(--safe-top))
+      max(16px, var(--safe-right))
+      max(14px, var(--safe-bottom))
+      max(16px, var(--safe-left));
   }
-  .ui-title-roster-strip,
-  .ui-roster-cards {
+  .ui-title-hero {
+    margin-top: 0;
+    margin-bottom: 0;
+  }
+  .ui-title-heading {
+    margin: 6px 0 8px;
+    font-size: clamp(26px, 7.2vw, 44px);
+  }
+  .ui-title-sub {
+    margin: 0 0 14px;
+    font-size: 13.5px;
+    line-height: 1.5;
+  }
+  .ui-title-actions {
+    gap: 8px;
+  }
+  .ui-title-actions .ui-btn-lg {
+    padding: 10px 18px;
+    font-size: 14px;
+  }
+  .ui-title-roster-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+    margin-top: 12px;
+  }
+  .ui-title-crest {
+    padding: 6px 8px;
+    gap: 1px;
+  }
+  .ui-crest-role {
+    font-size: 10px;
+  }
+  .ui-crest-name {
+    font-size: 13px;
+  }
+  .ui-crest-stage {
+    font-size: 10.5px;
+  }
+  .ui-title-footer {
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 12px;
+    padding-top: 10px;
+  }
+  .ui-roster-cards {
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 6px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scroll-snap-type: x proximity;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-x pan-y;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 176, 58, 0.45) rgba(255, 255, 255, 0.06);
+    padding-bottom: 2px;
+  }
+  .ui-roster-card {
+    flex: 0 0 138px;
+    scroll-snap-align: start;
+    padding: 5px 8px;
+  }
+  .ui-roster-cards.is-pvp .ui-roster-card {
+    flex-basis: 154px;
   }
   .ui-mode-grid,
   .ui-result-grid,
@@ -2841,7 +2983,7 @@
   }
   .ui-stage-layout {
     grid-template-columns: 1fr;
-    grid-template-rows: auto minmax(200px, 1fr);
+    grid-template-rows: minmax(210px, 46%) minmax(210px, 1fr);
     gap: 10px;
     padding:
       10px
@@ -2851,29 +2993,51 @@
     overflow: hidden;
   }
   .ui-stage-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
+    min-height: 0;
   }
   .ui-stage-banner {
-    height: 52px;
-    padding: 6px 8px;
+    height: 46px;
+    padding: 5px 7px;
   }
   .ui-stage-card-body {
-    padding: 8px 10px 9px;
+    padding: 7px 9px 8px;
   }
   .ui-stage-card-body h3 {
-    font-size: 13.5px;
+    font-size: 13px;
     line-height: 1.25;
-    margin: 0 0 4px;
+    margin: 0 0 3px;
   }
   .ui-stage-card-body p {
     font-size: 11px;
-    line-height: 1.4;
+    line-height: 1.38;
     -webkit-line-clamp: 2;
   }
   .ui-stage-detail {
     --stage-detail-pad-y: 12px;
     --stage-detail-pad-x: 12px;
     --stage-detail-gap: 10px;
+  }
+  .ui-fighter-tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    gap: 6px;
+    padding-bottom: 4px;
+    margin-bottom: 10px;
+    scroll-snap-type: x proximity;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-x pan-y;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 176, 58, 0.45) rgba(255, 255, 255, 0.06);
+  }
+  .ui-pill-tab {
+    flex: 0 0 auto;
+    scroll-snap-align: start;
+    padding: 5px 11px;
+    font-size: 12px;
   }
   .ui-select-middle {
     grid-template-columns: 1fr 1fr;
@@ -2992,21 +3156,34 @@
     font-size: 14px;
   }
   .ui-title-roster-strip {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 8px;
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 7px;
     margin-top: 10px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scroll-snap-type: x proximity;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-x pan-y;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 176, 58, 0.45) rgba(255, 255, 255, 0.06);
+    padding-bottom: 2px;
   }
   .ui-title-crest {
-    padding: 7px 10px;
-    gap: 2px;
+    flex: 0 0 138px;
+    scroll-snap-align: start;
+    padding: 6px 9px;
+    gap: 1px;
   }
   .ui-crest-name {
-    font-size: 13.5px;
+    font-size: 13px;
   }
   .ui-crest-stage {
-    font-size: 11px;
+    font-size: 10.5px;
   }
   .ui-title-footer {
+    flex-wrap: nowrap;
     margin-top: 8px;
     padding-top: 8px;
     font-size: 11px;
@@ -3179,12 +3356,27 @@
       max(10px, var(--safe-left));
   }
   .ui-roster-cards {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    display: flex;
+    flex-wrap: nowrap;
     gap: 6px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scroll-snap-type: x proximity;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-x pan-y;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 176, 58, 0.45) rgba(255, 255, 255, 0.06);
+    padding-bottom: 2px;
   }
   .ui-roster-card {
+    flex: 0 0 132px;
+    scroll-snap-align: start;
     padding: 4px 7px;
     gap: 2px;
+  }
+  .ui-roster-cards.is-pvp .ui-roster-card {
+    flex-basis: 150px;
   }
   .ui-roster-card-top strong {
     font-size: 12.5px;
@@ -3197,7 +3389,11 @@
     padding: 1px 4px;
   }
   .ui-select-actions {
+    flex-wrap: nowrap;
     gap: 6px;
+  }
+  .ui-roster-counter {
+    font-size: 11px;
   }
   .ui-select-actions .ui-btn {
     min-height: 36px;
@@ -3207,7 +3403,7 @@
 
   /* Stage Select */
   .ui-stage-layout {
-    grid-template-columns: minmax(0, 1.15fr) minmax(240px, 0.95fr);
+    grid-template-columns: minmax(0, 1.18fr) minmax(240px, 0.95fr);
     grid-template-rows: minmax(0, 1fr);
     gap: 10px;
     padding:
@@ -3218,12 +3414,13 @@
     overflow: hidden;
   }
   .ui-stage-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
     min-height: 0;
   }
   .ui-stage-banner {
-    height: 54px;
-    padding: 6px 8px;
+    height: 44px;
+    padding: 5px 7px;
   }
   .ui-stage-card-body {
     padding: 7px 9px 9px;
@@ -3539,6 +3736,26 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
   }
+  .ui-fighter-tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    gap: 6px;
+    padding-bottom: 4px;
+    margin-bottom: 9px;
+    scroll-snap-type: x proximity;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-x pan-y;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 176, 58, 0.45) rgba(255, 255, 255, 0.06);
+  }
+  .ui-pill-tab {
+    flex: 0 0 auto;
+    scroll-snap-align: start;
+    padding: 5px 11px;
+    font-size: 12px;
+  }
 }
 
 /* --------------------------------------------------------------------------
@@ -3609,10 +3826,11 @@
   }
   .ui-title-roster-strip {
     gap: 6px;
-    margin-top: 8px;
+    margin-top: 6px;
   }
   .ui-title-crest {
-    padding: 5px 8px;
+    flex: 0 0 124px;
+    padding: 4px 7px;
     gap: 1px;
   }
   .ui-crest-role {
@@ -3745,10 +3963,15 @@
   }
   .ui-roster-cards {
     gap: 5px;
+    padding-bottom: 1px;
   }
   .ui-roster-card {
+    flex: 0 0 120px;
     padding: 3px 6px;
     gap: 1px;
+  }
+  .ui-roster-cards.is-pvp .ui-roster-card {
+    flex-basis: 140px;
   }
   .ui-roster-card-top strong {
     font-size: 11.5px;
@@ -3762,6 +3985,9 @@
   }
   .ui-select-actions {
     gap: 5px;
+  }
+  .ui-roster-counter {
+    font-size: 10px;
   }
   .ui-select-actions .ui-btn {
     min-height: 34px;
@@ -3787,7 +4013,7 @@
     gap: 6px;
   }
   .ui-stage-banner {
-    height: 34px;
+    height: 32px;
     padding: 4px 6px;
   }
   .ui-stage-home-tag {
@@ -4150,6 +4376,15 @@
     padding: 5px 10px;
     font-size: 11.5px;
   }
+  .ui-fighter-tabs {
+    gap: 5px;
+    margin-bottom: 6px;
+    padding-bottom: 3px;
+  }
+  .ui-pill-tab {
+    padding: 4px 9px;
+    font-size: 11px;
+  }
   .ui-portrait-card {
     padding: 14px 18px;
     gap: 6px;
@@ -4170,6 +4405,29 @@
   :root {
     --touch-stick-size: 126px;
     --touch-pad-width: 158px;
+  }
+  .ui-topbar {
+    gap: 6px;
+    padding:
+      max(8px, var(--safe-top))
+      max(10px, var(--safe-right))
+      8px
+      max(10px, var(--safe-left));
+  }
+  .ui-topbar-left,
+  .ui-topbar-right {
+    gap: 6px;
+  }
+  .ui-topbar .ui-page-title {
+    font-size: 16px;
+  }
+  .ui-matchup-pill {
+    padding: 3px 10px;
+    font-size: 11.5px;
+    gap: 6px;
+  }
+  .ui-roster-counter {
+    display: none;
   }
   .ui-touch-pad {
     right: max(8px, var(--safe-right));

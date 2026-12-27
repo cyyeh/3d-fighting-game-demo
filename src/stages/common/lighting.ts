@@ -1,8 +1,10 @@
 import {
   Color,
   DirectionalLight,
+  Mesh,
   SRGBColorSpace,
   SpotLight,
+  type Object3D,
 } from 'three';
 import type { QualityTier } from '../../types/assets';
 import { STAGE_PERF_BUDGET } from '../../types/stage';
@@ -41,6 +43,26 @@ export function buildsSecondaryLights(quality: QualityTier): boolean {
 /** `low` 畫質保留的唯一核心氛圍光之強度補償倍率（彌補被省略的補光）；medium／high 恆為 1。 */
 export function coreAccentGainForQuality(quality: QualityTier): number {
   return quality === 'low' ? 1.25 : 1;
+}
+
+/**
+ * 場地靜態網格是否投射陰影：`low` 畫質一律關閉（陰影主光仍保留，只投射角色陰影），
+ * 省下陰影 pass 的 draw call 與 fill-rate；medium／high 依各場地設定。
+ */
+export function stageMeshesCastShadow(quality: QualityTier): boolean {
+  return quality !== 'low';
+}
+
+/** 關閉 root 底下所有網格的 castShadow（燈光不受影響），回傳被關閉的網格數。建置期使用。 */
+export function disableMeshShadowCasting(root: Object3D): number {
+  let changed = 0;
+  root.traverse((obj) => {
+    if (obj instanceof Mesh && obj.castShadow) {
+      obj.castShadow = false;
+      changed += 1;
+    }
+  });
+  return changed;
 }
 
 export function shadowMapSizeForQuality(quality: QualityTier): number {

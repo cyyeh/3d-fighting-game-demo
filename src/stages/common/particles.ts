@@ -23,10 +23,19 @@ export interface ParticleOrigin {
   readonly x: number;
   readonly y: number;
   readonly z: number;
+  /** 水平生成半徑（公尺，預設 0.35）。 */
   readonly spread?: number;
+  /** 垂直生成範圍（公尺，自 y 往上；預設 0.15）。'dust' 用來填滿光束體積。 */
+  readonly height?: number;
 }
 
-export type ParticleBehavior = 'flame' | 'steam' | 'smoke' | 'embers' | 'sparks';
+/**
+ * - flame／embers／sparks：加法混合（火焰、餘燼、電弧／焊接火花）。
+ * - steam／smoke：上升白霧與濃煙。
+ * - dust：光束中緩慢漂浮的細塵／木屑／烘焙粉塵（隨 origin.height 填滿體積，近乎不落下）。
+ * - mist：貼地向外流淌的低溫白霧（液氮冷霧、氣動管排氣），高度維持在 0.02–0.6m。
+ */
+export type ParticleBehavior = 'flame' | 'steam' | 'smoke' | 'embers' | 'sparks' | 'dust' | 'mist';
 
 export interface ParticleEmitterConfig {
   name: string;
@@ -40,6 +49,8 @@ export interface ParticleEmitterConfig {
   origins: readonly ParticleOrigin[];
   seed: number;
   tracker: ResourceTracker;
+  /** 可選：線性 RGB 乘色（例：木屑金黃 [1, 0.78, 0.45]、電弧冰藍 [0.7, 0.9, 1.2]）。預設不變色。 */
+  tint?: readonly [number, number, number];
 }
 
 /**
@@ -64,12 +75,18 @@ export class StageParticleEmitter {
   private readonly phase: Float32Array;
   private readonly posAttr: BufferAttribute;
   private readonly colAttr: BufferAttribute;
+  private readonly tintR: number;
+  private readonly tintG: number;
+  private readonly tintB: number;
   private burstEnergy = 0;
 
   constructor(config: ParticleEmitterConfig) {
     this.behavior = config.behavior;
     this.origins = config.origins;
     this.rng = createRng(config.seed);
+    this.tintR = config.tint?.[0] ?? 1;
+    this.tintG = config.tint?.[1] ?? 1;
+    this.tintB = config.tint?.[2] ?? 1;
 
     const scale = QUALITY_PARTICLE_SCALE[config.quality];
     this.capacity = Math.max(1, Math.round(config.baseCount * scale));
@@ -126,7 +143,7 @@ export class StageParticleEmitter {
     const rad = Math.sqrt(this.rng.next()) * spread;
     const px = origin.x + Math.cos(angle) * rad;
     const pz = origin.z + Math.sin(angle) * rad;
-    const py = origin.y + this.rng.range(0, 0.15);
+    const py = origin.y + this.rng.range(0, origin.height ?? 0.15);
 
     this.positions[i * 3] = px;
     this.positions[i * 3 + 1] = py;
@@ -169,6 +186,22 @@ export class StageParticleEmitter {
         this.velX[i] = Math.cos(sparkAngle) * speed;
         this.velY[i] = this.rng.range(1.0, 4.0);
         this.velZ[i] = Math.sin(sparkAngle) * speed;
+        break;
+      }
+      case 'dust': {
+        this.life[i] = this.rng.range(5.0, 10.0);
+        this.velX[i] = this.rng.range(-0.08, 0.08);
+        this.velY[i] = this.rng.range(-0.03, 0.06);
+        this.velZ[i] = this.rng.range(-0.08, 0.08);
+        break;
+      }
+      case 'mist': {
+        const flowAngle = this.rng.range(0, Math.PI * 2);
+        const flow = this.rng.range(0.12, 0.42);
+        this.life[i] = this.rng.range(3.0, 6.0);
+        this.velX[i] = Math.cos(flowAngle) * flow;
+        this.velY[i] = this.rng.range(0.0, 0.05);
+        this.velZ[i] = Math.sin(flowAngle) * flow;
         break;
       }
     }
@@ -217,7 +250,25 @@ export class StageParticleEmitter {
         this.colors[ci + 2] = bright * Math.max(0.1, 1.0 - t * 1.35);
         break;
       }
+      case 'dust': {
+        // 光束中忽明忽暗的懸浮細塵
+        const glint = 0.45 + 0.4 * fade;
+        this.colors[ci] = glint;
+        this.colors[ci + 1] = glint * 0.95;
+        this.colors[ci + 2] = glint * 0.86;
+        break;
+      }
+      case 'mist': {
+        const lum = 0.55 + 0.35 * fade;
+        this.colors[ci] = lum * 0.92;
+        this.colors[ci + 1] = lum * 0.98;
+        this.colors[ci + 2] = lum;
+        break;
+      }
     }
+    this.colors[ci] = this.colors[ci]! * this.tintR;
+    this.colors[ci + 1] = this.colors[ci + 1]! * this.tintG;
+    this.colors[ci + 2] = this.colors[ci + 2]! * this.tintB;
   }
 
   update(rawDt: number): void {
@@ -243,11 +294,24 @@ export class StageParticleEmitter {
       } else if (this.behavior === 'embers' || this.behavior === 'smoke') {
         this.positions[pi] = this.positions[pi]! + Math.sin(ph) * 0.25 * dt * boost;
         this.positions[pi + 2] = this.positions[pi + 2]! + Math.cos(ph * 0.8) * 0.25 * dt * boost;
+      } else if (this.behavior === 'dust') {
+        // 布朗式緩慢漂移；重擊 burst 時被震起擾動
+        this.positions[pi] = this.positions[pi]! + Math.sin(ph * 0.35) * 0.06 * dt * boost;
+        this.positions[pi + 1] = this.positions[pi + 1]! + Math.cos(ph * 0.27) * 0.03 * dt * boost;
+        this.positions[pi + 2] = this.positions[pi + 2]! + Math.cos(ph * 0.31) * 0.06 * dt * boost;
       }
 
       let nx = this.positions[pi]! + this.velX[i]! * dt * boost;
       let ny = this.positions[pi + 1]! + this.velY[i]! * dt * boost;
       let nz = this.positions[pi + 2]! + this.velZ[i]! * dt * boost;
+
+      if (this.behavior === 'mist') {
+        // 貼地流淌：高度夾在 0.02–0.6m，流速隨壽命衰減
+        if (ny > 0.6) ny = 0.6;
+        if (ny < 0.02) ny = 0.02;
+        this.velX[i] = this.velX[i]! * (1 - 0.35 * dt);
+        this.velZ[i] = this.velZ[i]! * (1 - 0.35 * dt);
+      }
 
       if (this.behavior === 'sparks' && ny < 0.04) {
         ny = 0.04;

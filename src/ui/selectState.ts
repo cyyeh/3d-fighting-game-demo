@@ -4,8 +4,48 @@
  */
 
 import { ROSTER_ORDER } from '../data/roster';
+import { STAGE_ORDER } from '../data/stages';
 import type { FighterPreview, ShowroomPose } from '../game/contracts';
-import type { FighterId, GameMode, PlayerSlot } from '../types/combat';
+import type { FighterId, GameMode, PlayerSlot, StageId } from '../types/combat';
+
+export type GridNavDirection = 'left' | 'right' | 'up' | 'down';
+
+/**
+ * 依實際欄數計算網格／單列橫滑軌道的鍵盤導覽目標索引：
+ * - 左右：固定 ±1 循環。
+ * - 上下：多列網格依欄數跳躍（越界時循環至同欄最頂／最底有效格）；單列橫滑或單欄清單則退化為 ±1。
+ */
+export function stepGridIndex(
+  currentIndex: number,
+  total: number,
+  columns: number,
+  direction: GridNavDirection,
+): number {
+  if (!Number.isFinite(total) || total <= 1) return 0;
+  const count = Math.trunc(total);
+  const idx = (((Number.isFinite(currentIndex) ? Math.trunc(currentIndex) : 0) % count) + count) % count;
+  const cols = Math.max(1, Math.min(count, Math.trunc(Number.isFinite(columns) ? columns : 1)));
+
+  if (direction === 'left') {
+    return (idx - 1 + count) % count;
+  }
+  if (direction === 'right') {
+    return (idx + 1) % count;
+  }
+  if (cols <= 1 || cols >= count) {
+    return direction === 'up' ? (idx - 1 + count) % count : (idx + 1) % count;
+  }
+  if (direction === 'down') {
+    const next = idx + cols;
+    return next < count ? next : idx % cols;
+  }
+  // direction === 'up'
+  const prev = idx - cols;
+  if (prev >= 0) return prev;
+  const col = idx % cols;
+  const lastRowStart = Math.floor((count - 1 - col) / cols) * cols;
+  return lastRowStart + col;
+}
 
 export interface CharacterSelectState {
   readonly mode: GameMode;
@@ -58,6 +98,45 @@ export function moveSelectCursor(
   state.activePose[slot] = 'idle';
   state.focusedSlot = slot;
   return true;
+}
+
+/** 依實際網格／橫滑軌道欄數移動指定玩家的選角游標（若該欄已鎖定則忽略）。 */
+export function moveSelectCursorInGrid(
+  state: CharacterSelectState,
+  slot: PlayerSlot,
+  direction: GridNavDirection,
+  columns: number,
+): boolean {
+  if (state.locked[slot]) return false;
+  const current = state.cursors[slot];
+  const idx = ROSTER_ORDER.indexOf(current);
+  const nextIdx = stepGridIndex(idx < 0 ? 0 : idx, ROSTER_ORDER.length, columns, direction);
+  const next = ROSTER_ORDER[nextIdx];
+  if (!next || next === current) return false;
+  state.cursors[slot] = next;
+  state.activePose[slot] = 'idle';
+  state.focusedSlot = slot;
+  return true;
+}
+
+/** 依實際場地網格欄數移動場地選取游標。 */
+export function stepStageSelection(
+  current: StageId,
+  direction: GridNavDirection,
+  columns: number,
+): StageId {
+  const idx = STAGE_ORDER.indexOf(current);
+  const nextIdx = stepGridIndex(idx < 0 ? 0 : idx, STAGE_ORDER.length, columns, direction);
+  return STAGE_ORDER[nextIdx] ?? current;
+}
+
+/** 決定性選取不同於目前場地的隨機場地（由呼叫端傳入 0..1 數值以便測試）。 */
+export function pickRandomStage(current: StageId, unitRandom: number): StageId {
+  const candidates = STAGE_ORDER.filter((id) => id !== current);
+  if (candidates.length === 0) return current;
+  const clamped = Math.min(0.999999, Math.max(0, Number.isFinite(unitRandom) ? unitRandom : 0));
+  const idx = Math.floor(clamped * candidates.length);
+  return candidates[idx] ?? candidates[0] ?? current;
 }
 
 /** 直接指定某欄的角色（滑鼠點擊角色卡）。 */

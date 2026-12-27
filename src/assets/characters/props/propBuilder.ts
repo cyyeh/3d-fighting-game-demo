@@ -16,6 +16,26 @@ import type { LoadedTextureLibrary } from '../materials/bodyMaterial';
 import { attachRigFxToMaterial, usesNormalMaps } from '../materials/bodyMaterial';
 import type { ResolvedFighterPalette, TextureSetId } from '../materials/palettes';
 
+/** 單件道具的建構描述（`props/<id>Props.ts` 匯出的套件內容）。 */
+export interface PropBuildEntry {
+  /** = roster `visual.props[].id` = manifest `PropAttachment.propId`。 */
+  readonly id: string;
+  /** 每角色只有這兩個共享材質：metal（brushed_metal）與 composite（套件指定的貼圖組）。 */
+  readonly materialKind: 'metal' | 'composite';
+  /** 以 vertex color 著色並合併為單一 BufferGeometry（原點 = 握點、+Y → 作用端、+Z → 打擊面）。 */
+  readonly buildGeometry: (palette: ResolvedFighterPalette) => THREE.BufferGeometry;
+  /** activeIn 期間於 `PropPlacement.pairedSocket` 另顯示一份共用幾何與材質的對稱件。 */
+  readonly paired?: boolean;
+  /** 建築工人安全帽霸體高光遮罩（其他職業不使用）。 */
+  readonly markHardHat?: boolean;
+}
+
+/** 每位新增職業的道具套件：composite 貼圖組 + 道具清單（順序 = 建構順序）。 */
+export interface FighterPropKit {
+  readonly compositeTexture: TextureSetId;
+  readonly defs: readonly PropBuildEntry[];
+}
+
 export interface ColoredPart {
   readonly geometry: THREE.BufferGeometry;
   readonly color: string;

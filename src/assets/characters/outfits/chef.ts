@@ -17,6 +17,7 @@ import {
 
 export const CHEF_OUTFIT: OutfitSpec = {
   baseBody: 'ubc_male',
+  exposure: { hands: true, forearms: true },
   regions: {
     skin: { textureSet: 'cotton_fabric', tint: 'none', roughness: 0.62, metalness: 0 },
     top: { textureSet: 'cotton_fabric', tint: 'primary', roughness: 0.88, metalness: 0 },

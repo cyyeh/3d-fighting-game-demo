@@ -175,9 +175,9 @@ describe('場地 envMap 重建（webglcontextrestored）', () => {
     expect(ledger.textureDisposes).toEqual([1, 1]);
   });
 
-  it('重複開戰（建立→重建→dispose）×5：GPU 釋放次數與建立次數完全相等', async () => {
+  it('重複開戰（建立→重建→dispose）輪過全部 12 張場地：GPU 釋放次數與建立次數完全相等', async () => {
     const ledger = makeBakeLedger();
-    for (let match = 0; match < 5; match += 1) {
+    for (let match = 0; match < STAGE_IDS.length; match += 1) {
       const instance = await createStageSceneWith(
         STAGE_IDS[match % STAGE_IDS.length]!,
         { renderer: FAKE_RENDERER, quality: 'low' },
@@ -186,7 +186,8 @@ describe('場地 envMap 重建（webglcontextrestored）', () => {
       if (match % 2 === 0) instance.rebuildEnvironment(FAKE_RENDERER);
       instance.dispose();
     }
-    expect(ledger.textures).toHaveLength(8);
+    // 每場 1 次建立烘焙 + 偶數場 1 次重烘
+    expect(ledger.textures).toHaveLength(STAGE_IDS.length + Math.ceil(STAGE_IDS.length / 2));
     expect(ledger.handleDisposes.every((count) => count === 1)).toBe(true);
     expect(ledger.textureDisposes.every((count) => count === 1)).toBe(true);
   });

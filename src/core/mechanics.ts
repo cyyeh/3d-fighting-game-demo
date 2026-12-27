@@ -1,11 +1,12 @@
 /**
- * 四職業專屬機制更新與事件（SPEC §6.3, §6.6）。
+ * 12 職業專屬機制更新與事件（SPEC §6.3, §6.6；新增 8 職業見 docs/expansion-12-spec.md §3）。
  */
 
 import { SIMULATION_HZ } from '../types/combat';
-import type { CombatEvent } from '../types/combat';
+import type { CombatEvent, FighterMechanicKind, FighterState, MoveId } from '../types/combat';
 import { CORE_CONSTANTS } from './constants';
 import type { InternalFighter } from './fighter';
+import { FIGHTER_TUNING } from './frameData';
 import { hasStatus, removeStatusEffect } from './status';
 
 function addChefHeat(internal: InternalFighter, amount: number, tick: number, events: CombatEvent[]): void {
@@ -154,7 +155,7 @@ export function absorbWithWorkerHelmet(
   events: CombatEvent[],
 ): boolean {
   const f = internal.state;
-  if (internal.activeMoveData?.armorIgnoresHelmet) {
+  if (f.fighterId !== 'worker' || internal.activeMoveData?.armorIgnoresHelmet) {
     return true;
   }
   const cost = rawDamage * CORE_CONSTANTS.WORKER_HELMET_DURABILITY_RATIO;
@@ -298,6 +299,10 @@ export function updateFighterMechanicsAndRegen(
       }
       break;
     }
+
+    default:
+      updateExpansionMechanic(internal, tick, events);
+      break;
   }
 }
 
@@ -319,5 +324,417 @@ export function addMeter(
       tick,
       slot: f.slot,
     });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 12-expansion：新增 8 職業機制（docs/expansion-12-spec.md §3）
+// ---------------------------------------------------------------------------
+
+/** 數值 = 100 即強化（active）、低於 100 解除的機制。 */
+const FULL_ACTIVE_KINDS: ReadonlySet<FighterMechanicKind> = new Set<FighterMechanicKind>([
+  'riot_stance',
+  'delivery_combo',
+  'ring_rhythm',
+  'timber_momentum',
+]);
+
+/** 盾類招式（警員防線韌性命中 +5）。 */
+const POLICE_SHIELD_MOVES: ReadonlySet<MoveId> = new Set<MoveId>([
+  'police:light_2',
+  'police:heavy',
+  'police:skill_1',
+  'police:skill_3',
+  'police:ultimate',
+]);
+
+/** 會使用／消耗蒸氣壓的招式（期間不回充）。 */
+const BARISTA_STEAM_MOVES: ReadonlySet<MoveId> = new Set<MoveId>([
+  'barista:skill_1',
+  'barista:skill_2',
+  'barista:ultimate',
+]);
+
+/** 會使用／消耗液氮的招式（期間不回充）。 */
+const SCIENTIST_CRYO_MOVES: ReadonlySet<MoveId> = new Set<MoveId>([
+  'scientist:skill_1',
+  'scientist:skill_2',
+  'scientist:skill_3',
+  'scientist:ultimate',
+]);
+
+function pushMechanicEvent(
+  f: FighterState,
+  change: 'full' | 'depleted' | 'activated' | 'deactivated',
+  tick: number,
+  events: CombatEvent[],
+): void {
+  events.push({ type: 'mechanic', tick, slot: f.slot, mechanic: f.mechanic.kind, change });
+}
+
+/**
+ * 設定新增職業的機制數值（夾限 0–max）並發出事件：
+ * 非滿 → 滿發 `full`，歸零發 `depleted`；FULL_ACTIVE_KINDS 依「值 = 100」同步 active（activated / deactivated）；
+ * 低溫液氮槽歸零時進入 180 幀冷卻。
+ */
+export function setMechanicValue(
+  internal: InternalFighter,
+  next: number,
+  tick: number,
+  events: CombatEvent[],
+): void {
+  const f = internal.state;
+  const m = f.mechanic;
+  const prev = m.value;
+  const v = Math.max(0, Math.min(m.max, next));
+  if (v === prev) return;
+  m.value = v;
+
+  const becameFull = prev < m.max && v >= m.max;
+  const becameEmpty = prev > 0 && v <= 0;
+  const tracksFull = FULL_ACTIVE_KINDS.has(m.kind);
+
+  if (becameFull) {
+    pushMechanicEvent(f, 'full', tick, events);
+    if (tracksFull && !m.active) {
+      m.active = true;
+      pushMechanicEvent(f, 'activated', tick, events);
+    }
+  } else if (tracksFull && m.active && v < m.max) {
+    m.active = false;
+    pushMechanicEvent(f, 'deactivated', tick, events);
+  }
+
+  if (becameEmpty) {
+    pushMechanicEvent(f, 'depleted', tick, events);
+    if (m.kind === 'cryo_gauge') {
+      m.cooldownFrames = CORE_CONSTANTS.SCIENTIST_CRYO_DEPLETED_COOLDOWN;
+    }
+  }
+}
+
+function addMechanicValue(internal: InternalFighter, amount: number, tick: number, events: CombatEvent[]): void {
+  setMechanicValue(internal, internal.state.mechanic.value + amount, tick, events);
+}
+
+/** 汽修技師扭力增壓：超載中不再累積；達 100 進入 300 幀超載。 */
+function addTorque(internal: InternalFighter, amount: number, tick: number, events: CombatEvent[]): void {
+  const f = internal.state;
+  const m = f.mechanic;
+  internal.mechanicIdleFrames = 0;
+  if (m.active) return;
+  addMechanicValue(internal, amount, tick, events);
+  if (m.value >= m.max) {
+    m.active = true;
+    m.cooldownFrames = CORE_CONSTANTS.MECHANIC_OVERDRIVE_FRAMES;
+    pushMechanicEvent(f, 'activated', tick, events);
+  }
+}
+
+/**
+ * 攻方近戰接觸：`hit`（命中）、`absorbed`（被霸體吸收，仍算命中）、`guarded`（被防）。
+ * 驅動警員盾擊 +5、技師 +10／+4、電工 +6、外送員 +8、拳擊手 +12／+6、伐木工 +12。
+ */
+export function onExpansionMeleeContact(
+  attacker: InternalFighter,
+  moveId: MoveId,
+  result: 'hit' | 'absorbed' | 'guarded',
+  tick: number,
+  events: CombatEvent[],
+): void {
+  const f = attacker.state;
+  const connected = result !== 'guarded';
+  switch (f.fighterId) {
+    case 'police':
+      if (connected && POLICE_SHIELD_MOVES.has(moveId)) {
+        addMechanicValue(attacker, CORE_CONSTANTS.POLICE_RIOT_SHIELD_HIT_GAIN, tick, events);
+      }
+      break;
+    case 'mechanic':
+      addTorque(
+        attacker,
+        connected ? CORE_CONSTANTS.MECHANIC_TORQUE_HIT_GAIN : CORE_CONSTANTS.MECHANIC_TORQUE_GUARDED_GAIN,
+        tick,
+        events,
+      );
+      break;
+    case 'electrician':
+      if (connected) addMechanicValue(attacker, CORE_CONSTANTS.ELECTRICIAN_VOLTAGE_HIT_GAIN, tick, events);
+      break;
+    case 'courier':
+      if (connected) addMechanicValue(attacker, CORE_CONSTANTS.COURIER_DELIVERY_HIT_GAIN, tick, events);
+      break;
+    case 'boxer':
+      if (connected) {
+        const chained = attacker.mechanicIdleFrames <= CORE_CONSTANTS.BOXER_RHYTHM_CHAIN_WINDOW;
+        attacker.mechanicIdleFrames = 0;
+        addMechanicValue(
+          attacker,
+          chained ? CORE_CONSTANTS.BOXER_RHYTHM_CHAIN_GAIN : CORE_CONSTANTS.BOXER_RHYTHM_BASE_GAIN,
+          tick,
+          events,
+        );
+      }
+      break;
+    case 'lumberjack':
+      if (connected) {
+        attacker.mechanicIdleFrames = 0;
+        addMechanicValue(attacker, CORE_CONSTANTS.LUMBERJACK_TIMBER_HIT_GAIN, tick, events);
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+/** 守方成功防禦（近戰或投射物）：警員防線韌性 +10。 */
+export function onExpansionGuardSuccess(defender: InternalFighter, tick: number, events: CombatEvent[]): void {
+  if (defender.state.fighterId === 'police') {
+    addMechanicValue(defender, CORE_CONSTANTS.POLICE_RIOT_GUARD_GAIN, tick, events);
+  }
+}
+
+/** 守方受擊（非防禦、非霸體吸收）：外送員準點動能 −20。 */
+export function onExpansionHitTaken(defender: InternalFighter, tick: number, events: CombatEvent[]): void {
+  if (defender.state.fighterId === 'courier') {
+    addMechanicValue(defender, -CORE_CONSTANTS.COURIER_DELIVERY_TAKEN_LOSS, tick, events);
+  }
+}
+
+/** 守方霸體吸收一擊：伐木工巨木慣性 +8。 */
+export function onExpansionArmorAbsorb(defender: InternalFighter, tick: number, events: CombatEvent[]): void {
+  if (defender.state.fighterId === 'lumberjack') {
+    defender.mechanicIdleFrames = 0;
+    addMechanicValue(defender, CORE_CONSTANTS.LUMBERJACK_TIMBER_ARMOR_GAIN, tick, events);
+  }
+}
+
+export interface MoveResourceResult {
+  /** 本次為機制強化版（外送員強化甩尾、伐木工強化震地劈）。 */
+  enhanced: boolean;
+  /** 資源不足的弱化版（電工拉弧、咖啡師蒸氣、研究員噴流、範圍／投射必殺）。 */
+  weak: boolean;
+}
+
+/**
+ * 新增 8 職業出招當幀的資源扣減（docs/expansion-12-spec.md §3「消耗與可用性」）。
+ * 招式變體（variants.ts）已在扣減前依原始機制狀態挑選。
+ */
+export function consumeExpansionMoveResources(
+  internal: InternalFighter,
+  moveId: MoveId,
+  tick: number,
+  events: CombatEvent[],
+): MoveResourceResult {
+  const m = internal.state.mechanic;
+  const v = m.value;
+  const result: MoveResourceResult = { enhanced: false, weak: false };
+  switch (moveId) {
+    case 'police:skill_3':
+      setMechanicValue(internal, v - CORE_CONSTANTS.POLICE_RIOT_SKILL3_COST, tick, events);
+      break;
+    case 'electrician:skill_1':
+      setMechanicValue(internal, v - CORE_CONSTANTS.ELECTRICIAN_SKILL1_COST, tick, events);
+      break;
+    case 'electrician:skill_2':
+      result.weak = v < CORE_CONSTANTS.ELECTRICIAN_SKILL2_COST;
+      setMechanicValue(internal, v - CORE_CONSTANTS.ELECTRICIAN_SKILL2_COST, tick, events);
+      break;
+    case 'electrician:ultimate':
+      result.weak = v < CORE_CONSTANTS.ELECTRICIAN_ULT_MIN_FULL;
+      setMechanicValue(internal, 0, tick, events);
+      break;
+    case 'courier:skill_1':
+      if (m.active) {
+        result.enhanced = true;
+        setMechanicValue(internal, 0, tick, events);
+      }
+      break;
+    case 'boxer:skill_3':
+      setMechanicValue(internal, v - CORE_CONSTANTS.BOXER_RHYTHM_SKILL3_COST, tick, events);
+      break;
+    case 'barista:skill_1':
+      internal.mechanicIdleFrames = 0;
+      result.weak = v < CORE_CONSTANTS.BARISTA_STEAM_SKILL1_COST;
+      setMechanicValue(internal, v - CORE_CONSTANTS.BARISTA_STEAM_SKILL1_COST, tick, events);
+      break;
+    case 'barista:skill_2':
+      internal.mechanicIdleFrames = 0;
+      setMechanicValue(internal, v - CORE_CONSTANTS.BARISTA_STEAM_SKILL2_COST, tick, events);
+      break;
+    case 'barista:ultimate':
+      internal.mechanicIdleFrames = 0;
+      result.weak = v < CORE_CONSTANTS.BARISTA_STEAM_ULT_MIN_FULL;
+      setMechanicValue(internal, 0, tick, events);
+      break;
+    case 'lumberjack:skill_2':
+      if (m.active) {
+        result.enhanced = true;
+        setMechanicValue(internal, 0, tick, events);
+      }
+      break;
+    case 'lumberjack:skill_3':
+      setMechanicValue(internal, v - CORE_CONSTANTS.LUMBERJACK_TIMBER_SKILL3_COST, tick, events);
+      break;
+    case 'scientist:skill_1':
+      internal.mechanicIdleFrames = 0;
+      setMechanicValue(internal, v - CORE_CONSTANTS.SCIENTIST_CRYO_SKILL1_COST, tick, events);
+      break;
+    case 'scientist:skill_2':
+      internal.mechanicIdleFrames = 0;
+      result.weak = v < CORE_CONSTANTS.SCIENTIST_CRYO_SKILL2_COST;
+      setMechanicValue(internal, v - CORE_CONSTANTS.SCIENTIST_CRYO_SKILL2_COST, tick, events);
+      break;
+    case 'scientist:skill_3':
+      internal.mechanicIdleFrames = 0;
+      setMechanicValue(internal, v - CORE_CONSTANTS.SCIENTIST_CRYO_SKILL3_COST, tick, events);
+      break;
+    case 'scientist:ultimate':
+      internal.mechanicIdleFrames = 0;
+      result.weak = v < CORE_CONSTANTS.SCIENTIST_CRYO_ULT_MIN_FULL;
+      setMechanicValue(internal, 0, tick, events);
+      break;
+    default:
+      break;
+  }
+  return result;
+}
+
+/** 招式本身的機制增減事件（MoveSpawn.mechanicDelta，例：絕緣閃步電容 +10）。 */
+export function applyMoveMechanicDelta(
+  internal: InternalFighter,
+  delta: number,
+  tick: number,
+  events: CombatEvent[],
+): void {
+  addMechanicValue(internal, delta, tick, events);
+}
+
+/** 外送員是否「移動或衝刺且水平速度 ≥ 走速 80%」。 */
+function isCourierMovingFast(internal: InternalFighter): boolean {
+  const f = internal.state;
+  const tuning = FIGHTER_TUNING[f.fighterId];
+  const threshold = tuning.walkSpeed * CORE_CONSTANTS.COURIER_DELIVERY_MOVE_SPEED_RATIO;
+  const state = f.action.state;
+  if (state === 'dash') {
+    const frame = f.action.frame;
+    if (frame < CORE_CONSTANTS.DASH_MOTION_START_FRAME || frame > CORE_CONSTANTS.DASH_MOTION_END_FRAME) {
+      return false;
+    }
+    const frames = CORE_CONSTANTS.DASH_MOTION_END_FRAME - CORE_CONSTANTS.DASH_MOTION_START_FRAME + 1;
+    const dashSpeed = ((tuning.dashDistance * internal.dashScale) / frames) * SIMULATION_HZ;
+    return dashSpeed >= threshold;
+  }
+  if (state === 'move' || state === 'jump') {
+    return Math.hypot(f.velocity.x, f.velocity.z) >= threshold - 1e-9;
+  }
+  return false;
+}
+
+function hasOwnProjectileOf(f: FighterState, kinds: readonly string[]): boolean {
+  return f.projectiles.some((p) => kinds.includes(p.kind));
+}
+
+/** 步驟 9：新增 8 職業的機制時間推進（僅 fighting 階段）。 */
+function updateExpansionMechanic(internal: InternalFighter, tick: number, events: CombatEvent[]): void {
+  const f = internal.state;
+  const m = f.mechanic;
+  const perFrame = (perSec: number): number => perSec / SIMULATION_HZ;
+
+  switch (f.fighterId) {
+    case 'police':
+      // 防線韌性：無自然衰減
+      break;
+
+    case 'mechanic': {
+      if (m.active) {
+        if (m.cooldownFrames > 0) m.cooldownFrames -= 1;
+        if (m.cooldownFrames === 0) {
+          m.active = false;
+          pushMechanicEvent(f, 'deactivated', tick, events);
+          setMechanicValue(internal, 0, tick, events);
+          internal.mechanicIdleFrames = 0;
+        }
+        break;
+      }
+      internal.mechanicIdleFrames += 1;
+      if (internal.mechanicIdleFrames > CORE_CONSTANTS.MECHANIC_TORQUE_DECAY_DELAY && m.value > 0) {
+        addMechanicValue(internal, -perFrame(CORE_CONSTANTS.MECHANIC_TORQUE_DECAY_PER_SEC), tick, events);
+      }
+      break;
+    }
+
+    case 'electrician':
+      if (m.value < m.max) {
+        addMechanicValue(internal, perFrame(CORE_CONSTANTS.ELECTRICIAN_VOLTAGE_REGEN_PER_SEC), tick, events);
+      }
+      break;
+
+    case 'courier': {
+      if (isCourierMovingFast(internal)) {
+        internal.mechanicIdleFrames = 0;
+        if (m.value < m.max) {
+          addMechanicValue(internal, perFrame(CORE_CONSTANTS.COURIER_DELIVERY_MOVE_GAIN_PER_SEC), tick, events);
+        }
+      } else {
+        internal.mechanicIdleFrames += 1;
+        if (internal.mechanicIdleFrames > CORE_CONSTANTS.COURIER_DELIVERY_IDLE_DELAY && m.value > 0) {
+          addMechanicValue(internal, -perFrame(CORE_CONSTANTS.COURIER_DELIVERY_DECAY_PER_SEC), tick, events);
+        }
+      }
+      break;
+    }
+
+    case 'boxer':
+      internal.mechanicIdleFrames += 1;
+      if (internal.mechanicIdleFrames > CORE_CONSTANTS.BOXER_RHYTHM_DECAY_DELAY && m.value > 0) {
+        addMechanicValue(internal, -perFrame(CORE_CONSTANTS.BOXER_RHYTHM_DECAY_PER_SEC), tick, events);
+      }
+      break;
+
+    case 'barista': {
+      const usingSteam =
+        (f.action.moveId !== null && BARISTA_STEAM_MOVES.has(f.action.moveId)) ||
+        hasOwnProjectileOf(f, ['steam_blast']);
+      if (usingSteam) {
+        internal.mechanicIdleFrames = 0;
+      } else {
+        internal.mechanicIdleFrames += 1;
+        if (internal.mechanicIdleFrames > CORE_CONSTANTS.BARISTA_STEAM_REGEN_DELAY && m.value < m.max) {
+          addMechanicValue(internal, perFrame(CORE_CONSTANTS.BARISTA_STEAM_REGEN_PER_SEC), tick, events);
+        }
+      }
+      break;
+    }
+
+    case 'lumberjack':
+      internal.mechanicIdleFrames += 1;
+      if (internal.mechanicIdleFrames > CORE_CONSTANTS.LUMBERJACK_TIMBER_DECAY_DELAY && m.value > 0) {
+        addMechanicValue(internal, -perFrame(CORE_CONSTANTS.LUMBERJACK_TIMBER_DECAY_PER_SEC), tick, events);
+      }
+      break;
+
+    case 'scientist': {
+      if (m.cooldownFrames > 0) m.cooldownFrames -= 1;
+      const usingCryo =
+        (f.action.moveId !== null && SCIENTIST_CRYO_MOVES.has(f.action.moveId)) ||
+        hasOwnProjectileOf(f, ['cryo_flask', 'cryo_beam']);
+      if (usingCryo) {
+        internal.mechanicIdleFrames = 0;
+      } else {
+        internal.mechanicIdleFrames += 1;
+      }
+      if (
+        m.cooldownFrames === 0 &&
+        internal.mechanicIdleFrames > CORE_CONSTANTS.SCIENTIST_CRYO_REGEN_DELAY &&
+        m.value < m.max
+      ) {
+        addMechanicValue(internal, perFrame(CORE_CONSTANTS.SCIENTIST_CRYO_REGEN_PER_SEC), tick, events);
+      }
+      break;
+    }
+
+    default:
+      break;
   }
 }

@@ -34,10 +34,16 @@ export interface ProjectileMeta {
   gravity: number;
   maxHits: number;
   hitsDealt: number;
+  /** flashbang 落地／到期／撞邊後進入爆閃：本 tick 以爆閃半徑判定一次，未命中則於步驟 7 後結束。 */
+  detonating: boolean;
+  /** 爆閃未命中時的結束原因。 */
+  detonateReason: 'expired' | 'boundary';
+  /** cryo_beam 已接觸守方（減速壓住）。 */
+  pressing: boolean;
 }
 
 export interface ZoneMeta {
-  /** 熱油區距離上次灼傷扣血累計幀數。 */
+  /** 區域距離上次持續扣血累計幀數（hot_oil、steam_cloud、cryo_field）。 */
   damageTickCounter: number;
 }
 
@@ -50,11 +56,14 @@ export interface InternalFighter {
   readonly executedSpawns: Set<number>;
   hasConnected: boolean;
   hasHit: boolean;
-  heatEnhancedMove: boolean;
-  waterProjectileWeak: boolean;
+  /** 本次出招為機制強化版（主廚滿火候猛火翻炒、外送員強化甩尾）。 */
+  enhancedMove: boolean;
+  /** 本次出招資源不足（弱化版投射物）。 */
+  moveWeak: boolean;
   ultimateLockedTarget: PlayerSlot | null;
   counterTriggered: boolean;
-  helmetCounterArmed: boolean;
+  /** 反制／霸體架式已吸收攻擊並跳幀：本招下一次近戰命中算反擊。 */
+  counterArmed: boolean;
   moveTargetPos: { x: number; z: number } | null;
   moveSideBackDir: { x: number; z: number } | null;
   dashDir: { x: number; z: number };
@@ -66,6 +75,13 @@ export interface InternalFighter {
   framesSinceHeatGain: number;
   waterRegenDelay: number;
   smokeCounterFrames: number;
+  /**
+   * 新增 8 職業機制的通用計時（幀）：距離上次命中／增加／使用資源／移動的幀數，
+   * 依職業解讀（docs/expansion-12-spec.md §3），初始為大值代表「很久以前」。
+   */
+  mechanicIdleFrames: number;
+  /** 衝刺距離倍率（chill_slow 於衝刺開始時鎖定）。 */
+  dashScale: number;
   lastMoveWorld: { x: number; z: number };
   readonly projectileMeta: Map<number, ProjectileMeta>;
   readonly zoneMeta: Map<number, ZoneMeta>;
@@ -76,7 +92,18 @@ const MECHANIC_KIND_BY_FIGHTER: Readonly<Record<FighterId, FighterMechanicKind>>
   firefighter: 'water_pressure',
   surgeon: 'defib_charge',
   worker: 'helmet_integrity',
+  police: 'riot_stance',
+  mechanic: 'torque_charge',
+  electrician: 'voltage_grid',
+  courier: 'delivery_combo',
+  boxer: 'ring_rhythm',
+  barista: 'steam_bar',
+  lumberjack: 'timber_momentum',
+  scientist: 'cryo_gauge',
 };
+
+/** mechanicIdleFrames 初始值：大於任何機制延遲門檻（等同「很久以前」）。 */
+export const MECHANIC_IDLE_INITIAL = 9999;
 
 export function createInitialMechanic(fighterId: FighterId): FighterMechanicState {
   const kind = MECHANIC_KIND_BY_FIGHTER[fighterId];
@@ -93,6 +120,30 @@ export function createInitialMechanic(fighterId: FighterId): FighterMechanicStat
       break;
     case 'helmet_integrity':
       value = 100;
+      break;
+    case 'riot_stance':
+      value = CORE_CONSTANTS.POLICE_RIOT_INITIAL;
+      break;
+    case 'torque_charge':
+      value = 0;
+      break;
+    case 'voltage_grid':
+      value = CORE_CONSTANTS.ELECTRICIAN_VOLTAGE_INITIAL;
+      break;
+    case 'delivery_combo':
+      value = 0;
+      break;
+    case 'ring_rhythm':
+      value = 0;
+      break;
+    case 'steam_bar':
+      value = CORE_CONSTANTS.BARISTA_STEAM_INITIAL;
+      break;
+    case 'timber_momentum':
+      value = 0;
+      break;
+    case 'cryo_gauge':
+      value = CORE_CONSTANTS.SCIENTIST_CRYO_INITIAL;
       break;
   }
   return {
@@ -157,11 +208,11 @@ export function createInternalFighter(slot: PlayerSlot, fighterId: FighterId): I
     executedSpawns: new Set(),
     hasConnected: false,
     hasHit: false,
-    heatEnhancedMove: false,
-    waterProjectileWeak: false,
+    enhancedMove: false,
+    moveWeak: false,
     ultimateLockedTarget: null,
     counterTriggered: false,
-    helmetCounterArmed: false,
+    counterArmed: false,
     moveTargetPos: null,
     moveSideBackDir: null,
     dashDir: { x: 0, z: 0 },
@@ -173,6 +224,8 @@ export function createInternalFighter(slot: PlayerSlot, fighterId: FighterId): I
     framesSinceHeatGain: 0,
     waterRegenDelay: 0,
     smokeCounterFrames: 0,
+    mechanicIdleFrames: MECHANIC_IDLE_INITIAL,
+    dashScale: 1,
     lastMoveWorld: { x: 0, z: 0 },
     projectileMeta: new Map(),
     zoneMeta: new Map(),
@@ -235,11 +288,11 @@ export function resetFighterForRound(internal: InternalFighter, preserveMeter: b
   internal.executedSpawns.clear();
   internal.hasConnected = false;
   internal.hasHit = false;
-  internal.heatEnhancedMove = false;
-  internal.waterProjectileWeak = false;
+  internal.enhancedMove = false;
+  internal.moveWeak = false;
   internal.ultimateLockedTarget = null;
   internal.counterTriggered = false;
-  internal.helmetCounterArmed = false;
+  internal.counterArmed = false;
   internal.moveTargetPos = null;
   internal.moveSideBackDir = null;
   internal.dashDir.x = 0;
@@ -252,6 +305,8 @@ export function resetFighterForRound(internal: InternalFighter, preserveMeter: b
   internal.framesSinceHeatGain = 0;
   internal.waterRegenDelay = 0;
   internal.smokeCounterFrames = 0;
+  internal.mechanicIdleFrames = MECHANIC_IDLE_INITIAL;
+  internal.dashScale = 1;
   internal.lastMoveWorld.x = 0;
   internal.lastMoveWorld.z = 0;
   internal.projectileMeta.clear();

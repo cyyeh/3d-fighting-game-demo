@@ -13,7 +13,13 @@ import type {
   PlayerSlot,
   StatusEffectKind,
 } from '../types/combat';
-import { formatCooldownSeconds, formatRoundTimer, STATUS_META, type RoundTimerDisplay } from './format';
+import {
+  formatCooldownSeconds,
+  formatRoundTimer,
+  STATUS_META,
+  type RoundTimerDisplay,
+  type StatusBadgeTone,
+} from './format';
 
 /** 延遲扣血條停頓秒數與追趕速率（每秒佔總血條比例）。 */
 export const DAMAGE_TRAIL_HOLD_SECONDS = 0.35;
@@ -58,7 +64,7 @@ export interface HudStatusPill {
   readonly kind: StatusEffectKind;
   readonly label: string;
   readonly short: string;
-  readonly tone: 'burn' | 'paralysis' | 'adrenaline' | 'armor';
+  readonly tone: StatusBadgeTone;
   readonly ratio: number;
   readonly remainingText: string;
 }

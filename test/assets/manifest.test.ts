@@ -1,5 +1,5 @@
 /**
- * 4 位角色資產設定：契約欄位、身高比例、20 個 ActionState、8 個骨骼掛載點、道具與配色版本完整註冊。
+ * 12 位角色資產設定：契約欄位、身高比例、20 個 ActionState、8 個骨骼掛載點、道具與配色版本完整註冊。
  */
 
 import { describe, expect, it } from 'vitest';
@@ -14,7 +14,8 @@ import { ACTION_STATES, ATTACK_ACTION_STATES, FIGHTER_IDS, LOOPING_ACTION_STATES
 const boneSet = new Set<string>(UBC_ALL_BONES);
 
 describe('character manifest', () => {
-  it('registers exactly the 4 roster fighters', () => {
+  it('registers exactly the 12 roster fighters', () => {
+    expect(FIGHTER_IDS).toHaveLength(12);
     expect(Object.keys(CHARACTER_ASSETS).sort()).toEqual([...FIGHTER_IDS].sort());
     expect(Object.keys(CHARACTER_MANIFEST).sort()).toEqual([...FIGHTER_IDS].sort());
   });

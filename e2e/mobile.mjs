@@ -3,7 +3,8 @@
  * 行動裝置端對端驗收（Playwright + Chromium／可選 WebKit WebGL，對 `vite preview` 的生產建置執行）。
  *
  * Chromium 以 CDP Input.dispatchTouchEvent 送出真實多點觸控與捏合手勢；WebKit（--engine=webkit）無 CDP，
- * 改以合成 PointerEvent(pointerType=touch) 與 zoomGuard 事件驗證。涵蓋：
+ * 改以合成 PointerEvent(pointerType=touch) 與 zoomGuard 事件驗證。12 職業 × 12 場地：各視口選角列（12 卡、行動單排橫滑自動捲入、
+ * 不遮擋 3D 展示台）、選場地網格逐一觸控 12 張（不被底部操作列遮擋、不截字）、手機橫向 12 場地巡檢（開局構圖、low 預算、效能）。涵蓋：
  *   - 手機橫向（iPhone 13 844×390、DPR 3、安全區）：行動低畫質（DPR 1.0、陰影 512、零 normal 貼圖）、
  *     標題 → 模式 → 選角（3D 展示台可見、切角、試演）→ 場地（操作列不透字、卡片不裁切）→ BO3 與結算（頂部不裁切）；
  *     開局右側對手構圖不被 9 鍵遮擋、無 backdrop-filter、防捏合／雙擊縮放、旋轉×2＋網址列伸縮對齊、
@@ -43,6 +44,15 @@ const GPU_MODE = ARGS.has('--swiftshader') ? 'swiftshader' : (process.env.E2E_GP
 const PORT = Number(process.env.E2E_MOBILE_PORT ?? (ENGINE === 'webkit' ? 4322 : 4320));
 const ORIGIN = `http://127.0.0.1:${PORT}`;
 const ART = path.join(ROOT, 'e2e', 'artifacts', ENGINE === 'webkit' ? 'mobile-webkit' : 'mobile');
+/**
+ * 實戰幀時間 p95 預算：Chromium 34 ms（≈ 2 個 60 Hz vsync，計時精度 0.1 ms）。
+ * WebKit（WPE headless）另訂 40 ms：其 performance.now()／rAF 時間戳粗化至 1 ms，2-vsync 幀量得 33–35 ms；
+ * 且觸控只能逐一以 page.evaluate 派送合成 PointerEvent，IPC 與 WPE 合成器共用主執行緒。
+ * 實測（e2e/artifacts/diag/wkhitch.mjs，原木鋸木廠 844×390）：遊戲 rAF 回呼 JS p95 3 ms、零 > 3 ms WebGL 呼叫、
+ * 待機 60 FPS（p95 18 ms）；頁內直接派送觸控（無 IPC）實戰 p95 20–27 ms；經 IPC 派送時 p95 落在 27–35 ms。
+ * 平均 FPS ≥ 30、draw calls、三角面等其餘預算兩引擎一致。
+ */
+const FRAME_P95_BUDGET_MS = ENGINE === 'webkit' ? 40 : 34;
 
 // 與 e2e/acceptance.mjs 相同：Harness Relay 網頁預覽代理的 CSP（無 wasm-unsafe-eval、禁止 worker）與併發 429 模擬。
 const PREVIEW_CSP =
@@ -101,13 +111,53 @@ const DEVICES = {
   },
 };
 
-const FIGHTERS = { chef: '中華主廚', firefighter: '消防員', surgeon: '外科醫師', worker: '建築工人' };
+const FIGHTERS = {
+  chef: '中華主廚',
+  firefighter: '消防員',
+  surgeon: '外科醫師',
+  worker: '建築工人',
+  police: '鎮暴警員',
+  mechanic: '汽修技師',
+  electrician: '高壓電工',
+  courier: '城市外送員',
+  boxer: '職業拳擊手',
+  barista: '精品咖啡師',
+  lumberjack: '伐木工',
+  scientist: '化學研究員',
+};
+const FIGHTER_IDS = Object.keys(FIGHTERS);
 const STAGES = {
   kitchen: '商用開放式廚房',
   warehouse: '火場倉庫／消防演練場',
   operating_room: '現代急診／手術室',
   construction_site: '高空鋼構工地',
+  subway_station: '深夜捷運月台',
+  auto_garage: '改裝汽修廠',
+  substation: '變電所機房',
+  night_market: '熱鬧夜市巷口',
+  boxing_gym: '職業拳擊擂台館',
+  coffee_roastery: '工業風咖啡烘焙館',
+  lumber_mill: '原木鋸木廠',
+  chemistry_lab: '現代化學實驗室',
 };
+const STAGE_IDS = Object.keys(STAGES);
+/** 各場地的主場職業（src/data/stages.ts homeFighter，一對一）。 */
+const STAGE_HOME = {
+  kitchen: 'chef',
+  warehouse: 'firefighter',
+  operating_room: 'surgeon',
+  construction_site: 'worker',
+  subway_station: 'police',
+  auto_garage: 'mechanic',
+  substation: 'electrician',
+  night_market: 'courier',
+  boxing_gym: 'boxer',
+  coffee_roastery: 'barista',
+  lumber_mill: 'lumberjack',
+  chemistry_lab: 'scientist',
+};
+/** 行動 12 場地巡檢陣容：主場職業 vs 往後第 5 張場地的主場職業（新舊職業交錯）。 */
+const STAGE_PAIRS = Object.fromEntries(STAGE_IDS.map((id, i) => [id, [STAGE_HOME[id], STAGE_HOME[STAGE_IDS[(i + 5) % STAGE_IDS.length]]]]));
 const TOUCH_BUTTONS = ['light', 'heavy', 'guard', 'jump', 'dash', 'skill_1', 'skill_2', 'skill_3', 'ultimate'];
 /** 行動 low 畫質的 DPR 上限與陰影貼圖（src/render/renderer.ts MOBILE_PROFILES.low）。 */
 const MOBILE_LOW_BUDGET = { maxPixelRatio: 1, shadowMapSize: 512 };
@@ -742,7 +792,7 @@ async function checkStageSelectUi(s) {
     audit.alpha >= 0.98 && audit.textHits.length === 0,
     audit,
   );
-  check('選場地（D4 回歸）：4 張場地卡無內容裁切（scrollHeight ≤ clientHeight）', audit.clippedCards.length === 0, audit.clippedCards);
+  check(`選場地（D4 回歸）：${STAGE_IDS.length} 張場地卡無內容裁切（scrollHeight ≤ clientHeight）`, audit.clippedCards.length === 0, audit.clippedCards);
 }
 
 /** 開局右側對手構圖檢核：P2 胸口投影 X 嚴格位於右側 9 鍵叢集左緣以左（不被按鍵遮擋）。 */
@@ -977,6 +1027,16 @@ async function scenarioBoot(s, { expectPortraitPrompt = false } = {}) {
     zoom,
   );
   await checkZeroBackdropFilter(s, '標題畫面');
+  const subLines = await s.page.evaluate(() => {
+    const sub = document.querySelector('.ui-title-sub');
+    if (!sub) return [];
+    const range = document.createRange();
+    range.selectNodeContents(sub);
+    const widths = {};
+    for (const r of range.getClientRects()) widths[Math.round(r.top)] = (widths[Math.round(r.top)] ?? 0) + r.width;
+    return Object.values(widths).map(Math.round);
+  });
+  check('標題副標無孤字換行（多行時末行 ≥ 首行 35%）', subLines.length >= 1 && (subLines.length === 1 || subLines.at(-1) >= subLines[0] * 0.35), subLines);
   if (expectPortraitPrompt) return snap;
   // 標題空白處防雙擊與防雙指捏合縮放檢核
   const vp = s.dev.viewport;
@@ -1050,6 +1110,106 @@ async function scenarioTouchSetting(s, scope, { expectAuto }) {
   check(`${scope}：系統設定彈窗可觸控關閉`, !(await s.visible(MODAL)));
 }
 
+const rosterCard = (s, id) => s.page.locator(`.ui-roster-card[data-fighter-id="${id}"]`);
+const stageCard = (s, id) => s.page.locator(`.ui-stage-card[data-stage-id="${id}"]`);
+
+/** 選角列（12 職業）：卡片依序；行動視口單排橫滑軌道，點選後段卡片自動捲入；卡片與按鈕不遮擋 3D 展示台。 */
+async function auditRosterRail(s, label, focusId = null) {
+  const info = await s.page.evaluate((fid) => {
+    const vw = innerWidth;
+    const vh = innerHeight;
+    const rail = document.querySelector('.ui-roster-cards');
+    const win = document.querySelector('.ui-showroom-window').getBoundingClientRect();
+    const rr = rail.getBoundingClientRect();
+    const cards = [...rail.querySelectorAll('.ui-roster-card')];
+    const rows = new Set(cards.map((c) => Math.round(c.getBoundingClientRect().top)));
+    const hits = [];
+    for (const c of cards) {
+      const r = c.getBoundingClientRect();
+      // 只計入畫面上真的看得到的部分（橫滑軌道外的卡片被裁掉，不會遮到展示台）
+      const left = Math.max(r.left, rr.left);
+      const right = Math.min(r.right, rr.right);
+      if (right - left <= 0) continue;
+      const ix = Math.min(win.right, right) - Math.max(win.left, left);
+      const iy = Math.min(win.bottom, r.bottom) - Math.max(win.top, r.top);
+      if (ix > 2 && iy > 2) hits.push(c.dataset.fighterId);
+    }
+    let focus = null;
+    if (fid) {
+      const fc = rail.querySelector(`.ui-roster-card[data-fighter-id="${fid}"]`).getBoundingClientRect();
+      focus = { inRail: fc.left >= rr.left - 1 && fc.right <= rr.right + 1, inView: fc.left >= -1 && fc.right <= vw + 1 && fc.top >= -1 && fc.bottom <= vh + 1 };
+    }
+    const st = getComputedStyle(rail);
+    return {
+      ids: cards.map((c) => c.dataset.fighterId),
+      rows: rows.size,
+      scrollable: rail.scrollWidth > rail.clientWidth + 1,
+      overflowX: st.overflowX,
+      railInView: rr.left >= -1 && rr.right <= vw + 1 && rr.bottom <= vh + 1,
+      railBelowWindow: rr.top >= win.bottom - 2,
+      hits,
+      focus,
+      rail: [rr.left, rr.top, rr.width, rr.height].map(Math.round),
+      win: [win.left, win.top, win.width, win.height].map(Math.round),
+    };
+  }, focusId);
+  const orderOk = info.ids.length === FIGHTER_IDS.length && FIGHTER_IDS.every((id, i) => info.ids[i] === id);
+  const scrollOk = info.rows === 1 ? info.scrollable && /(auto|scroll)/.test(info.overflowX) : true;
+  check(
+    `${label}：${FIGHTER_IDS.length} 職業選角列依序（${info.rows} 排${info.scrollable ? '・橫滑' : ''}）、在視口內且不遮擋 3D 展示台`,
+    orderOk && scrollOk && info.railInView && info.hits.length === 0 && (info.focus === null || (info.focus.inRail && info.focus.inView)),
+    info,
+  );
+  return info;
+}
+
+/** 選場地：逐一觸控 12 張場地卡（自動捲入），卡片與詳情同步、不被底部操作列遮擋、無裁切。 */
+async function auditStageGrid(s, label) {
+  const cols = await s.page.evaluate(() => getComputedStyle(document.querySelector('.ui-stage-grid')).gridTemplateColumns.split(' ').filter(Boolean).length);
+  const bad = [];
+  for (const id of STAGE_IDS) {
+    await s.tap(stageCard(s, id));
+    await sleep(320);
+    const info = await s.page.evaluate((stageId) => {
+      const card = document.querySelector(`.ui-stage-card[data-stage-id="${stageId}"]`);
+      const grid = document.querySelector('.ui-stage-grid').getBoundingClientRect();
+      const actions = document.querySelector('.ui-stage-actions').getBoundingClientRect();
+      const r = card.getBoundingClientRect();
+      const title = card.querySelector('.ui-stage-card-body h3');
+      const tr = title.getBoundingClientRect();
+      // 卡片標題的三個取樣點必須命中卡片本身（未被操作列、詳情欄或其他元素蓋住）
+      const pts = [
+        [tr.left + 4, tr.top + tr.height / 2],
+        [tr.left + tr.width / 2, tr.top + tr.height / 2],
+        [Math.min(tr.right, r.right) - 4, tr.top + tr.height / 2],
+      ];
+      const covered = pts.filter(([x, y]) => {
+        const hit = document.elementFromPoint(x, y);
+        return !hit || !card.contains(hit);
+      }).length;
+      return {
+        selected: [...document.querySelectorAll('.ui-stage-card.is-selected')].map((n) => n.dataset.stageId),
+        heroTitle: document.querySelector('.ui-stage-detail-hero h3')?.textContent ?? '',
+        titleClipped: title.scrollWidth > title.clientWidth + 1,
+        cardClipped: card.scrollHeight > card.clientHeight + 2,
+        inGrid: r.top >= grid.top - 1 && r.bottom <= grid.bottom + 1,
+        inView: r.top >= -1 && r.bottom <= innerHeight + 1 && r.left >= -1 && r.right <= innerWidth + 1,
+        overActions: Math.min(r.bottom, actions.bottom) - Math.max(r.top, actions.top) > 1 && Math.min(r.right, actions.right) - Math.max(r.left, actions.left) > 1,
+        covered,
+      };
+    }, id);
+    const ok = info.selected.length === 1 && info.selected[0] === id && info.heroTitle === STAGES[id] && !info.titleClipped && !info.cardClipped && info.inGrid && info.inView && !info.overActions && info.covered === 0;
+    if (!ok) bad.push({ id, ...info });
+  }
+  check(
+    `${label}：${cols} 欄網格逐一觸控 ${STAGE_IDS.length} 張場地卡，自動捲入、詳情同步、標題不截字且不被底部操作列遮擋`,
+    cols >= 1 && bad.length === 0,
+    bad.length ? bad.slice(0, 2) : `${cols} 欄、${STAGE_IDS.length}/${STAGE_IDS.length}`,
+  );
+  perf[`${s.id}-stageGrid`] = { cols };
+  return cols;
+}
+
 // ---------------------------------------------------------------------------
 // 情境：選角 3D 展示台
 // ---------------------------------------------------------------------------
@@ -1057,8 +1217,9 @@ async function scenarioTouchSetting(s, scope, { expectAuto }) {
 async function scenarioCharacterSelect(s, { inspectAll = true } = {}) {
   await s.tap(s.page.locator('.ui-mode-card', { hasText: '單人對戰・基礎 AI' }));
   await s.waitScreen('character_select');
-  check('選角：4 位職業卡', (await s.page.locator('.ui-roster-card').count()) === 4);
+  check(`選角：${FIGHTER_IDS.length} 位職業卡`, (await s.page.locator('.ui-roster-card').count()) === FIGHTER_IDS.length);
   await sleep(1500);
+  await auditRosterRail(s, '選角列');
   const win = await s.rect('.ui-showroom-window');
   const vp = s.dev.viewport;
   const display = await s.page.locator('.ui-showroom-window').first().evaluate((n) => getComputedStyle(n).display);
@@ -1094,17 +1255,27 @@ async function scenarioCharacterSelect(s, { inspectAll = true } = {}) {
 
   if (inspectAll) {
     let prev = before;
+    const railFails = [];
     for (const [id, name] of Object.entries(FIGHTERS)) {
       if (id === 'chef') continue;
-      await s.tap(s.page.locator('.ui-roster-card', { hasText: name }));
+      await s.tap(rosterCard(s, id));
       await sleep(1200);
       const selected = await s.page.locator('.ui-dossier-left .ui-dossier-name').first().innerText().catch(() => '');
       const now = await regionStats(s, await s.rect('.ui-showroom-window'));
       const diff = lumDiff(prev, now);
       check(`觸控切換角色「${name}」：選取更新且展示台畫面改變`, selected.includes(name) && diff > 2 && now.std > 10, { diff, std: now.std });
+      // 後段卡片點選後須自動捲入軌道可視範圍，且軌道仍不遮擋展示台
+      const rail = await s.page.evaluate((fid) => {
+        const railEl = document.querySelector('.ui-roster-cards').getBoundingClientRect();
+        const win = document.querySelector('.ui-showroom-window').getBoundingClientRect();
+        const c = document.querySelector(`.ui-roster-card[data-fighter-id="${fid}"]`).getBoundingClientRect();
+        return { inRail: c.left >= railEl.left - 1 && c.right <= railEl.right + 1, inView: c.right <= innerWidth + 1 && c.left >= -1 && c.bottom <= innerHeight + 1, clear: railEl.top >= win.bottom - 2 || railEl.left >= win.right - 2 || railEl.right <= win.left + 2 };
+      }, id);
+      if (!rail.inRail || !rail.inView || !rail.clear) railFails.push({ id, ...rail });
       prev = now;
     }
-    await s.screenshot('03-select-worker');
+    check(`觸控逐一切換 ${FIGHTER_IDS.length - 1} 位職業：選中卡片自動捲入選角列可視範圍且選角列不遮擋 3D 展示台`, railFails.length === 0, railFails.slice(0, 3));
+    await s.screenshot('03-select-last');
     // 試演招式（T4：短招播完快，於 180 ms 與 360 ms 兩點取樣最大變化量）
     const rows = s.page.locator('.ui-select-move-row');
     check('出招表 ≥ 8 招', (await rows.count()) >= 8, String(await rows.count()));
@@ -1135,16 +1306,26 @@ async function checkCtaReachable(s, label, name) {
   check(`${label}：「${name}」不需捲動即可見且可點（≥ 34px 高）`, !!r && r.inView && r.hit && r.h >= 34, r);
 }
 
-async function pickAndStart(s, p1, p2, stageId) {
-  await s.tap(s.page.locator('.ui-roster-card', { hasText: FIGHTERS[p1] }));
+async function pickAndStart(s, p1, p2, stageId, { inspectStages = true } = {}) {
+  await s.tap(rosterCard(s, p1));
   await checkCtaReachable(s, '選角', '鎖定職業・選擇對手 →');
   await s.tapButton('鎖定職業・選擇對手 →');
-  await s.tap(s.page.locator('.ui-roster-card', { hasText: FIGHTERS[p2] }));
+  await s.tap(rosterCard(s, p2));
+  await sleep(250);
+  await auditRosterRail(s, `選角列（CPU 對手 ${FIGHTERS[p2]}）`, p2);
   await s.tapButton('確認陣容・前往選場地 →');
   await s.waitScreen('stage_select');
-  check('選場地：4 張場地卡', (await s.page.locator('.ui-stage-card').count()) === 4);
+  if (!inspectStages) {
+    await s.tap(stageCard(s, stageId));
+    await s.tapButton('進入競技場開戰');
+    const quick = await s.waitScreen('battle', 90000);
+    check(`場地「${STAGES[stageId]}」載入進入對戰（${FIGHTERS[p1]} vs ${FIGHTERS[p2]}）`, quick.stageId === stageId && quick.fighters[0] === p1 && quick.fighters[1] === p2, quick.fighters);
+    return quick;
+  }
+  check(`選場地：${STAGE_IDS.length} 張場地卡`, (await s.page.locator('.ui-stage-card').count()) === STAGE_IDS.length);
   await checkNoOverflow(s, '選場地畫面', ['.ui-stage-card', '.ui-btn']);
-  await s.tap(s.page.locator('.ui-stage-card', { hasText: STAGES[stageId] }));
+  await auditStageGrid(s, '選場地網格');
+  await s.tap(stageCard(s, stageId));
   await checkStageSelectUi(s);
   await checkZeroBackdropFilter(s, '選場地畫面');
   await checkCtaReachable(s, '選場地', '進入競技場開戰');
@@ -1154,7 +1335,7 @@ async function pickAndStart(s, p1, p2, stageId) {
   await s.tapButton('進入競技場開戰');
   const started = Date.now();
   const snap = await s.waitScreen('battle', 90000);
-  check(`場地「${STAGES[stageId]}」載入進入對戰`, snap.stageId === stageId, `${Date.now() - started} ms`);
+  check(`場地「${STAGES[stageId]}」載入進入對戰（${FIGHTERS[p1]} vs ${FIGHTERS[p2]}）`, snap.stageId === stageId && snap.fighters[0] === p1 && snap.fighters[1] === p2, `${Date.now() - started} ms`);
   return snap;
 }
 
@@ -1429,6 +1610,42 @@ async function pressButton(s, id, fingerId, holdMs = 120) {
   return { held, fired, pressedClass, releasedClean: !after.touch.held.includes(id) };
 }
 
+/**
+ * 以觸控輕攻擊連續命中站樁的 P2（必要時先推搖桿靠近），累積職業資源（例：拳擊手「連擊節奏」≥ 30 才能用技能三）。
+ * 回傳命中次數（P2 血量下降的次數）。
+ */
+async function primeByHits(s, hits = 5, timeoutMs = 15000) {
+  const light = await s.center('.ui-touch-btn[data-touch-button="light"]');
+  const deadline = Date.now() + timeoutMs;
+  let landed = 0;
+  let dir = 1;
+  let finger = 0;
+  let x = await s.snap();
+  let lastHp = x.hp?.[1] ?? 0;
+  while (Date.now() < deadline && landed < hits) {
+    const me = x.fighterDetail[0];
+    const foe = x.fighterDetail[1];
+    const dist = Math.hypot(me.x - foe.x, me.z - foe.z);
+    if (x.phase !== 'fighting') {
+      await sleep(150);
+    } else if (dist > 1.5) {
+      await pushStick(s, dir, 0, 260);
+      const after = (await s.snap()).fighterDetail;
+      if (Math.hypot(after[0].x - after[1].x, after[0].z - after[1].z) >= dist - 0.1) dir = -dir;
+    } else {
+      const f = 2 + (finger++ % 6);
+      await s.touchStart(f, light.x, light.y);
+      await sleep(50);
+      await s.touchEnd(f);
+      await sleep(150);
+    }
+    x = await s.snap();
+    if ((x.hp?.[1] ?? lastHp) < lastHp) landed += 1;
+    lastHp = x.hp?.[1] ?? lastHp;
+  }
+  return landed;
+}
+
 async function scenarioButtons(s) {
   log('情境：9 個戰鬥按鍵');
   const results = {};
@@ -1436,6 +1653,8 @@ async function scenarioButtons(s) {
     if (id === 'ultimate') continue;
     let best = null;
     for (let attempt = 0; attempt < 5; attempt += 1) {
+      // 技能可能受職業資源門檻限制（例：拳擊手技能三需節奏 ≥ 30）：第 2 次起先以輕攻擊命中累積資源再按
+      if (attempt > 0 && id.startsWith('skill_')) await primeByHits(s);
       await waitActionable(s);
       // 技能與跳躍需要冷卻／落地：每次間隔 0.6 s
       const r = await pressButton(s, id, 2 + attempt, id === 'guard' ? 400 : 140);
@@ -1715,8 +1934,8 @@ async function measureBattlePerf(s, key, ms) {
 
 function checkStagePerf(label, stats) {
   check(
-    `${label} 效能預算（FPS ≥ 30、p95 ≤ 34 ms、draw calls ≤ 80、三角面 ≤ 100k）`,
-    stats.avgFps >= 30 && stats.p95Ms <= 34 && stats.drawCallsAvg <= 80 && stats.trianglesMax <= 100000,
+    `${label} 效能預算（FPS ≥ 30、p95 ≤ ${FRAME_P95_BUDGET_MS} ms、draw calls ≤ 80、三角面 ≤ 100k）`,
+    stats.avgFps >= 30 && stats.p95Ms <= FRAME_P95_BUDGET_MS && stats.drawCallsAvg <= 80 && stats.trianglesMax <= 100000,
     `${stats.avgFps} FPS，p95 ${stats.p95Ms} ms，calls ${stats.drawCallsAvg}/${stats.drawCallsMax}，tris ${stats.trianglesMax}`,
   );
 }
@@ -1737,8 +1956,8 @@ async function runLandscape(browser) {
     await checkNoOverflow(s, '模式選擇', ['.ui-mode-card']);
     await s.screenshot('01b-mode');
     await scenarioCharacterSelect(s, { inspectAll: true });
-    await pickAndStart(s, 'chef', 'firefighter', 'kitchen');
-    await checkOpeningFraming(s, 'kitchen');
+    await pickAndStart(s, 'police', 'mechanic', 'subway_station');
+    await checkOpeningFraming(s, 'subway_station');
     await s.waitFor((x) => x.phase === 'fighting', 'fighting', 20000);
     const snap = await s.snap();
     check('對戰中觸控啟用（touch.active && touch.live）', snap.touch.active && snap.touch.live, snap.touch);
@@ -1759,13 +1978,13 @@ async function runLandscape(browser) {
     }
     check('PvE 對戰：觸控搖桿可移動 P1', movedPve > 0.6, `${movedPve.toFixed(2)} m`);
     await scenarioPause(s);
-    await checkWebglContextRecovery(s, 'kitchen');
-    await checkRotationAndToolbarAlignment(s, { width: 844, height: 390 }, { width: 390, height: 844 }, 'kitchen');
-    const p = await measureBattlePerf(s, 'landscape-kitchen', QUICK ? 5000 : 10000);
-    checkStagePerf('行動橫向（廚房）', p);
+    await checkWebglContextRecovery(s, 'subway_station');
+    await checkRotationAndToolbarAlignment(s, { width: 844, height: 390 }, { width: 390, height: 844 }, 'subway_station');
+    const p = await measureBattlePerf(s, 'landscape-subway_station', QUICK ? 5000 : 10000);
+    checkStagePerf('行動橫向（深夜捷運月台）', p);
     if (s.cdp) {
       await s.cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
-      const t = await measureBattlePerf(s, 'landscape-kitchen-cpu4x', QUICK ? 4000 : 8000);
+      const t = await measureBattlePerf(s, 'landscape-subway_station-cpu4x', QUICK ? 4000 : 8000);
       await s.cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
       check('CPU 4× 降速（模擬中階手機）仍可運行 ≥ 20 FPS', t.avgFps >= 20, `${t.avgFps} FPS`);
     }
@@ -1778,15 +1997,15 @@ async function runLandscape(browser) {
       await scenarioBo3(s);
       await s.tapButton('更換場地');
       await s.waitScreen('stage_select');
-      await s.tap(s.page.locator('.ui-stage-card', { hasText: STAGES.construction_site }));
+      await s.tap(stageCard(s, 'night_market'));
       await s.tapButton('進入競技場開戰');
       await s.waitScreen('battle', 90000);
-      await checkOpeningFraming(s, 'construction_site');
+      await checkOpeningFraming(s, 'night_market');
       await s.waitFor((x) => x.phase === 'fighting', 'fighting', 20000);
       await checkBattleLayout(s);
-      await s.screenshot('09-battle-construction');
-      const p2 = await measureBattlePerf(s, 'landscape-construction', 6000);
-      checkStagePerf('行動橫向（高空鋼構工地）', p2);
+      await s.screenshot('09-battle-night_market');
+      const p2 = await measureBattlePerf(s, 'landscape-night_market', 6000);
+      checkStagePerf('行動橫向（熱鬧夜市巷口）', p2);
     }
     // 設定觸控「關閉」→ 對戰中覆層隱藏；改回「自動」恢復
     await s.tap(s.page.locator('.hud-pause-trigger'));
@@ -1815,11 +2034,66 @@ async function runLandscape(browser) {
     await sleep(800);
     const end = await s.snap();
     check('返回標題：觸控停用、three.js geometries／textures 已釋放（≤ 5）', !end.touch.live && end.render.geometries <= 5 && end.render.textures <= 5, end.render);
+    await runStageTour(s, QUICK ? ['auto_garage', 'boxing_gym', 'lumber_mill', 'chemistry_lab'] : STAGE_IDS);
     await runTouchLab(s);
   } finally {
     await s.releaseAll().catch(() => {});
     await s.close();
   }
+}
+
+/**
+ * 行動 12 場地巡檢（PvE 基礎，新舊職業交錯）：逐張載入，驗證開局右側對手不被 9 鍵遮擋、
+ * 行動 low 預算（DPR 1.0、陰影 512）、觸控覆層構圖與短時實戰效能預算。全程 normal 貼圖由請求攔截統計。
+ */
+async function runStageTour(s, stageIds) {
+  log(`情境：行動 ${stageIds.length} 場地巡檢（${s.dev.label}）`);
+  await s.tapButton('開始對戰');
+  await s.waitScreen('mode_select');
+  await s.tap(s.page.locator('.ui-mode-card', { hasText: '單人對戰・基礎 AI' }));
+  await s.waitScreen('character_select');
+  const tour = {};
+  for (const [i, stageId] of stageIds.entries()) {
+    const [p1, p2] = STAGE_PAIRS[stageId];
+    if (i > 0) {
+      await s.tap(s.page.locator('.hud-pause-trigger'));
+      await s.waitFor((x) => x.paused, 'paused', 5000);
+      await s.tapButton('重新選角', '.ui-pause-overlay');
+      await s.waitScreen('character_select');
+    }
+    await s.tap(rosterCard(s, p1));
+    await s.tapButton('鎖定職業・選擇對手 →');
+    await s.tap(rosterCard(s, p2));
+    await s.tapButton('確認陣容・前往選場地 →');
+    await s.waitScreen('stage_select');
+    await s.tap(stageCard(s, stageId));
+    await sleep(200);
+    const started = Date.now();
+    await s.tapButton('進入競技場開戰');
+    const snap = await s.waitScreen('battle', 90000);
+    const loadMs = Date.now() - started;
+    await checkOpeningFraming(s, stageId);
+    const fighting = await s.waitFor((x) => x.phase === 'fighting', 'fighting', 20000);
+    const r = fighting.render;
+    const layout = await s.page.evaluate(() => ({
+      buttons: [...document.querySelectorAll('.ui-touch-btn')].filter((n) => n.getBoundingClientRect().width > 0).length,
+      overlay: !document.querySelector('.ui-touch-overlay')?.classList.contains('is-hidden'),
+    }));
+    const p = await measureBattlePerf(s, `${s.id}-tour-${stageId}`, QUICK ? 2500 : 3500);
+    tour[stageId] = { fighters: [p1, p2], loadMs, fps: p.avgFps, p95: p.p95Ms, calls: p.drawCallsAvg, tris: p.trianglesMax, pixelRatio: r.pixelRatio, shadow: r.shadowMapSize };
+    check(
+      `場地巡檢「${STAGES[stageId]}」（${FIGHTERS[p1]} vs ${FIGHTERS[p2]}）：載入對戰、low DPR ≤ 1.0／陰影 512、觸控 9 鍵、FPS ≥ 30、p95 ≤ ${FRAME_P95_BUDGET_MS} ms、calls ≤ 80、三角面 ≤ 100k`,
+      snap.stageId === stageId && fighting.fighters[0] === p1 && fighting.fighters[1] === p2 && r.pixelRatio <= MOBILE_LOW_BUDGET.maxPixelRatio && r.shadowMapSize === MOBILE_LOW_BUDGET.shadowMapSize &&
+        layout.overlay && layout.buttons === 9 && p.avgFps >= 30 && p.p95Ms <= FRAME_P95_BUDGET_MS && p.drawCallsAvg <= 80 && p.trianglesMax <= 100000,
+      tour[stageId],
+    );
+    if (i % 3 === 0) await s.screenshot(`11-tour-${stageId}`);
+  }
+  perf[`${s.id}-tour`] = tour;
+  await s.tap(s.page.locator('.hud-pause-trigger'));
+  await s.waitFor((x) => x.paused, 'paused', 5000);
+  await s.tapButton('返回標題', '.ui-pause-overlay');
+  await s.waitScreen('title');
 }
 
 /**
@@ -1832,22 +2106,25 @@ async function runTouchLab(s) {
   await s.waitScreen('mode_select');
   await s.tap(s.page.locator('.ui-mode-card', { hasText: '同機雙人對戰' }));
   await s.waitScreen('character_select');
-  await s.tap(s.page.locator('.ui-roster-card', { hasText: FIGHTERS.chef }).getByRole('button', { name: 'P1', exact: true }));
-  await s.tap(s.page.locator('.ui-roster-card', { hasText: FIGHTERS.firefighter }).getByRole('button', { name: 'P2', exact: true }));
+  await s.tap(rosterCard(s, 'boxer').getByRole('button', { name: 'P1', exact: true }));
+  await s.tap(rosterCard(s, 'barista').getByRole('button', { name: 'P2', exact: true }));
+  await sleep(300);
+  await auditRosterRail(s, 'PvP 選角列（P2 精品咖啡師）', 'barista');
   await checkCtaReachable(s, 'PvP 選角', '確認雙方並選場地 →');
   await s.tapButton('確認雙方並選場地 →');
   await s.waitScreen('stage_select');
-  await s.tap(s.page.locator('.ui-stage-card', { hasText: STAGES.operating_room }));
+  await s.tap(stageCard(s, 'boxing_gym'));
   await s.tapButton('進入競技場開戰');
   await s.waitScreen('battle', 90000);
+  await checkOpeningFraming(s, 'boxing_gym');
   const ready = await s.waitFor((x) => x.phase === 'fighting', 'fighting', 20000);
-  check('同機雙人：P1 觸控啟用（P2 為鍵盤／手把）', ready.mode === 'pvp' && ready.touch.active && ready.touch.live, ready.touch);
+  check('同機雙人（職業拳擊手 vs 精品咖啡師 @ 職業拳擊擂台館）：P1 觸控啟用（P2 為鍵盤／手把）', ready.mode === 'pvp' && ready.fighters[0] === 'boxer' && ready.fighters[1] === 'barista' && ready.stageId === 'boxing_gym' && ready.touch.active && ready.touch.live, ready.touch);
   await checkBattleLayout(s);
   await scenarioStick(s);
   await scenarioButtons(s);
   await scenarioMultiTouch(s);
-  const pOp = await measureBattlePerf(s, 'landscape-operating_room', QUICK ? 3000 : 5000);
-  checkStagePerf('行動橫向（手術室）', pOp);
+  const pOp = await measureBattlePerf(s, 'landscape-boxing_gym', QUICK ? 3000 : 5000);
+  checkStagePerf('行動橫向（職業拳擊擂台館）', pOp);
   // 重置回合計時，再累積氣條驗證必殺
   await s.tap(s.page.locator('.hud-pause-trigger'));
   await s.waitFor((x) => x.paused, 'paused');
@@ -1916,8 +2193,8 @@ async function runShort(browser) {
     await checkNoOverflow(s, '超矮橫屏模式選擇', ['.ui-mode-card', '.ui-btn']);
     await s.screenshot('01b-mode');
     await scenarioCharacterSelect(s, { inspectAll: true });
-    await pickAndStart(s, 'firefighter', 'surgeon', 'warehouse');
-    await checkOpeningFraming(s, 'warehouse');
+    await pickAndStart(s, 'electrician', 'courier', 'substation');
+    await checkOpeningFraming(s, 'substation');
     await s.waitFor((x) => x.phase === 'fighting', 'fighting', 20000);
     const snap = await s.snap();
     check('超矮橫屏對戰中觸控啟用且符合 low DPR 1.0／陰影 512', snap.touch.active && snap.touch.live && snap.render.pixelRatio <= MOBILE_LOW_BUDGET.maxPixelRatio && snap.render.shadowMapSize === MOBILE_LOW_BUDGET.shadowMapSize, snap.render);
@@ -1942,11 +2219,11 @@ async function runShort(browser) {
     await checkNoOverflow(s, '超矮橫屏暫停選單', ['.ui-pause-card', '.ui-pause-actions button']);
     await checkZeroBackdropFilter(s, '超矮橫屏暫停選單');
     await s.screenshot('07-pause');
-    await checkWebglContextRecovery(s, 'warehouse');
-    await checkRotationAndToolbarAlignment(s, { width: 780, height: 320 }, { width: 320, height: 780 }, 'warehouse');
+    await checkWebglContextRecovery(s, 'substation');
+    await checkRotationAndToolbarAlignment(s, { width: 780, height: 320 }, { width: 320, height: 780 }, 'substation');
 
-    const pWh = await measureBattlePerf(s, 'short-warehouse', QUICK ? 4000 : 6000);
-    checkStagePerf('超矮橫屏（火場倉庫）', pWh);
+    const pWh = await measureBattlePerf(s, 'short-substation', QUICK ? 4000 : 6000);
+    checkStagePerf('超矮橫屏（變電所機房）', pWh);
 
     await s.tap(s.page.locator('.hud-pause-trigger'));
     await s.waitFor((x) => x.paused, 'paused', 5000);
@@ -1979,7 +2256,7 @@ async function runPortrait(browser) {
     await checkNoOverflow(s, '直向模式選擇', ['.ui-mode-card']);
     await scenarioCharacterSelect(s, { inspectAll: false });
     await s.screenshot('02-portrait-select');
-    await pickAndStart(s, 'surgeon', 'worker', 'operating_room');
+    await pickAndStart(s, 'lumberjack', 'scientist', 'lumber_mill');
     const inBattle = await s.waitFor((x) => x.paused, '直向對戰自動暫停', 20000).catch(() => null);
     check('直向進入對戰：自動暫停、觸控停用', !!inBattle && !inBattle.touch.live, inBattle && { paused: inBattle.paused, touch: inBattle.touch });
     check('直向對戰：顯示不可略過的橫屏引導（無「仍以直向繼續」）', (await s.visible(`${prompt}.is-blocking`)) && !(await s.button('仍以直向繼續').isVisible()));
@@ -2039,7 +2316,8 @@ async function runTablet(browser, id) {
     await s.waitScreen('mode_select');
     await checkNoOverflow(s, '平板模式選擇', ['.ui-mode-card']);
     await scenarioCharacterSelect(s, { inspectAll: id === 'tablet' });
-    await pickAndStart(s, 'worker', 'surgeon', id === 'tablet' ? 'construction_site' : 'warehouse');
+    if (id === 'tablet') await pickAndStart(s, 'scientist', 'boxer', 'chemistry_lab');
+    else await pickAndStart(s, 'barista', 'lumberjack', 'coffee_roastery');
     await s.waitFor((x) => x.phase === 'fighting', 'fighting', 20000);
     const snap = await s.snap();
     check('平板對戰：觸控啟用', snap.touch.active && snap.touch.live, snap.touch);
@@ -2157,6 +2435,7 @@ async function main() {
       devices: selected.map((id) => ({ id, ...DEVICES[id] })),
       webglRenderer: renderer,
       gpu,
+      budgets: { frameP95Ms: FRAME_P95_BUDGET_MS, minAvgFps: 30, maxDrawCalls: 80, maxTriangles: 100000 },
       durationSeconds: Math.round((Date.now() - t0) / 1000),
       summary: { total: checks.length, passed: checks.length - failed.length, failed: failed.length },
       checks,

@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { ATTACK_ACTION_STATES, COMBAT_BASELINE, FIGHTER_IDS } from '../../src/types/combat';
+import { ROSTER, ROSTER_ORDER } from '../../src/data/roster';
+import { STAGE_ORDER } from '../../src/data/stages';
+import {
+  ATTACK_ACTION_STATES,
+  COMBAT_BASELINE,
+  FIGHTER_IDS,
+  STATUS_EFFECT_KINDS,
+} from '../../src/types/combat';
 import {
   DEFAULT_GAMEPAD_LAYOUT,
   DEFAULT_KEYBOARD_LAYOUTS,
@@ -9,14 +16,19 @@ import {
 import {
   buildControlBindingRows,
   buildFighterMoveRows,
+  buildLoadingTips,
   formatCooldownSeconds,
   formatGamepadButton,
   formatKeyCode,
   formatKeyList,
+  formatMoveListTabLabel,
   formatRoundEndReason,
   formatRoundTimer,
+  formatTitleSubtitle,
   formatUltimateReadyLabel,
   getKeyHintForButton,
+  LOADING_TIPS,
+  STATUS_META,
   TOUCH_BUTTON_SHORT_LABELS,
 } from '../../src/ui/format';
 
@@ -119,7 +131,8 @@ describe('ui/format', () => {
     expect(formatRoundEndReason('timeout')).toContain('時間');
   });
 
-  it('builds 8 move rows with core frame data for all 4 fighters (including optional touch hint)', () => {
+  it('builds 8 move rows with core frame data for all 12 fighters (including optional touch hint)', () => {
+    expect(FIGHTER_IDS.length).toBe(12);
     for (const fighterId of FIGHTER_IDS) {
       const rows = buildFighterMoveRows(fighterId, 'solo', false);
       expect(rows.length).toBe(ATTACK_ACTION_STATES.length);
@@ -134,5 +147,46 @@ describe('ui/format', () => {
       const touchRows = buildFighterMoveRows(fighterId, 'solo', false, true);
       expect(touchRows.every((row) => row.keyHint.includes('觸控'))).toBe(true);
     }
+  });
+
+  it('defines distinct tones and labels in STATUS_META for all 6 combat status effects', () => {
+    expect(STATUS_EFFECT_KINDS.length).toBe(6);
+    const tones = new Set<string>();
+    for (const kind of STATUS_EFFECT_KINDS) {
+      const meta = STATUS_META[kind];
+      expect(meta.label.length).toBeGreaterThan(0);
+      expect(meta.short.length).toBeGreaterThan(0);
+      tones.add(meta.tone);
+    }
+    expect(tones.size).toBe(STATUS_EFFECT_KINDS.length);
+    expect(STATUS_META.chill_slow).toEqual({ label: '低溫緩速', short: '緩速', tone: 'chill' });
+    expect(STATUS_META.fortify).toEqual({ label: '防禦強化', short: '減傷', tone: 'fortify' });
+  });
+
+  it('generates data-driven title subtitle, move-list tab label, and loading tips covering all 12 fighters & 12 stages', () => {
+    const sub = formatTitleSubtitle();
+    expect(sub).toContain(`${ROSTER_ORDER.length} 位`);
+    expect(sub).toContain(`${STAGE_ORDER.length} 張`);
+    expect(sub).not.toContain('四位');
+    expect(formatTitleSubtitle(16, 14)).toContain('16 位');
+    expect(formatTitleSubtitle(16, 14)).toContain('14 張');
+
+    const tabLabel = formatMoveListTabLabel();
+    expect(tabLabel).toBe(`${ROSTER_ORDER.length} 職業出招表與機制`);
+    expect(formatMoveListTabLabel(16)).toBe('16 職業出招表與機制');
+
+    expect(LOADING_TIPS.length).toBeGreaterThanOrEqual(ROSTER_ORDER.length + 2);
+    expect(LOADING_TIPS.some((tip) => tip.includes(`${ROSTER_ORDER.length} 位`) && tip.includes(`${STAGE_ORDER.length} 張`))).toBe(true);
+    for (const fighterId of ROSTER_ORDER) {
+      const name = ROSTER[fighterId].name;
+      expect(
+        LOADING_TIPS.some((tip) => tip.includes(name)),
+        `LOADING_TIPS should include tip for ${name} (${fighterId})`,
+      ).toBe(true);
+    }
+
+    const customTips = buildLoadingTips(20, 18);
+    expect(customTips[0]).toContain('20 位');
+    expect(customTips[0]).toContain('18 張');
   });
 });

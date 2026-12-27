@@ -139,7 +139,7 @@ export function loadStageNormal(
   return loadStageTexture(source, tracker, relPath, 'linear');
 }
 
-function finalizeDataTexture(
+export function finalizeDataTexture(
   data: Uint8Array,
   width: number,
   height: number,

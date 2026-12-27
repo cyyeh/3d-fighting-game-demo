@@ -7,9 +7,17 @@ import { STAGES, STAGE_ORDER } from '../../data/stages';
 import type { InputStatus, MatchSummary, UiIntent } from '../../game/contracts';
 import { ARENA_GEOMETRY } from '../../types/stage';
 import type { FighterId, GameMode, StageId } from '../../types/combat';
-import { button, clearElement, el, setTextIfChanged } from '../dom';
-import { formatRoundEndReason } from '../format';
+import {
+  button,
+  clearElement,
+  el,
+  measureGridColumns,
+  scrollElementIntoView,
+  setTextIfChanged,
+} from '../dom';
+import { formatRoundEndReason, formatTitleSubtitle, LOADING_TIPS } from '../format';
 import type { GuideTabId } from '../modals';
+import { pickRandomStage, stepStageSelection, type GridNavDirection } from '../selectState';
 
 export interface MenuScreenContext {
   emit(intent: UiIntent): void;
@@ -33,15 +41,6 @@ export interface LoadingScreenHandle {
   setProgress(progress: number, label?: string): void;
 }
 
-const LOADING_TIPS: readonly string[] = [
-  '按住防禦鍵可擋下正面連段，但注意防禦耐久歸零會觸發破防硬直。',
-  '中華主廚的「熱油潑灑」會在地面留下灼傷緩速區，累積滿火候能強化猛火翻炒。',
-  '消防員的「消防斧重劈」命中防禦中的對手可直接破防，搭配高壓水柱控場效果極佳。',
-  '外科醫師的「腎上腺素」能提升攻速與移速，並允許輕攻擊直接取消至職業技能。',
-  '建築工人的「安全帽硬抗」附帶霸體減傷，硬吃攻擊後可立刻派生頭槌反打。',
-  '氣條集滿 100% 時施放滿氣必殺技，享有專屬高張力特寫演出與高爆發傷害。',
-];
-
 function stageGradient(stageId: StageId): string {
   const palette = STAGES[stageId].palette;
   const c0 = palette[0] ?? '#1a2233';
@@ -57,12 +56,14 @@ export function renderTitleScreen(ctx: MenuScreenContext): InputAwareScreenHandl
 
   const rosterPreview = el('div', {
     className: 'ui-title-roster-strip',
+    attrs: { role: 'list', 'aria-label': `全部 ${ROSTER_ORDER.length} 位職業角色` },
     children: ROSTER_ORDER.map((id) => {
       const f = ROSTER[id];
       const home = STAGES[f.homeStage];
       return el('div', {
         className: 'ui-title-crest',
-        attrs: { style: `--crest-accent: ${f.visual.palette.accent}` },
+        attrs: { role: 'listitem', style: `--crest-accent: ${f.visual.palette.accent}` },
+        dataset: { fighterId: id },
         children: [
           el('span', { className: 'ui-crest-role', text: f.role }),
           el('strong', { className: 'ui-crest-name', text: f.name }),
@@ -140,7 +141,7 @@ export function renderTitleScreen(ctx: MenuScreenContext): InputAwareScreenHandl
           el('h1', { className: 'ui-title-heading', text: '職業競技場 3D 格鬥' }),
           el('p', {
             className: 'ui-title-sub',
-            text: '四位現實職業專家化身格鬥家，在寫實主題場地展開 360° 自由鎖定近身攻防。',
+            text: formatTitleSubtitle(),
           }),
           primaryActions,
         ],
@@ -320,7 +321,7 @@ export function renderStageSelectScreen(
           }, { onHover: hover }),
           el('div', {
             children: [
-              el('div', { className: 'ui-kicker', text: 'SELECT ARENA' }),
+              el('div', { className: 'ui-kicker', text: `SELECT ARENA · ${STAGE_ORDER.length}` }),
               el('h2', { className: 'ui-page-title', text: '選擇對戰場地' }),
             ],
           }),
@@ -353,107 +354,74 @@ export function renderStageSelectScreen(
     ],
   });
 
-  const renderContent = (): void => {
-    clearElement(cardsContainer);
-    for (const id of STAGE_ORDER) {
-      const stage = STAGES[id];
-      const home = ROSTER[stage.homeFighter];
-      const isSelected = id === selectedId;
-      const card = button(
-        stage.name,
-        `ui-stage-card ${isSelected ? 'is-selected' : ''}`,
-        () => {
-          if (selectedId !== id) {
-            selectedId = id;
-            ctx.emit({ type: 'ui_sound', cue: 'confirm' });
-            renderContent();
-          }
-        },
-        {
-          onHover: hover,
+  const stageCardMap = new Map<StageId, HTMLButtonElement>();
+
+  const scrollSelectedCard = (instant = false): void => {
+    scrollElementIntoView(stageCardMap.get(selectedId), {
+      block: instant ? 'center' : 'nearest',
+      inline: 'nearest',
+      instant,
+    });
+  };
+
+  const renderDetail = (): void => {
+    clearElement(detailPanel);
+    const stage = STAGES[selectedId];
+    const home = ROSTER[stage.homeFighter];
+    const detailBody = el('div', {
+      className: 'ui-stage-detail-body',
+      children: [
+        el('div', {
+          className: 'ui-stage-detail-hero',
+          attrs: { style: `background: ${stageGradient(selectedId)}` },
+          children: [
+            el('span', { className: 'ui-badge', text: `代表職業：${home.name}（${home.role}）` }),
+            el('h3', { text: stage.name }),
+          ],
+        }),
+        el('p', { className: 'ui-stage-detail-desc', text: stage.description }),
+        el('div', {
+          className: 'ui-stage-specs',
           children: [
             el('div', {
-              className: `ui-stage-banner is-${id}`,
-              attrs: { style: `background: ${stageGradient(id)}` },
+              className: 'ui-spec-item',
               children: [
-                el('span', { className: 'ui-stage-home-tag', text: `主場・${home.name}` }),
-                el('div', {
-                  className: 'ui-stage-swatches',
-                  children: stage.palette.map((hex) =>
-                    el('span', { className: 'ui-swatch', attrs: { style: `background:${hex}` } }),
-                  ),
+                el('span', { className: 'ui-spec-label', text: '競技場規格' }),
+                el('span', {
+                  text: `半徑 ${ARENA_GEOMETRY.combatRadius}m 平坦圓形戰鬥區｜${stage.boundaryMarker}`,
                 }),
               ],
             }),
             el('div', {
-              className: 'ui-stage-card-body',
+              className: 'ui-spec-item',
               children: [
-                el('h3', { text: stage.name }),
-                el('p', { text: stage.description }),
+                el('span', { className: 'ui-spec-label', text: '地面材質' }),
+                el('span', { text: stage.floor }),
+              ],
+            }),
+            el('div', {
+              className: 'ui-spec-item',
+              children: [
+                el('span', { className: 'ui-spec-label', text: '光影氛圍' }),
+                el('span', { text: stage.lighting.key.description }),
               ],
             }),
           ],
-        },
-      );
-      cardsContainer.appendChild(card);
-    }
-
-    clearElement(detailPanel);
-    const stage = STAGES[selectedId];
-    const home = ROSTER[stage.homeFighter];
+        }),
+        el('div', {
+          className: 'ui-stage-chips-block',
+          children: [
+            el('div', { className: 'ui-spec-label', text: '環境動態細節' }),
+            el('div', {
+              className: 'ui-chip-list',
+              children: stage.dynamicDetails.map((d) => el('span', { className: 'ui-tag', text: d })),
+            }),
+          ],
+        }),
+      ],
+    });
     detailPanel.append(
-      el('div', {
-        className: 'ui-stage-detail-body',
-        children: [
-          el('div', {
-            className: 'ui-stage-detail-hero',
-            attrs: { style: `background: ${stageGradient(selectedId)}` },
-            children: [
-              el('span', { className: 'ui-badge', text: `代表職業：${home.name}（${home.role}）` }),
-              el('h3', { text: stage.name }),
-            ],
-          }),
-          el('p', { className: 'ui-stage-detail-desc', text: stage.description }),
-          el('div', {
-            className: 'ui-stage-specs',
-            children: [
-              el('div', {
-                className: 'ui-spec-item',
-                children: [
-                  el('span', { className: 'ui-spec-label', text: '競技場規格' }),
-                  el('span', {
-                    text: `半徑 ${ARENA_GEOMETRY.combatRadius}m 平坦圓形戰鬥區｜${stage.boundaryMarker}`,
-                  }),
-                ],
-              }),
-              el('div', {
-                className: 'ui-spec-item',
-                children: [
-                  el('span', { className: 'ui-spec-label', text: '地面材質' }),
-                  el('span', { text: stage.floor }),
-                ],
-              }),
-              el('div', {
-                className: 'ui-spec-item',
-                children: [
-                  el('span', { className: 'ui-spec-label', text: '光影氛圍' }),
-                  el('span', { text: stage.lighting.key.description }),
-                ],
-              }),
-            ],
-          }),
-          el('div', {
-            className: 'ui-stage-chips-block',
-            children: [
-              el('div', { className: 'ui-spec-label', text: '環境動態細節' }),
-              el('div', {
-                className: 'ui-chip-list',
-                children: stage.dynamicDetails.map((d) => el('span', { className: 'ui-tag', text: d })),
-              }),
-            ],
-          }),
-        ],
-      }),
+      detailBody,
       el('div', {
         className: 'ui-stage-actions',
         children: [
@@ -461,11 +429,9 @@ export function renderStageSelectScreen(
             '隨機場地',
             'ui-btn ui-btn-secondary',
             () => {
-              const others = STAGE_ORDER.filter((s) => s !== selectedId);
-              const picked = others[Math.floor(Math.random() * others.length)] ?? STAGE_ORDER[0] ?? 'kitchen';
-              selectedId = picked;
+              selectedId = pickRandomStage(selectedId, Math.random());
               ctx.emit({ type: 'ui_sound', cue: 'confirm' });
-              renderContent();
+              syncSelection(true);
             },
             { onHover: hover },
           ),
@@ -481,9 +447,69 @@ export function renderStageSelectScreen(
         ],
       }),
     );
+    detailBody.scrollTop = 0;
   };
 
-  renderContent();
+  const syncSelection = (shouldScroll: boolean, instant = false): void => {
+    for (const [id, card] of stageCardMap) {
+      const isSelected = id === selectedId;
+      card.classList.toggle('is-selected', isSelected);
+      card.setAttribute('aria-pressed', String(isSelected));
+    }
+    renderDetail();
+    if (shouldScroll) {
+      scrollSelectedCard(instant);
+    }
+  };
+
+  // 一次性建立全部 12 張場地卡，保留捲動位置並於選取／鍵盤導覽時自動捲入視區
+  for (const id of STAGE_ORDER) {
+    const stage = STAGES[id];
+    const home = ROSTER[stage.homeFighter];
+    const isSelected = id === selectedId;
+    const card = button(
+      stage.name,
+      `ui-stage-card ${isSelected ? 'is-selected' : ''}`,
+      () => {
+        if (selectedId !== id) {
+          selectedId = id;
+          ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+          syncSelection(true);
+        }
+      },
+      {
+        onHover: hover,
+        attrs: { 'aria-pressed': String(isSelected) },
+        children: [
+          el('div', {
+            className: `ui-stage-banner is-${id}`,
+            attrs: { style: `background: ${stageGradient(id)}` },
+            children: [
+              el('span', { className: 'ui-stage-home-tag', text: `主場・${home.name}` }),
+              el('div', {
+                className: 'ui-stage-swatches',
+                children: stage.palette.map((hex) =>
+                  el('span', { className: 'ui-swatch', attrs: { style: `background:${hex}` } }),
+                ),
+              }),
+            ],
+          }),
+          el('div', {
+            className: 'ui-stage-card-body',
+            children: [
+              el('h3', { text: stage.name }),
+              el('p', { text: stage.description }),
+            ],
+          }),
+        ],
+      },
+    );
+    card.dataset.stageId = id;
+    stageCardMap.set(id, card);
+    cardsContainer.appendChild(card);
+  }
+
+  renderDetail();
 
   const layout = el('div', {
     className: 'ui-stage-layout',
@@ -491,32 +517,44 @@ export function renderStageSelectScreen(
   });
   root.append(header, layout);
 
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => scrollSelectedCard(true));
+  }
+
+  const navigateStage = (direction: GridNavDirection): void => {
+    const cols = measureGridColumns(cardsContainer);
+    const next = stepStageSelection(selectedId, direction, cols);
+    if (next !== selectedId) {
+      selectedId = next;
+      ctx.emit({ type: 'ui_sound', cue: 'hover' });
+      syncSelection(true);
+    }
+  };
+
   return {
     element: root,
     handleKeyDown(event) {
-      const idx = STAGE_ORDER.indexOf(selectedId);
       if (event.code === 'ArrowRight' || event.code === 'KeyD') {
-        selectedId = STAGE_ORDER[(idx + 1) % STAGE_ORDER.length] ?? selectedId;
-        ctx.emit({ type: 'ui_sound', cue: 'hover' });
-        renderContent();
+        navigateStage('right');
         return true;
       }
       if (event.code === 'ArrowLeft' || event.code === 'KeyA') {
-        selectedId = STAGE_ORDER[(idx - 1 + STAGE_ORDER.length) % STAGE_ORDER.length] ?? selectedId;
-        ctx.emit({ type: 'ui_sound', cue: 'hover' });
-        renderContent();
+        navigateStage('left');
         return true;
       }
       if (event.code === 'ArrowDown' || event.code === 'KeyS') {
-        selectedId = STAGE_ORDER[(idx + 2) % STAGE_ORDER.length] ?? selectedId;
-        ctx.emit({ type: 'ui_sound', cue: 'hover' });
-        renderContent();
+        navigateStage('down');
         return true;
       }
       if (event.code === 'ArrowUp' || event.code === 'KeyW') {
-        selectedId = STAGE_ORDER[(idx - 2 + STAGE_ORDER.length) % STAGE_ORDER.length] ?? selectedId;
-        ctx.emit({ type: 'ui_sound', cue: 'hover' });
-        renderContent();
+        navigateStage('up');
+        return true;
+      }
+      if (event.code === 'KeyR') {
+        if (event.repeat) return true;
+        selectedId = pickRandomStage(selectedId, Math.random());
+        ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+        syncSelection(true);
         return true;
       }
       if (event.code === 'Enter' || event.code === 'Space') {

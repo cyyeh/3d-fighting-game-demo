@@ -251,7 +251,11 @@ export function createCharacterRig(fighterId: FighterId, options: RigBuildOption
   }
   const baseCastShadow = new Map(meshes.map((m) => [m, m.castShadow]));
 
+  /** propId → slot（getPropAnchorWorldPosition 每幀查詢用，免 find 閉包）。 */
+  const slotById = new Map(slots.map((s) => [s.id, s]));
   // 兩個 Set 輪替 + 一個 hidden 暫存：動作切換時不配置新集合。
+  /** getActiveProps 回傳的快取陣列（只在動作切換時改寫內容）。 */
+  const activeList: string[] = [];
   let activeProps = new Set<string>();
   let spareProps = new Set<string>();
   const hidden = new Set<string>();
@@ -260,7 +264,10 @@ export function createCharacterRig(fighterId: FighterId, options: RigBuildOption
     next.clear();
     for (const s of slots) if (action && s.activeIn?.includes(action)) next.add(s.id);
     hidden.clear();
-    for (const s of slots) if (next.has(s.id)) for (const h of s.placement?.hidesProps ?? []) hidden.add(h);
+    for (const s of slots) {
+      const hides = s.placement?.hidesProps;
+      if (hides && next.has(s.id)) for (const h of hides) hidden.add(h);
+    }
     for (const s of slots) {
       const active = !s.activeIn || next.has(s.id);
       const parent = active || !s.stowedSocket ? sockets[s.socket] : sockets[s.stowedSocket];
@@ -277,6 +284,8 @@ export function createCharacterRig(fighterId: FighterId, options: RigBuildOption
     }
     spareProps = activeProps;
     activeProps = next;
+    activeList.length = 0;
+    for (const id of activeProps) activeList.push(id);
   };
   applyProps(null);
 
@@ -367,7 +376,7 @@ export function createCharacterRig(fighterId: FighterId, options: RigBuildOption
     },
     getPropAnchorWorldPosition(propId: string, anchor: PropAnchor, target = new THREE.Vector3()): THREE.Vector3 {
       assertAlive();
-      const slot = slots.find((s) => s.id === propId);
+      const slot = slotById.get(propId);
       if (!slot) return sockets.hand_r.getWorldPosition(target);
       slot.mesh.updateWorldMatrix(true, false);
       if (anchor === 'grip') return slot.mesh.getWorldPosition(target);
@@ -417,7 +426,7 @@ export function createCharacterRig(fighterId: FighterId, options: RigBuildOption
     },
     getActiveProps(): readonly string[] {
       assertAlive();
-      return [...activeProps];
+      return activeList;
     },
     getRimChannel() {
       assertAlive();

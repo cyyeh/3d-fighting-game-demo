@@ -163,8 +163,10 @@ export function measurePelvisHeight(scene: THREE.Object3D, pelvisName = 'pelvis'
 
 /**
  * 各角色實際會取用貼圖庫 `normal` 的組別（畫質允許法線貼圖時，見 `usesNormalMaps`）：
- * - 外殼 `buildMergedSkinnedShell(textureSetId)`：chef／firefighter／worker = heavy_canvas、surgeon = cotton_fabric。
- * - 道具 `createPropMaterialPair`：金屬 = brushed_metal；複合材質（`props/index.ts`）chef = cotton_fabric、其餘 = rubber_plastic。
+ * - 外殼 `buildMergedSkinnedShell(textureSetId)`：heavy_canvas = chef／firefighter／worker／police／mechanic／electrician／barista／lumberjack；
+ *   cotton_fabric = surgeon／boxer／scientist；rubber_plastic = courier。
+ * - 道具 `createPropMaterialPair`：金屬 = brushed_metal；複合材質（`props/index.ts` 的道具套件 compositeTexture）
+ *   chef = cotton_fabric、barista = heavy_canvas、其餘 = rubber_plastic。
  * - 身體 `applyBodyMaterial`：布料混合只取 baseColor／orm，皮膚法線來自 GLB 內嵌貼圖 → 從不讀貼圖庫 `normal`。
  * - leather：只寫在 OutfitSpec 宣告裡，沒有任何材質取用其 normal。
  * `test/assets/textureLibrary.test.ts` 以真實 rig 的材質反查此表；改動外殼或道具貼圖組時測試會要求同步。
@@ -174,6 +176,14 @@ export const NORMAL_MAP_TEXTURE_SETS: Readonly<Record<FighterId, readonly Textur
   firefighter: ['heavy_canvas', PROP_METAL_TEXTURE_SET, 'rubber_plastic'],
   surgeon: ['cotton_fabric', PROP_METAL_TEXTURE_SET, 'rubber_plastic'],
   worker: ['heavy_canvas', PROP_METAL_TEXTURE_SET, 'rubber_plastic'],
+  police: ['heavy_canvas', PROP_METAL_TEXTURE_SET, 'rubber_plastic'],
+  mechanic: ['heavy_canvas', PROP_METAL_TEXTURE_SET, 'rubber_plastic'],
+  electrician: ['heavy_canvas', PROP_METAL_TEXTURE_SET, 'rubber_plastic'],
+  courier: ['rubber_plastic', PROP_METAL_TEXTURE_SET],
+  boxer: ['cotton_fabric', PROP_METAL_TEXTURE_SET, 'rubber_plastic'],
+  barista: ['heavy_canvas', PROP_METAL_TEXTURE_SET],
+  lumberjack: ['heavy_canvas', PROP_METAL_TEXTURE_SET, 'rubber_plastic'],
+  scientist: ['cotton_fabric', PROP_METAL_TEXTURE_SET, 'rubber_plastic'],
 };
 
 /** 指定角色在此畫質下需要下載 `normal` 的貼圖組（low 或未指定畫質 → 空）。 */
