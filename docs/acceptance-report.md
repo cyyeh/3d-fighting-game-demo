@@ -120,9 +120,30 @@
 
 ---
 
-### 七、GitHub Pages 重部署與線上雙端實測
+### 七、GitHub Pages 重部署與線上雙端實測（2026-12-28 已完成）
 
-- **本輪（加入主畫面版本）**：文件已更新，待品質審查者完成推送前安全／排除稽核並放行後，推送至 `cyyeh/3d-fighting-game-demo` `main` 觸發 `.github/workflows/deploy-pages.yml`，完成線上雙端 Playwright 實測（桌機＋行動多視口、`manifest.webmanifest` 與全部 `icons/*.png` HTTP 200、Android／iOS 加入主畫面動畫教學、線上 `LICENSES.md` SHA-256 一致與零錯誤）後補記 commit SHA、Actions Run 與線上實測數據。
+- **部署資訊**：
+  - 線上網址：<https://cyyeh.github.io/3d-fighting-game-demo/>（`build_type: workflow`、`https_enforced: true`、Deployment ID `8884601607`）
+  - 主版本推送 commit：`e1169e54c409f754bfce0a19c34ace650a17942a`（`e1169e5`，推送至 `cyyeh/3d-fighting-game-demo` `main`，共 34 個異動檔案，零排除目錄與憑證）
+  - GitHub Actions 工作流：`.github/workflows/deploy-pages.yml` Run **`52139336360`**（<https://github.com/cyyeh/3d-fighting-game-demo/actions/runs/52139336360>）— `build`（ID `161224336257`，48 s，含 `npm ci --include=dev`、`typecheck`、`npm test`、`npm run build`）與 `deploy`（ID `161224697364`，17 s）皆為 **`success`**。
+- **線上靜態資產與 `LICENSES.md` 一致性**：
+  - `https://cyyeh.github.io/3d-fighting-game-demo/LICENSES.md`：HTTP `200`，**44,743 bytes**，SHA-256 `622629b5a2decdf77169f2eb8c8256dbb90783444fd2f379b62c67e1a2ed1f66`（與本機 `LICENSES.md`、`public/LICENSES.md`、`dist/LICENSES.md` 逐位元組一致）。
+  - `https://cyyeh.github.io/3d-fighting-game-demo/manifest.webmanifest`：HTTP `200`（`application/manifest+json; charset=utf-8`，903 bytes），`display: "standalone"`、`orientation: "landscape"`、`id`/`start_url`/`scope: "./"`，含 4 個 `./icons/*.png` 條目。
+  - 全部 5 張 `icons/*.png`：HTTP `200`、`image/png` 且與本機 `public/icons/*.png` 逐位元組一致（`icon-180.png` 13,476 B、`icon-192.png` 15,634 B、`icon-512.png` 48,918 B、`icon-maskable-192.png` 13,951 B、`icon-maskable-512.png` 43,906 B，合計 `135,885 bytes`）。
+- **Playwright 線上雙端多視口實測（`33/33` 全數通過，25 s，產物 `e2e/artifacts/live-report.json`）**：
+
+| 引擎與視口／情境 | Manifest 與加入主畫面檢核 | 遊戲載入／操作與零錯誤檢核 |
+| --- | --- | --- |
+| **Chromium 桌機 `1366×768`** | `manifestLink="linked"`、`Page.getAppManifest` 零錯誤、標題提示隱藏；常駐分頁預設 iOS 3 步驟→切換 Android 零水平溢位 | 獨立 `three-*.js` chunk 載入；12 職業 × 12 場地完整進入對戰、鍵盤移動 **2.5 m**、零觸控覆層 |
+| **Chromium iPhone 橫向 `844×390`** | `manifestLink="linked"`、`os=ios, guide=ios_safari`、標題提示顯示、零 `backdrop-filter`；iOS 3 步驟（`ios-step-1-bottom` 起）→切換 Android 零水平溢位 | 行動 `low` 畫質（DPR `1.0`、陰影 `512`）、開局 P2 胸口 `x=586.9 < 654`（不遮擋）、觸控搖桿＋9 鍵與 CDP 位移 **2.67 m** |
+| **Chromium iPhone 超矮橫屏 `780×320`** | 標題提示開啟教學預設 iOS 3 步驟→切換 Android 零水平溢位 | 零錯誤 |
+| **Chromium iPhone 直向 `390×844`** | R3 標題零溢位（`sw=362, cw=362, docW=390`）；教學彈窗 iOS 3 步驟→切換 Android 零水平溢位 | 零錯誤 |
+| **Chromium iPadOS 桌面版 UA `1180×820`** | `Macintosh`＋5 觸控點辨識 `os=ios, formFactor=tablet, guide=ios_safari`、`manifestLink="linked"`；預設 `ios-step-1-top`→切換 Android 零水平溢位 | 零錯誤 |
+| **Chromium Android 手機 `844×390` 與平板 `1024×768`** | 均辨識 `os=android, guide=android_menu`、`manifestLink="linked"`；預設 Android 3 步驟（`android-step-1-menu` 起）→切換 iOS 零水平溢位 | 零錯誤 |
+| **Chromium iPhone standalone `844×390`** | `navigator.standalone=true` 標題提示自動隱藏（`titleHint=false`）；操作教學常駐分頁仍可重看 iOS／Android 教學 | 零錯誤（Chromium 合計 100 次請求） |
+| **WebKit 27.2 iPhone 橫向 `844×390`** | `manifestLink="linked"`、瀏覽器自動抓取 `manifest.webmanifest` 回傳 HTTP `200`、iOS 標題提示顯示、iOS 3 步驟→切換 Android 零水平溢位 | 零錯誤（WebKit 合計 6 次請求） |
+
+- **線上全程零錯誤與邊界說明**：Chromium（100 次請求）與 WebKit（6 次請求）皆達成**零 Console error、零 `pageerror`、零失敗請求、零 404／HTTP ≥ 400、零 429、零外部網域請求、零 Worker／Service Worker**。上述線上實測仍以 Playwright 無頭 Chromium 與 WebKit 27.2（WPE headless）完成，**實體 iOS／Android 裝置維持未實測**（原生系統「分享 → 加入主畫面」流程、`beforeinstallprompt` 對話框、桌面圖示建立與實機 standalone 表現均未於實體機驗證）。
 
 ---
 
