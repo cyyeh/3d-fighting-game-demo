@@ -152,9 +152,25 @@ Chromium 全 18 組量測皆達 **60.0 FPS**、p95 **16.7–16.8 ms**、`> 33 ms
 
 ---
 
-### 七、GitHub Pages 線上重部署與雙端實測（待品質審查者放行後補填）
+### 七、GitHub Pages 線上重部署與雙端實測（2026-12-27 已完成）
 
-- **狀態**：待品質審查者複核放行後，推送至 `cyyeh/3d-fighting-game-demo` `main` 分支，監控 `.github/workflows/deploy-pages.yml`（build + deploy）綠燈，並對 `https://cyyeh.github.io/3d-fighting-game-demo/` 執行 Playwright 桌機（`1366×768`）與行動（`844×390`、`780×320`、`390×844`）實測後，於本節回填 commit SHA、Actions run ID、4 視口實測表與線上 `LICENSES.md` SHA-256 比對結果。
+- **部署資訊**：
+  - 線上網址：<https://cyyeh.github.io/3d-fighting-game-demo/>（`build_type: workflow`、`https_enforced: true`）
+  - 12×12 主版本推送 commit：`3806ed56416654e9d64535412e497d1f870e433d`（`3806ed5`，推送至 `cyyeh/3d-fighting-game-demo` `main`）
+  - GitHub Actions 工作流：`.github/workflows/deploy-pages.yml` Run **`52119163657`**（<https://github.com/cyyeh/3d-fighting-game-demo/actions/runs/52119163657>）— `build`（ID `161159783419`，40 s，含 `npm ci --include=dev`、`typecheck`、`npm test`、`npm run build`）與 `deploy`（ID `161160093614`，8 s）皆為 **`success`**。
+- **線上 `LICENSES.md` 一致性**：
+  - URL：`https://cyyeh.github.io/3d-fighting-game-demo/LICENSES.md`（HTTP `200`，`content-type: text/markdown; charset=utf-8`，42,542 bytes）
+  - 線上 SHA-256：`ee4b0ef33bd4cc093a40c0abc8101676dd8de320527e0b8906e08b4e32908036`（與本機 `LICENSES.md`、`public/LICENSES.md`、`dist/LICENSES.md` 逐位元組一致）
+- **Playwright 線上 4 視口雙端實測（`35/35` 全數通過，34 s）**：
+
+| 視口 | 實測新職業與新場地 | 3D 展示台實算繪 | 操作與開局驗證 | 資源與零錯誤檢核 |
+| --- | --- | --- | --- | --- |
+| **桌機 `1366×768`** | 鎮暴警員 vs 汽修技師 @ 深夜捷運月台（`subway_station`，開戰載入 2,889 ms） | `810×533`（calls 13、tris 31,968）；12 職業卡、12 場地卡 | 鍵盤移動 **1.82 m**＋出招有效；預設零觸控覆層 | 實際載入獨立 `three-D8HfcLHq.js`；48 次請求，零 Console error／`pageerror`／404／429／外部請求 |
+| **行動橫向 `844×390`** | 高壓電工 vs 城市外送員 @ 變電所機房（`substation`，開戰載入 2,303 ms） | `372×246`（calls 9、tris 29,450）；12 職業卡、12 場地卡 | `low` 畫質（DPR `1.0`、陰影 `512`）；搖桿＋9 鍵顯示、開局 P2 胸口 `x=586.9 < 654`（不遮擋）；CDP 觸控搖桿移動 **2.65 m** | 零 `backdrop-filter`、零 normal 貼圖；42 次請求，零 Console error／`pageerror`／404／429／外部請求 |
+| **行動超矮橫屏 `780×320`** | 職業拳擊手 vs 精品咖啡師 @ 熱鬧夜市巷口（`night_market`，開戰載入 2,619 ms） | `362×203`（calls 9、tris 29,450）；12 職業卡、12 場地卡 | `low` 畫質（DPR `1.0`、陰影 `512`）；搖桿＋9 鍵顯示、開局 P2 胸口 `x=531.4 < 608`（不遮擋）；CDP 觸控搖桿移動 **3.23 m** | 零 `backdrop-filter`、零 normal 貼圖；41 次請求，零 Console error／`pageerror`／404／429／外部請求 |
+| **行動直向 `390×844`** | 伐木工 vs 化學研究員 @ 現代化學實驗室（`chemistry_lab`，開戰載入 775 ms） | `370×321`（calls 9、tris 29,450）；橫屏引導顯示並可略過 | 直向開戰自動暫停並阻擋觸控；模擬旋轉至橫向 `844×390` 點「繼續對戰」後，CDP 觸控搖桿移動 **2.66 m** | 零 normal 貼圖；38 次請求，零 Console error／`pageerror`／404／429／外部請求 |
+
+- **線上實測邊界說明**：上述線上實測以 Playwright 無頭 Chromium（ANGLE / NVIDIA GB10）與 CDP 觸控完成，**未於實體 iOS 裝置實測**；真實 iOS Safari／Chrome 網址列動態伸縮、硬體多點觸控與實體喇叭 Web Audio 解鎖仍不在自動化覆蓋範圍內。
 
 ---
 
