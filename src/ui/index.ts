@@ -15,6 +15,7 @@ import type {
   GameUi,
   HudModel,
   InputStatus,
+  InstallUiState,
   NormalizedRect,
   RenderNotice,
   ScreenModel,
@@ -24,6 +25,7 @@ import type {
 } from '../game/contracts';
 import type { FighterId } from '../types/combat';
 import { button, clearElement, el } from './dom';
+import { INITIAL_INSTALL_UI_STATE } from './installGuideModel';
 import { createModalController, type GuideTabId } from './modals';
 import { renderBattleHud, type BattleHudHandle } from './screens/battleHud';
 import { renderCharacterSelectScreen, type CharacterSelectHandle } from './screens/characterSelect';
@@ -36,6 +38,7 @@ import {
   type InputAwareScreenHandle,
   type LoadingScreenHandle,
   type StageSelectHandle,
+  type TitleScreenHandle,
 } from './screens/menuScreens';
 import { createPortraitPrompt } from './screens/portraitPrompt';
 import { createTouchControlsOverlay } from './screens/touchControls';
@@ -94,9 +97,11 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
 
   let settings: GameSettings = { ...INITIAL_SETTINGS };
   let inputStatus: InputStatus = INITIAL_INPUT_STATUS;
+  let installState: InstallUiState = INITIAL_INSTALL_UI_STATE;
   let knownGamepadCount = 0;
   let currentScreen: ScreenModel | null = null;
   let inputAwareHandle: InputAwareScreenHandle | null = null;
+  let titleHandle: TitleScreenHandle | null = null;
   let battleHandle: BattleHudHandle | null = null;
   let selectHandle: CharacterSelectHandle | null = null;
   let stageHandle: StageSelectHandle | null = null;
@@ -137,6 +142,7 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
     getInputStatus: () => inputStatus,
     getHighlightedFighters,
     isTouchActive: () => touchBinding?.active === true,
+    getInstallState: () => installState,
   });
 
   const touchOverlay = createTouchControlsOverlay();
@@ -358,6 +364,7 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
     openSettings: () => modals.openSettings(),
     openGuide: (tab?: GuideTabId, fighter?: FighterId) => modals.openGuide(tab, fighter),
     getInputStatus: () => inputStatus,
+    getInstallState: () => installState,
     onLayoutChange: () => scheduleShowroomMeasure(),
   };
 
@@ -365,6 +372,7 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
     detachShowroomObserver();
     clearElement(screenLayer);
     inputAwareHandle = null;
+    titleHandle = null;
     battleHandle = null;
     selectHandle = null;
     stageHandle = null;
@@ -375,8 +383,9 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
 
     switch (screen.id) {
       case 'title':
-        inputAwareHandle = renderTitleScreen(menuCtx);
-        screenLayer.appendChild(inputAwareHandle.element);
+        titleHandle = renderTitleScreen(menuCtx);
+        inputAwareHandle = titleHandle;
+        screenLayer.appendChild(titleHandle.element);
         break;
       case 'mode_select':
         inputAwareHandle = renderModeSelectScreen(menuCtx);
@@ -508,6 +517,14 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
       if (disposed) return;
       applyOrientationAndViewport(!box.landscape, true);
     },
+    setInstallState(next: InstallUiState) {
+      if (disposed) return;
+      installState = next;
+      if (currentScreen?.id === 'title') {
+        titleHandle?.syncInstallState(next);
+      }
+      modals.syncInstallState(next);
+    },
     showError(message: string) {
       if (disposed) return;
       modals.close();
@@ -546,8 +563,10 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
         clearTimeout(renderNoticeTimer);
         renderNoticeTimer = null;
       }
+      modals.close();
       touchOverlay.dispose();
       inputAwareHandle = null;
+      titleHandle = null;
       battleHandle = null;
       selectHandle = null;
       stageHandle = null;
@@ -616,3 +635,21 @@ export {
   ZOOM_GUARD_GESTURE_EVENTS,
   ZOOM_GUARD_TOUCH_EVENTS,
 } from './zoomGuard';
+export {
+  createInstallGuideState,
+  formatInAppBrowserName,
+  getInstallGuidePlatformContent,
+  INITIAL_INSTALL_ENVIRONMENT,
+  INITIAL_INSTALL_UI_STATE,
+  INSTALL_GUIDE_AUTO_ADVANCE_MS,
+  INSTALL_GUIDE_STEP_COUNT,
+  isGuideVariantInApp,
+  normalizeStepIndex,
+  resolveTitleInstallBannerCopy,
+  selectInstallGuidePlatform,
+  setInstallGuideStep,
+  shouldShowTitleInstallHint,
+  stepInstallGuide,
+  syncInstallGuidePlatform,
+  toggleInstallGuidePlaying,
+} from './installGuideModel';

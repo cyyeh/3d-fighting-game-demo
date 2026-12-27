@@ -18,8 +18,9 @@
 - **完整三戰兩勝（BO3）對戰閉環**：標題（12 職業徽章展示）與系統設定 → 模式選擇（PvE 基礎 AI／PvE 進階 AI／Local PvP）→ 12 職業 3D 展示台即時預覽與試演招式（含鏡像對戰異色塗裝、桌機 6×2 選角列與行動單排橫滑選角列）→ 12 張寫實主題場地網格選擇（桌機 3 欄／行動 2 欄）→ BO3 回合對戰、KO 慢動作（0.3×）結算 → 再戰一場／重新選角／更換場地／返回標題。
 - **PvE AI 與 Local PvP 同機雙人**：支援基礎／進階 PvE AI（涵蓋全部 12 職業距離控管、格擋、閃避、職業技與資源意識），以及 Local PvP 單鍵盤雙人左右分區與瀏覽器標準 Gamepad API；主選單、選角與暫停選單皆可隨時檢視內建操作教學（涵蓋鍵盤、手把與行動觸控）與 12 職業完整出招表。
 - **行動裝置（手機／平板）多點觸控、防縮放與介面適配**：提供橫向多點觸控 360° 虛擬類比搖桿與 9 個戰鬥按鍵（獨立 `pointerId` 多指追蹤與中斷防卡鍵）、直向橫屏引導、`viewport-fit=cover` 安全區留白、防雙指捏合／雙擊縮放（`zoomGuard`＋`visualViewport` 同步與旋轉復原對齊）、超矮橫屏（`780×320`，模擬 iOS Chrome／Safari 網址列與工具列高度）緊湊版面與開局觸控安全構圖（右側對手不被 9 鍵遮擋）、行動版 3D 選角展示台與依 snap 點捲動對齊之 12 職業單排橫滑列、12 場地響應式網格與不透明固定操作列、精簡實戰 HUD、行動預設低負載 3D 畫質（DPR 上限 `1.0`、陰影貼圖 `512`），以及 iOS Safari Web Audio 解鎖與 WebGL context 遺失／恢復後場地環境貼圖重建及舊世代 GL handle 防護。
+- **手機／平板加入主畫面原生 App 體驗與 Android／iOS 動畫教學**：內建完整 Web App meta、相對路徑 [`public/manifest.webmanifest`](public/manifest.webmanifest)（`display: "standalone"`、`orientation: "landscape"`）與 [`public/icons/`](public/icons/) 5 張離線原創 PNG 圖示（不引入 Service Worker，執行期依文件 CSP 動態連結 manifest 以相容網頁預覽 CSP）；自動偵測作業系統、瀏覽器（含 iPadOS 桌面版 UA、非 Safari 瀏覽器與 LINE／Facebook 等站內瀏覽器）與 standalone 獨立啟動狀態，提供標題頁非阻塞可關閉入口、操作教學彈窗常駐分頁與 Android／iOS 個別 3 步驟純 CSS＋SVG 動畫教學（支援 `prefers-reduced-motion: reduce`）。
 - **跨模組行動與筆電效能最佳化**：場地遮擋物採 8 扇區常態不透明＋按需透明與開戰前全場景／透明變體 shader 預熱（消除對戰途中編譯卡頓與常駐 overdraw）及包圍球／包圍盒粗篩；移除每幀全場景 `updateMatrixWorld(true)`；行動 `low` 畫質封頂 DPR `1.0`、停載 normal 貼圖並精簡次要動態光與粒子；行動端停用疊在 WebGL 上方的 `backdrop-filter`；HUD／觸控 DOM 變更快取與角色骨架熱路徑零配置；Vite 拆出獨立 `three` chunk 改善快取與主套件載入。
-- **完全離線與合法 CC0／開源授權**：所有 3D 人形 GLB 骨架、動畫庫與 1K PBR 貼圖皆採 CC0 1.0 並離線打包於 `public/assets/`（62 檔，12×12 擴充零新增第三方二進位素材，全面複用既有骨架、動畫與 1K PBR 貼圖），GLB 皆為未壓縮標準 glTF、執行期不需 WebAssembly 解碼器（相容網頁預覽 Content-Security-Policy），詳見 [`LICENSES.md`](LICENSES.md)。
+- **完全離線與合法 CC0／開源授權**：所有 3D 人形 GLB 骨架、動畫庫與 1K PBR 貼圖皆採 CC0 1.0 並離線打包於 `public/assets/`（62 檔，12×12 擴充零新增第三方二進位素材），另於 `public/icons/` 附 5 張離線程序化生成之原創 Web App 圖示（條目 `INT-WEBAPP`）；GLB 皆為未壓縮標準 glTF、執行期不需 WebAssembly 解碼器且零 Service Worker（相容網頁預覽 Content-Security-Policy），詳見 [`LICENSES.md`](LICENSES.md)。
 
 ### 12 位職業角色與 12 張寫實主題場地
 
@@ -124,7 +125,25 @@ Fork 後要自行部署：到儲存庫 **Settings → Pages**，把 **Source** �
     - **開啟**：於對戰中一律顯示左側虛擬搖桿與右側 9 鍵。
     - **關閉**：隱藏觸控覆層，僅使用鍵盤或遊戲手把。
   - 行動裝置在未儲存自訂畫質前預設啟用「**低**」畫質（DPR 上限 `1.0`、陰影貼圖 `512`、關閉 MSAA、不下載 normal 貼圖並停用行動端 `backdrop-filter`），並可隨時於「系統設定」調整（下一場戰鬥載入時生效）。
-  - 內建「**操作教學與出招表**」亦提供「**行動觸控操作**」分頁可隨時查閱。
+  - 內建「**操作教學與出招表**」亦提供「**行動觸控操作**」與「**加入主畫面**」常駐分頁可隨時查閱。
+
+### 手機／平板加入主畫面原生 App 體驗與 Android／iOS 動畫教學
+
+在手機與平板以瀏覽器開啟 <https://cyyeh.github.io/3d-fighting-game-demo/> 時，可將本遊戲加入裝置主畫面，之後直接點選桌面圖示以**獨立全螢幕（`display: "standalone"`、橫向優先）**啟動，隱藏瀏覽器網址列與底部工具列，獲得更接近原生 App 的 3D 對戰視野：
+
+- **Web App 設定與離線原創圖示**：
+  - `index.html` 內建完整 Web App meta（`theme-color`、`application-name`、`mobile-web-app-capable`、`apple-mobile-web-app-capable`、`apple-mobile-web-app-status-bar-style="black-translucent"`、`apple-mobile-web-app-title` 與 `180×180` `apple-touch-icon`）。
+  - [`public/manifest.webmanifest`](public/manifest.webmanifest) 採相對路徑（`id`/`start_url`/`scope: "./"`，直接相容 GitHub Pages 子路徑）並設定 `display: "standalone"`、`orientation: "landscape"`，搭配 [`public/icons/`](public/icons/) 5 張離線程序化生成之原創 PNG 圖示（`icon-180.png`、`icon-192.png`、`icon-512.png`、`icon-maskable-192.png`、`icon-maskable-512.png`，授權條目 `INT-WEBAPP`）。
+  - **零 Service Worker 與預覽 CSP 相容**：不註冊任何 Worker／Service Worker；`src/game/install.ts` 於載入時以同源 `HEAD` 讀取文件回應 CSP，在 GitHub Pages 等允許環境動態將 `<template id="app-manifest-link">` 插入 `<head>`，在限制 `default-src 'none'` 且無 `manifest-src` 的網頁預覽環境則自動略過以確保零 CSP 違規。
+- **智慧偵測、非阻塞入口與常駐教學**：
+  - 自動識別 **iOS**（含 **iPadOS 桌面版 `Macintosh` UA 搭配多點觸控**、非 Safari 瀏覽器如 iOS Chrome／Firefox／Edge）與 **Android**（手機／平板 Chrome、Edge 等），並可辨識 **LINE／Facebook／Instagram／WeChat／TikTok** 等站內瀏覽器，引導先切回系統瀏覽器（Safari／Chrome）再加入主畫面。
+  - 標題頁於行動瀏覽器顯示**非阻塞可關閉入口**（點擊關閉即寫入 `localStorage` 持久化，不干擾對戰畫面與直向橫屏引導）；桌機瀏覽器與已從主畫面開啟（`display-mode: standalone` 或 `navigator.standalone === true`）時自動隱藏標題提醒。
+  - 無論任何裝置或已安裝後，皆可於「**操作教學與出招表 → 加入主畫面**」常駐分頁隨時重看並手動切換檢視 **iOS** 與 **Android** 兩套純 CSS＋SVG 3 步驟動畫教學（系統開啟 `prefers-reduced-motion: reduce` 時自動暫停循環並停用動畫）。
+
+| 平台 | 自動偵測與快速入口 | 3 步驟動畫教學流程 |
+| --- | --- | --- |
+| **Android（手機／平板）** | 若瀏覽器觸發 `beforeinstallprompt`，標題頁與教學內直接提供「**一鍵安裝**」按鈕；站內瀏覽器則提示先點選單「在瀏覽器開啟（Chrome）」。 | **1.** 點擊瀏覽器右上角 `⋮` 選單 → **2.** 點選「**安裝應用程式**」或「**加到主畫面**」→ **3.** 確認「**安裝**」／「**新增**」，自桌面圖示以橫向獨立視窗啟動。 |
+| **iOS／iPadOS（iPhone／iPad）** | 自動區分 iPhone（底部工具列）與 iPad（右上網址列旁）分享鍵位置；非 Safari 瀏覽器提示網址列分享鈕或改用 Safari；站內瀏覽器提示先點右上「⋯」→「在 Safari 開啟」。 | **1.** 點擊 Safari「**分享**」圖示（方框＋向上箭頭）→ **2.** 上滑分享面板點選「**加入主畫面**」→ **3.** 點選右上角「**新增**」，自桌面圖示以獨立全螢幕啟動。 |
 
 ### 鍵盤與手把按鍵對照表
 
@@ -157,13 +176,13 @@ Fork 後要自行部署：到儲存庫 **Settings → Pages**，把 **Source** �
 | 指令 | 說明 |
 | --- | --- |
 | `npm run typecheck` | 執行 TypeScript 嚴格型別檢查（`tsc --noEmit -p tsconfig.json`） |
-| `npm test` | 執行全套 Vitest 單元與回歸測試（`vitest run`，涵蓋 12×12 契約、96 招核心戰鬥與機制、12 職業 PvE AI、輸入、12 職業角色資產與動畫、12 張場地與資源釋放、渲染鏡頭與 shader 預熱、VFX、音效、UI 與授權檢核） |
+| `npm test` | 執行全套 Vitest 單元與回歸測試（`vitest run`，涵蓋 12×12 契約、96 招核心戰鬥與機制、12 職業 PvE AI、輸入、12 職業角色資產與動畫、12 張場地與資源釋放、渲染鏡頭與 shader 預熱、VFX、音效、UI、加入主畫面偵測／CSP 連結／動畫教學狀態機與授權檢核） |
 | `npm run test:watch` | 以監視模式執行 Vitest |
 | `npm run build` | 型別檢查並輸出正式離線建置產物至 `dist/` |
 | `npm run e2e:quick` | 對 `dist/` 執行桌機 Playwright 無頭 Chromium 快速端對端冒煙驗收（需先執行 `npm run build`） |
-| `npm run e2e` | 對 `dist/` 執行桌機完整端對端瀏覽器驗收（`e2e/acceptance.mjs`，`1366×768`）：檢核 `dist/assets/three-*.js` 獨立 chunk 與實際載入、標題 12 職業徽章展示不溢位、全部 12 職業 3D 展示台預覽／招式試演／鏡像異色塗裝、全部 12 張場地卡片詳情與逐一切換開戰實測、新增職業 PvE 基礎／進階與 Local PvP BO3＋KO 慢動作（0.3×）＋結算、12 職業出招表與對戰標記、雙人分區鍵盤與虛擬手把、預設零觸控覆層、12 場地 60 FPS 與 CPU 4× 降速、涵蓋全部 12 職業與 12 場地的 24 場重複開戰 GPU 零洩漏迴圈（textures／buffers／geometries 成長皆 0），以及預覽 CSP 與代理 12 併發 429 模擬，產出 `e2e/artifacts/report.json` 與截圖 |
+| `npm run e2e` | 對 `dist/` 執行桌機完整端對端瀏覽器驗收（`e2e/acceptance.mjs`，`1366×768`）：檢核 `dist/assets/three-*.js` 獨立 chunk 與實際載入、零 Worker／Service Worker、Web App meta／`manifest.webmanifest`／5 張 `icons/*.png` HTTP 200、預覽 CSP（同源 HTML／HEAD）與 GitHub Pages 無 CSP 雙情境 manifest 連結行為、常駐「加入主畫面」分頁與 R2／`reduced-motion`、標題 12 職業徽章展示不溢位、全部 12 職業 3D 展示台預覽／招式試演／鏡像異色塗裝、全部 12 張場地卡片詳情與逐一切換開戰實測、新增職業 PvE 基礎／進階與 Local PvP BO3＋KO 慢動作（0.3×）＋結算、12 職業出招表與對戰標記、雙人分區鍵盤與虛擬手把、預設零觸控覆層、12 場地 60 FPS 與 CPU 4× 降速、涵蓋全部 12 職業與 12 場地的 24 場重複開戰 GPU 零洩漏迴圈（textures／buffers／geometries 成長皆 0），以及代理 12 併發 429 模擬，產出 `e2e/artifacts/report.json` 與截圖 |
 | `npm run e2e:mobile:quick` | 對 `dist/` 執行行動裝置快速端對端驗收（略過完整 BO3 對戰，需先執行 `npm run build`） |
-| `npm run e2e:mobile` | 對 `dist/` 執行完整行動裝置端對端驗收（`e2e/mobile.mjs`）：以 CDP 真實多點觸控驗證 iPhone 13 橫向 `844×390`（含新職業／新場地 BO3 完整對戰、12 張場地巡檢與結算 D2 回歸）、超矮橫屏 `780×320`、iPhone 直向 `390×844`、iPad Air `1180×820` 與 Android 平板 `1024×768`；涵蓋 12 職業橫滑／雙排選角列不遮擋 3D 展示台、12 場地網格與底部不透明操作列不裁切不透字、開局 12 張場地右側對手不被 9 鍵遮擋、多點觸控與防卡鍵、防捏合／雙擊縮放、旋轉與網址列伸縮對齊、行動 `low` 預算（DPR `1.0`／陰影 `512`／零 normal 貼圖／零 `backdrop-filter`）、WebGL context 恢復零 `INVALID_OPERATION` 與預覽 CSP／429 模擬；另支援 `--engine=webkit` 選配引擎全量執行（限 WPE headless，未涵蓋實體 iOS Safari 硬體觸控與原生捏合），產出 `e2e/artifacts/mobile/report.json` 與截圖 |
+| `npm run e2e:mobile` | 對 `dist/` 執行完整行動裝置端對端驗收（`e2e/mobile.mjs`）：以 CDP 真實多點觸控驗證 iPhone 13 橫向 `844×390`（含新職業／新場地 BO3 完整對戰、12 張場地巡檢與結算 D2 回歸）、超矮橫屏 `780×320`、iPhone 直向 `390×844`、iPad Air `1180×820` 與 Android 平板 `1024×768`，並附 12 組加入主畫面情境矩陣（iPadOS 桌面版 UA Safari／Chrome、Mac Safari、Android Chrome 含 `beforeinstallprompt` 一鍵安裝、LINE／Facebook 站內瀏覽器、iOS／Android standalone 隱藏與常駐重看、關閉提示持久化、直向 `reduced-motion` 與 GitHub Pages 無 CSP 情境）；涵蓋 R1 同源 HTML／HEAD 預覽 CSP、R2 圓點不遮字（9 場景）、R3 `390×844` 標題零溢位、12 職業橫滑／雙排選角列不遮擋 3D 展示台、12 場地網格與底部不透明操作列不裁切不透字、開局 12 張場地右側對手不被 9 鍵遮擋、多點觸控與防卡鍵、防捏合／雙擊縮放、旋轉與網址列伸縮對齊、行動 `low` 預算（DPR `1.0`／陰影 `512`／零 normal 貼圖／零 `backdrop-filter`）、WebGL context 恢復零 `INVALID_OPERATION` 與代理 429 模擬；另支援 `--engine=webkit` 選配引擎全量執行（限 WPE headless，未涵蓋實體 iOS／Android 裝置硬體實測），產出 `e2e/artifacts/mobile/report.json` 與截圖 |
 | `npm run e2e:all` | 依序執行桌機完整驗收（`npm run e2e`）與行動裝置完整驗收（`npm run e2e:mobile`） |
 
 ### E2E 進階參數與環境變數
@@ -172,9 +191,10 @@ Fork 後要自行部署：到儲存庫 **Settings → Pages**，把 **Source** �
 # 完整建置並執行桌機與行動端對端驗收
 npm run build && npm run e2e:all
 
-# 僅執行行動裝置完整驗收，或只跑指定裝置（landscape / short / portrait / tablet / tablet-android）
+# 僅執行行動裝置完整驗收，或只跑指定裝置／加入主畫面矩陣（landscape / short / portrait / tablet / tablet-android / install）
 npm run e2e:mobile
 npm run e2e:mobile -- --only=landscape,short,portrait
+npm run e2e:mobile -- --only=install
 
 # 以選配 WebKit 引擎執行行動裝置全量端對端驗收（主機需安裝 WebKit 系統依賴）
 npm run e2e:mobile -- --engine=webkit
@@ -199,9 +219,11 @@ E2E_MOBILE_PORT=4321 npm run e2e:mobile:quick
 
 ```text
 ├── .github/workflows/        # GitHub Pages 自動建置與部署（deploy-pages.yml）
-├── index.html                # 純前端進入點（#stage-host + #ui-host）
+├── index.html                # 純前端進入點（Web App meta、#stage-host + #ui-host、template#app-manifest-link）
 ├── public/
 │   ├── LICENSES.md           # 授權總表逐字副本（建置後輸出為 dist/LICENSES.md）
+│   ├── manifest.webmanifest  # Web App Manifest（standalone、landscape、相對路徑 ./）
+│   ├── icons/                # 離線程序化原創 PNG 圖示（180／192／512／maskable 192／512，INT-WEBAPP）
 │   └── assets/
 │       ├── characters/       # CC0 人形 GLB、動畫庫與 1K PBR 貼圖（12 職業共用，18 檔）
 │       └── stages/           # 12 張場地共用 CC0 1K PBR 貼圖（44 檔）
@@ -216,12 +238,14 @@ E2E_MOBILE_PORT=4321 npm run e2e:mobile:quick
 │   ├── render/               # 單一 WebGLRenderer、行動畫質表、動態鎖定鏡頭、shader 預熱、展示台與 context 防護
 │   ├── vfx/                  # 12 職業物件池粒子、區域、投射物與狀態光環特效
 │   ├── audio/                # Web Audio 12 職業主題音色、12 場地環境底噪與 iOS Safari 解鎖
-│   ├── ui/ & styles/         # 12×12 響應式選單、BO3 實戰 HUD、行動觸控覆層／直向引導、12 職業出招表與系統設定
-│   └── game/                 # 狀態機、裝置偵測、BattleSession 生命週期與 60 Hz 迴圈
+│   ├── ui/ & styles/         # 12×12 響應式選單、BO3 實戰 HUD、行動觸控覆層／直向引導、Android／iOS 加入主畫面動畫教學、12 職業出招表與系統設定
+│   └── game/                 # 狀態機、裝置與加入主畫面 OS／瀏覽器／standalone 偵測、CSP 動態 manifest 連結、BattleSession 與 60 Hz 迴圈
+├── scripts/                  # 離線原創圖示產生器（generate-icons.mjs）與預覽 CSP 探測腳本（probe-webapp-csp.mjs）
 ├── test/                     # Vitest 單元與回歸測試
 ├── e2e/
 │   ├── acceptance.mjs        # Playwright 12×12 桌機端對端瀏覽器驗收腳本
-│   └── mobile.mjs            # Playwright 12×12 行動／平板多點觸控端對端驗收腳本
+│   ├── mobile.mjs            # Playwright 12×12 行動／平板多點觸控與加入主畫面端對端驗收腳本
+│   └── installAudit.mjs      # 桌機／行動共用之 R1 預覽 CSP、manifest／圖示與加入主畫面動畫教學檢核模組
 ├── licenses/                 # 角色與場地分項授權清單
 ├── docs/                     # 架構基準（architecture.md）、12×12 擴充規格（expansion-12-spec.md）、行動藍圖（mobile-plan.md）與驗收報告（acceptance-report.md）
 └── LICENSES.md               # 全專案第三方素材與程式庫授權總表
@@ -250,9 +274,11 @@ E2E_MOBILE_PORT=4321 npm run e2e:mobile:quick
 | 12（平行） | 新增 8 職業 3D 角色資產與動畫擴充 | 複用 CC0 UBC/UAL 骨架與 1K PBR 貼圖，新增 8 職業蒙皮外殼、程序化寫實道具（12 職業合計 42 件）、主副配色、64 招 keyframe 片段與授權紀錄 |
 | 12（平行） | 新增 8 張寫實 3D 主題場地建置 | 複用既有 13 組 CC0 1K PBR 貼圖與程序化 DataTexture，新增 8 張寫實主題場地（全 12 張）、8 扇區按需遮擋與 `low` 畫質效能規範 |
 | 13 | 12 職業場地 VFX、音效與選單 UI 整合升級 | 12 職業物件池 VFX 與 12 場地程序化環境底噪、標題 12 徽章／選角 6×2 與行動單排橫滑／12 場地響應式網格／12 職業出招表、`LICENSES.md` 重新彙整 |
-| 14 | 12 職業場地全量回歸驗收、文件更新與 Pages 重部署 | 擴充桌機／行動 E2E 至 12×12 全量（含 WebKit 全量與 24 場 GPU 零洩漏）、開戰前 shader 預熱與 `780×320` 橫滑 snap 修正、更新本 README 與驗收報告、推送重部署 GitHub Pages 與線上雙端實測 |
+| 14 | 12 職業場地全量回歸驗收、文件更新與 Pages 重部署 | 擴充桌機／行動 E2E 至 12×12 全量（含 WebKit 全量與 24 場 GPU 零洩漏）、開戰前 shader 預熱與 `780×320` 橫滑 snap 修正、更新 README 與驗收報告、推送重部署 GitHub Pages 與線上雙端實測 |
+| 15 | 行動裝置加入主畫面原生體驗與 Android／iOS 動畫教學 | 補齊 Web App meta、相對路徑 `manifest.webmanifest` 與 `public/icons/` 5 張原創離線 PNG 圖示（`INT-WEBAPP`），實作 OS／瀏覽器／standalone 偵測、依文件 CSP 動態連結 manifest（零 Service Worker）、標題頁非阻塞入口、操作教學常駐分頁與 Android／iOS 個別 3 步驟純 CSS＋SVG 動畫教學及單元測試 |
+| 16 | 加入主畫面 E2E 驗收、文件更新與 Pages 重部署 | 落實 R1 同源 HTML／HEAD 預覽 CSP 攔截、擴充桌機與行動（Chromium＋WebKit 全量）加入主畫面雙平台／六視口／12 情境矩陣與 manifest／圖示 E2E 驗收、修復 `390×844` 教學彈窗水平溢位、重跑全量回歸、更新本 README 與驗收報告並推送重部署 GitHub Pages 完成雙端線上實測 |
 
 ## 授權聲明
 
-- 本專案打包之所有第三方 3D 模型、骨骼動畫與 PBR 貼圖皆採用 **CC0 1.0 Universal** 授權；打包之開源程式庫 Three.js 採用 **MIT License**（素材管線使用的 meshoptimizer 亦為 MIT，授權全文一併收錄）。
+- 本專案打包之所有第三方 3D 模型、骨骼動畫與 PBR 貼圖皆採用 **CC0 1.0 Universal** 授權；`public/icons/` 5 張 Web App PNG 圖示與 `public/manifest.webmanifest` 為本專案原創離線程序化生成（條目 `INT-WEBAPP`，CC0 1.0）；打包之開源程式庫 Three.js 採用 **MIT License**（素材管線使用的 meshoptimizer 亦為 MIT，授權全文一併收錄）。
 - 完整素材來源、修改紀錄與 MIT 授權全文請見 [`LICENSES.md`](LICENSES.md)（建置後亦隨遊戲產物散布於 `dist/LICENSES.md`）。

@@ -6,10 +6,12 @@
 
 - 角色資產：[`licenses/characters.md`](licenses/characters.md)（8 筆，全部 CC0 1.0；涵蓋 12 職業）
 - 場地資產：[`licenses/stages.md`](licenses/stages.md)（14 筆，全部 CC0 1.0；涵蓋 12 張場地）
-- 整合層（渲染、VFX、音效、UI）：本檔第 3 節
+- 整合層（渲染、VFX、音效、UI、加入主畫面 Web App 圖示與 manifest）：本檔第 3 節
 - 隨建置打包的開源程式庫：本檔第 4 節
 
 12 職業 × 12 場地擴充沒有新增任何第三方素材檔、二進位檔或授權條目：新增 8 位職業複用既有角色骨架、動畫與 5 組 1K PBR 貼圖；新增 8 張場地複用既有 STG-001～STG-013 共 13 組 CC0 1K PBR 貼圖（`public/assets/stages/` 仍為 44 檔、`public/assets/` 合計 62 檔）；新增的道具、服裝外殼、招式片段、場地幾何與 DataTexture、粒子特效、合成音效與介面皆為本專案原創程式於執行期生成。
+
+手機／平板加入主畫面（2026-12-27，「行動裝置加入主畫面原生體驗與 Android／iOS 動畫教學」工作緒）新增 `public/icons/` 5 個原創 PNG 圖示與 `public/manifest.webmanifest`（條目 `INT-WEBAPP`）：圖示由 `scripts/generate-icons.mjs` 只用 Node 內建 zlib 離線程序化產生，沒有任何第三方素材；圖示刻意不放在 `public/assets/`（該目錄仍只有 `characters/` 與 `stages/`）。不引入 Service Worker、外部 CDN 或網路字型。
 
 分項檔案有更新時，請同步更新本檔與其逐字副本 `public/LICENSES.md`（建置後成為 `dist/LICENSES.md`）。`test/game/licenses.test.ts` 會檢查兩份分項清單的每個 ID 都有列入本檔，以及兩份副本內容一致。
 
@@ -42,6 +44,7 @@
 | 整合層 | `INT-PROC-VFX` | 12 職業程序化打擊／技能粒子、地面區域、投射物與狀態光環特效 | 本專案（原創） | CC0 1.0 | 本專案原始碼 | `src/vfx/`<br>`src/render/` |
 | 整合層 | `INT-PROC-SFX` | Web Audio 程序化合成音效（12 職業主題音色與 12 場地環境底噪） | 本專案（原創） | CC0 1.0 | 本專案原始碼 | `src/audio/` |
 | 整合層 | `INT-UI` | 12 職業 × 12 場地選單、出招表、HUD 與樣式（系統字型，不打包字型檔） | 本專案（原創） | CC0 1.0 | 本專案原始碼 | `src/ui/`<br>`src/styles/`<br>`index.html` |
+| 整合層 | `INT-WEBAPP` | 加入主畫面 Web App 原創 PNG 圖示（apple-touch-icon 180、any 192／512、maskable 192／512）與 manifest.webmanifest | 本專案（原創） | CC0 1.0 | 本專案原始碼（`scripts/generate-icons.mjs` 離線程序化產生） | `public/icons/icon-180.png`<br>`public/icons/icon-192.png`<br>`public/icons/icon-512.png`<br>`public/icons/icon-maskable-192.png`<br>`public/icons/icon-maskable-512.png`<br>`public/manifest.webmanifest`<br>`scripts/generate-icons.mjs` |
 | 程式庫 | `LIB-THREE` | three.js（含 examples/jsm：GLTFLoader、SkeletonUtils、BufferGeometryUtils、RoomEnvironment） | three.js authors | MIT | https://github.com/mrdoob/three.js | `node_modules/three/`（建置時打包進 `dist/`） |
 | 程式庫 | `LIB-MESHOPT` | meshoptimizer（素材管線處理動畫庫時使用） | Arseny Kapoulkine | MIT | https://github.com/zeux/meshoptimizer | 僅素材管線使用；執行期不打包解碼器（網頁預覽 CSP 禁止 WebAssembly） |
 
@@ -369,6 +372,15 @@
 - **授權**: CC0 1.0 Universal
 - **使用檔案**: `src/ui/`、`src/styles/`、`index.html`
 - **修改說明**: 字型使用作業系統內建字型（Noto Sans TC／PingFang TC／Microsoft JhengHei／system-ui），不打包、不外連網路字型；職業與場地徽記以 CSS 色票與漸層繪製，無圖檔。
+
+### INT-WEBAPP
+- **ID**: INT-WEBAPP
+- **名稱**: 加入主畫面 Web App 原創圖示與 manifest（深色圓角底、橘色競技場圓環、12 色職業刻點與兩道交錯打擊斬痕；apple-touch-icon 180×180、any 192×192／512×512、maskable 192×192／512×512）
+- **作者**: 本專案「行動裝置加入主畫面原生體驗與 Android／iOS 動畫教學」工作緒（原創）
+- **來源網址**: 本專案原始碼（無外部來源）
+- **授權**: CC0 1.0 Universal
+- **使用檔案**: `public/icons/icon-180.png`、`public/icons/icon-192.png`、`public/icons/icon-512.png`、`public/icons/icon-maskable-192.png`、`public/icons/icon-maskable-512.png`、`public/manifest.webmanifest`（產生器：`scripts/generate-icons.mjs`）
+- **修改說明**: 以 `node scripts/generate-icons.mjs` 用 Node 內建 zlib 逐像素 4×4 超取樣繪製並編碼 PNG，可重現（`--check` 比對像素）；maskable 圖樣全部落在中心 80% 安全區內。manifest 以相對路徑（`./`、`./icons/…`）引用，主題色與背景色 `#0b0d12`。不含任何第三方圖檔、字型或商標，不引入 Service Worker。
 
 ## 4. 隨建置打包的開源程式庫
 

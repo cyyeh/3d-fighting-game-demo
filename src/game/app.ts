@@ -27,12 +27,36 @@ import type {
   FighterPreview,
   GameRenderer,
   GameSettings,
+  InstallDebugSnapshot,
+  InstallEnvironment,
+  InstallUiState,
   NormalizedRect,
   ShowroomView,
   UiIntent,
   ViewportBox,
 } from './contracts';
-import { detectDeviceProfile, isTouchLive, readDeviceProbe, resolveTouchActive, shouldAutoPause } from './device';
+import {
+  STANDALONE_MEDIA_QUERY,
+  detectDeviceProfile,
+  detectInstallEnvironment,
+  isTouchLive,
+  readDeviceProbe,
+  readInstallProbe,
+  resolveTouchActive,
+  shouldAutoPause,
+} from './device';
+import {
+  buildInstallUiState,
+  createInstallPromptController,
+  createManifestLinker,
+  installDebugSnapshot,
+  loadInstallHintDismissed,
+  loadInstalledRecord,
+  saveInstallHintDismissed,
+  saveInstalledRecord,
+  type InstallPromptState,
+  type ManifestLinker,
+} from './install';
 import {
   INITIAL_FLOW,
   isBattleScreen,
@@ -101,6 +125,8 @@ export interface GameDebugSnapshot {
   contextLost: boolean;
   /** AudioContext.state；沒有 Web Audio 時為 'unavailable'。 */
   audioState: string;
+  /** 加入主畫面：OS／形態／瀏覽器情境／standalone、標題提示與一鍵安裝狀態（唯讀複本）。 */
+  install: InstallDebugSnapshot;
 }
 
 export interface GameDebugTouch {
@@ -209,13 +235,17 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** 觸控裝置直向時顯示橫屏引導；沒有 matchMedia 的環境一律視為橫向。 */
-function portraitQuery(): MediaQueryList | null {
+function mediaQuery(query: string): MediaQueryList | null {
   try {
-    return typeof window.matchMedia === 'function' ? window.matchMedia('(orientation: portrait)') : null;
+    return typeof window.matchMedia === 'function' ? window.matchMedia(query) : null;
   } catch {
     return null;
   }
+}
+
+/** 觸控裝置直向時顯示橫屏引導；沒有 matchMedia 的環境一律視為橫向。 */
+function portraitQuery(): MediaQueryList | null {
+  return mediaQuery('(orientation: portrait)');
 }
 
 export function startGameApp(hosts: GameAppHosts): GameApp {
@@ -265,6 +295,46 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
   const audio = makeAudio({ masterVolume: settings.masterVolume, muted: settings.muted });
   const ui = makeUi(hosts.uiHost, { onIntent: (intent) => handleIntent(intent) });
   ui.setSettings(settings);
+
+  // ---------------------------------------------------------------------------
+  // 加入主畫面：安裝環境、標題提示持久化關閉、beforeinstallprompt／appinstalled、display-mode 變化
+  // ---------------------------------------------------------------------------
+
+  let installEnv: InstallEnvironment = detectInstallEnvironment(readInstallProbe());
+  let installHintDismissed = loadInstallHintDismissed(storage);
+  const installUiState = (): InstallUiState =>
+    buildInstallUiState(installEnv, installHintDismissed, installPrompt.state);
+  const pushInstallState = (): void => {
+    if (!disposed) ui.setInstallState(installUiState());
+  };
+  /** appinstalled 記錄跨工作階段保存；解除安裝後收到 beforeinstallprompt 會清除。 */
+  let installedRecorded = loadInstalledRecord(storage);
+  const onInstallPromptChange = (state: InstallPromptState): void => {
+    const installed = state.lastOutcome === 'installed';
+    if (installed !== installedRecorded) {
+      installedRecorded = installed;
+      saveInstalledRecord(storage, installed);
+    }
+    pushInstallState();
+  };
+  const installPrompt = createInstallPromptController(window, onInstallPromptChange, installedRecorded ? 'installed' : null);
+  const standaloneMedia = mediaQuery(STANDALONE_MEDIA_QUERY);
+  /** 從分頁切到獨立視窗（Android 安裝後在原分頁開啟 App）或反向時重新偵測。 */
+  const refreshInstallEnvironment = (): void => {
+    if (disposed) return;
+    const next = detectInstallEnvironment(readInstallProbe());
+    if (next.standalone === installEnv.standalone && next.browser === installEnv.browser && next.os === installEnv.os) return;
+    installEnv = next;
+    pushInstallState();
+  };
+  ui.setInstallState(installUiState());
+  // manifest 連結依文件 CSP 決定（網頁預覽 CSP 無 manifest-src → 略過）；取不到回應時退避重試，恢復連線時再試。
+  const manifestLinker: ManifestLinker | null =
+    typeof fetch === 'function' && typeof document !== 'undefined'
+      ? createManifestLinker({ document, fetch: (input, init) => fetch(input, init), origin: location.origin })
+      : null;
+  const manifestLink = (): InstallDebugSnapshot['manifestLink'] => manifestLinker?.status ?? 'skipped_error';
+  const onOnline = (): void => manifestLinker?.retryNow();
 
   try {
     gameRenderer = makeRenderer(hosts.canvasHost, { quality: settings.quality, mobile: device.mobile });
@@ -556,6 +626,17 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
         if (settings.gamepadOrder !== previous.gamepadOrder || touchChanged) pushInputStatus();
         return;
       }
+      case 'dismiss_install_hint':
+        if (!installHintDismissed) {
+          installHintDismissed = true;
+          saveInstallHintDismissed(storage, true);
+          pushInstallState();
+        }
+        return;
+      case 'request_install':
+        // 須在點擊事件同一輪同步呼叫 prompt()（使用者手勢），故不在此 await。
+        void installPrompt.request();
+        return;
       case 'pause':
         // 與 Esc／手把 Start 同一規則：match_end 演出期間不可暫停，避免結算被卡住。
         if (canTogglePause()) dispatch(intent);
@@ -585,7 +666,10 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
     }
     audio.unlock();
   };
-  const onPageShow = (): void => audio.unlock();
+  const onPageShow = (): void => {
+    audio.unlock();
+    refreshInstallEnvironment();
+  };
 
   const applyViewportCssVars = (box: ViewportBox): void => {
     const rootStyle = typeof document !== 'undefined' ? document.documentElement?.style : null;
@@ -639,6 +723,8 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
   window.addEventListener('pageshow', onPageShow);
   document.addEventListener('visibilitychange', onVisibility);
   portraitMedia?.addEventListener?.('change', onPortraitMediaChange);
+  standaloneMedia?.addEventListener?.('change', refreshInstallEnvironment);
+  window.addEventListener('online', onOnline);
 
   // WebGL context 遺失／恢復（行動瀏覽器切到背景或記憶體吃緊時常見）。
   const offContextChange = gameRenderer?.onContextChange((status) => {
@@ -776,6 +862,7 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
         touch: debugTouch(),
         contextLost: gameRenderer?.contextLost ?? false,
         audioState: audio.state,
+        install: installDebugSnapshot(installUiState(), manifestLink()),
       };
     },
     dispose() {
@@ -792,6 +879,10 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
       window.removeEventListener('pageshow', onPageShow);
       document.removeEventListener('visibilitychange', onVisibility);
       portraitMedia?.removeEventListener?.('change', onPortraitMediaChange);
+      standaloneMedia?.removeEventListener?.('change', refreshInstallEnvironment);
+      installPrompt.dispose();
+      manifestLinker?.dispose();
+      window.removeEventListener('online', onOnline);
       offContextChange?.();
       touch.dispose();
       releaseCharacterCache();

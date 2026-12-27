@@ -13,11 +13,15 @@
  *     開局構圖、防縮放、旋轉與網址列伸縮復原、context 恢復、多指觸控與倉庫場地效能。
  *   - 手機直向（390×844）：橫屏引導、選單可略過、直向選場地卡片不截字、對戰中轉直向自動暫停並清空觸控。
  *   - 平板（iPad 1180×820、Android 平板 1024×768）：選角 3D 展示台、觸控覆層與對戰構圖。
+ *   - 加入主畫面（e2e/installAudit.mjs）：上述 5 視口標題提示零重疊零裁切、教學彈窗預設平台 3 步驟＋切換、R2、R3、
+ *     橫屏引導與對戰中不顯示；--only=install 矩陣：iPadOS Macintosh UA（Safari／Chrome＋5 觸控點）、Mac 無觸控、
+ *     Android 手機 Chrome（844×390、780×320、一鍵安裝）、Facebook／LINE 站內瀏覽器、standalone（navigator／display-mode）、
+ *     提示關閉持久化、reduced-motion、GitHub Pages 情境（無 CSP → manifest linked）。預覽 CSP 套用於所有同源 text/html 回應（R1）。
  *
  * 用法：
  *   npm run build && npm run e2e:mobile                 完整行動驗收（含 844×390 BO3、780×320、直向與平板）
  *   npm run e2e:mobile -- --quick                       快速（不打滿 BO3）
- *   npm run e2e:mobile -- --only=landscape,short        只跑指定裝置（landscape / short / portrait / tablet / tablet-android）
+ *   npm run e2e:mobile -- --only=landscape,short        只跑指定裝置（landscape / short / portrait / tablet / tablet-android / install）
  *   npm run e2e:mobile -- --engine=webkit               以 WebKit 執行（選配；主機未安裝時誠實標記未覆蓋）
  *   npm run e2e:mobile -- --headed | --swiftshader | --no-csp | --no-proxy   同 e2e/acceptance.mjs
  *   E2E_MOBILE_PORT=4320                                預覽埠
@@ -32,6 +36,26 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { chromium, webkit } from 'playwright';
+import {
+  BANNER,
+  auditHintDismiss,
+  auditInPageIcons,
+  auditInstallGuide,
+  auditOneTapPrompt,
+  auditReducedMotion,
+  auditTitleBanner,
+  auditWebAppFiles,
+  auditWebAppHead,
+  closeGuide,
+  dispatchBeforeInstallPrompt,
+  e2eGuardsInit,
+  isHtmlResponse,
+  maxTouchPointsInit,
+  openGuideFromBanner,
+  openGuideFromMenu,
+  standaloneInit,
+  waitManifestLink,
+} from './installAudit.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ARGV = process.argv.slice(2);
@@ -71,6 +95,17 @@ const IPAD_UA =
   'Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
 const ANDROID_TABLET_UA =
   'Mozilla/5.0 (Linux; Android 14; SM-X710) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const ANDROID_PHONE_UA =
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+const ANDROID_FB_UA =
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/AP2A.240805.005; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.0.0 Mobile Safari/537.36 [FB_IAB/FB4A;FBAV/478.0.0.40.86;]';
+/** iPadOS 13+ 預設「桌面版網站」：UA 為 Macintosh，只能以多點觸控辨識。 */
+const IPADOS_DESKTOP_SAFARI_UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15';
+const IPADOS_DESKTOP_CHROME_UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1';
+const IPHONE_LINE_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Safari Line/14.9.0';
 
 const DEVICES = {
   landscape: {
@@ -110,6 +145,106 @@ const DEVICES = {
     safeArea: null,
   },
 };
+
+/**
+ * 加入主畫面情境矩陣（--only=install）：只驗標題提示與教學彈窗，不進對戰。
+ * 欄位：maxTouchPoints（init script 覆寫，兩引擎一致）、standalone（'navigator' | 'media'）、reducedMotion、
+ * csp（false = GitHub Pages 情境不套預覽 CSP）、mobile（false = 桌機 Mac，免行動 low 畫質檢核）。
+ */
+const INSTALL_DEVICES = {
+  'ipados-safari': {
+    label: 'iPadOS 桌面版 UA（Macintosh＋5 觸控點）Safari 1180×820',
+    viewport: { width: 1180, height: 820 },
+    deviceScaleFactor: 2,
+    userAgent: IPADOS_DESKTOP_SAFARI_UA,
+    maxTouchPoints: 5,
+    safeArea: null,
+  },
+  'ipados-chrome': {
+    label: 'iPadOS 桌面版 UA（Macintosh＋5 觸控點）Chrome 1180×820',
+    viewport: { width: 1180, height: 820 },
+    deviceScaleFactor: 2,
+    userAgent: IPADOS_DESKTOP_CHROME_UA,
+    maxTouchPoints: 5,
+    safeArea: null,
+  },
+  'mac-safari': {
+    label: 'Mac Safari（Macintosh、無觸控）1180×820',
+    viewport: { width: 1180, height: 820 },
+    deviceScaleFactor: 2,
+    userAgent: IPADOS_DESKTOP_SAFARI_UA,
+    mobile: false,
+    safeArea: null,
+  },
+  'android-phone': {
+    label: 'Android 手機 Chrome 844×390',
+    viewport: { width: 844, height: 390 },
+    deviceScaleFactor: 2.625,
+    userAgent: ANDROID_PHONE_UA,
+    safeArea: { top: 0, left: 32, bottom: 0, right: 0 },
+  },
+  'android-phone-short': {
+    label: 'Android 手機 Chrome 超矮橫屏 780×320',
+    viewport: { width: 780, height: 320 },
+    deviceScaleFactor: 2.625,
+    userAgent: ANDROID_PHONE_UA,
+    safeArea: { top: 0, left: 32, bottom: 0, right: 0 },
+  },
+  'android-in-app': {
+    label: 'Android Facebook 站內瀏覽器 780×320',
+    viewport: { width: 780, height: 320 },
+    deviceScaleFactor: 2.625,
+    userAgent: ANDROID_FB_UA,
+    safeArea: null,
+  },
+  'ios-line': {
+    label: 'iPhone LINE 站內瀏覽器 844×390',
+    viewport: { width: 844, height: 390 },
+    deviceScaleFactor: 3,
+    userAgent: IPHONE_LINE_UA,
+    safeArea: { top: 0, left: 47, bottom: 21, right: 47 },
+  },
+  'ios-standalone': {
+    label: 'iPhone 主畫面 standalone（navigator.standalone）844×390',
+    viewport: { width: 844, height: 390 },
+    deviceScaleFactor: 3,
+    userAgent: IPHONE_UA,
+    standalone: 'navigator',
+    safeArea: { top: 0, left: 47, bottom: 21, right: 47 },
+  },
+  'android-standalone': {
+    label: 'Android 平板 standalone（display-mode）1024×768',
+    viewport: { width: 1024, height: 768 },
+    deviceScaleFactor: 2,
+    userAgent: ANDROID_TABLET_UA,
+    standalone: 'media',
+    safeArea: null,
+  },
+  'iphone-dismiss': {
+    label: 'iPhone 提示關閉持久化 844×390',
+    viewport: { width: 844, height: 390 },
+    deviceScaleFactor: 3,
+    userAgent: IPHONE_UA,
+    safeArea: { top: 0, left: 47, bottom: 21, right: 47 },
+  },
+  'reduced-motion': {
+    label: 'iPhone 直向 reduced-motion 390×844',
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 3,
+    userAgent: IPHONE_UA,
+    reducedMotion: 'reduce',
+    safeArea: { top: 47, left: 0, bottom: 34, right: 0 },
+  },
+  'pages-ios': {
+    label: 'GitHub Pages 情境（無 CSP）iPhone 844×390',
+    viewport: { width: 844, height: 390 },
+    deviceScaleFactor: 3,
+    userAgent: IPHONE_UA,
+    csp: false,
+    safeArea: { top: 0, left: 47, bottom: 21, right: 47 },
+  },
+};
+Object.assign(DEVICES, INSTALL_DEVICES);
 
 const FIGHTERS = {
   chef: '中華主廚',
@@ -302,31 +437,39 @@ function pageInstrumentation() {
 // 單一裝置工作階段
 // ---------------------------------------------------------------------------
 
-const issues = { consoleErrors: [], consoleWarnings: [], pageErrors: [], requestFailed: [], badStatus: [], external: [], normalTextures: [] };
+const issues = { consoleErrors: [], consoleWarnings: [], pageErrors: [], requestFailed: [], badStatus: [], external: [], normalTextures: [], workers: [], serviceWorkers: [], manifestFetches: [] };
+/** 加入主畫面：Node 端讀到的全部引用圖示（供頁內經代理再驗一次）。 */
+let webApp = { manifest: null, iconRefs: [] };
 
 async function openDevice(browser, id) {
   const dev = DEVICES[id];
   currentDevice = dev.label;
   log(`=== 裝置：${dev.label}（${dev.viewport.width}×${dev.viewport.height}，DPR ${dev.deviceScaleFactor}，引擎 ${ENGINE}）===`);
+  const mobile = dev.mobile !== false;
+  const applyCsp = APPLY_CSP && dev.csp !== false;
   const context = await browser.newContext({
     viewport: dev.viewport,
     screen: dev.viewport,
     deviceScaleFactor: dev.deviceScaleFactor,
-    isMobile: true,
-    hasTouch: true,
+    isMobile: mobile,
+    hasTouch: mobile,
     userAgent: dev.userAgent,
     locale: 'zh-TW',
+    ...(dev.reducedMotion ? { reducedMotion: dev.reducedMotion } : {}),
   });
   await context.addInitScript(pageInstrumentation);
-  if (APPLY_CSP || EMULATE_PROXY) {
+  await context.addInitScript(e2eGuardsInit, { logCsp: true });
+  if (dev.maxTouchPoints) await context.addInitScript(maxTouchPointsInit, dev.maxTouchPoints);
+  if (dev.standalone) await context.addInitScript(standaloneInit, dev.standalone);
+  context.on('serviceworker', (w) => issues.serviceWorkers.push(`[${dev.label}] ${w.url()}`));
+  if (applyCsp || EMULATE_PROXY) {
     let inflight = 0;
     await context.route('**/*', async (route) => {
       const request = route.request();
       const url = new URL(request.url());
       // blob:/data: 與頁面同源但不可經 route.fetch 代理（WebKit 會回 Blocked by Web Inspector）
       if (url.protocol === 'blob:' || url.protocol === 'data:' || url.origin !== ORIGIN) return route.continue();
-      const isDocument = request.resourceType() === 'document';
-      if (/normal/i.test(url.pathname)) issues.normalTextures.push(`[${dev.label}] ${url.pathname}`);
+      if (/normal/i.test(url.pathname) && mobile) issues.normalTextures.push(`[${dev.label}] ${url.pathname}`);
       if (EMULATE_PROXY) {
         proxyStats.requests += 1;
         if (inflight >= PROXY_MAX_INFLIGHT) {
@@ -340,7 +483,8 @@ async function openDevice(browser, id) {
         if (EMULATE_PROXY && url.pathname.includes('/assets/') && PROXY_ASSET_LATENCY_MS > 0) await sleep(PROXY_ASSET_LATENCY_MS);
         const response = await route.fetch();
         const headers = { ...response.headers() };
-        if (isDocument && APPLY_CSP) headers['content-security-policy'] = PREVIEW_CSP;
+        // R1：與真實預覽代理一致，所有同源 text/html 回應（導覽、App 讀 CSP 的 HEAD／fetch）都帶 PREVIEW_CSP
+        if (applyCsp && isHtmlResponse(request, headers)) headers['content-security-policy'] = PREVIEW_CSP;
         await route.fulfill({ response, headers });
       } catch {
         await route.abort().catch(() => {});
@@ -358,9 +502,11 @@ async function openDevice(browser, id) {
     else if (m.type() === 'warning') issues.consoleWarnings.push(entry);
   });
   page.on('pageerror', (e) => issues.pageErrors.push(`[${tag}] ${String(e?.stack ?? e)}`));
+  page.on('worker', (w) => issues.workers.push(`[${tag}] ${w.url()}`));
   page.on('requestfailed', (r) => issues.requestFailed.push(`[${tag}] ${r.url()} ${r.failure()?.errorText ?? ''}`));
   page.on('response', (r) => {
     if (r.status() >= 400) issues.badStatus.push(`[${tag}] ${r.status()} ${r.url()}`);
+    if (/\/manifest\.webmanifest$/.test(new URL(r.url()).pathname)) issues.manifestFetches.push(`[${tag}] ${r.status()} ${r.request().resourceType()}`);
   });
   page.on('request', (r) => {
     const url = new URL(r.url());
@@ -368,6 +514,9 @@ async function openDevice(browser, id) {
     if (url.origin !== ORIGIN) issues.external.push(`[${tag}] ${r.url()}`);
   });
 
+  if (cdp && dev.maxTouchPoints) {
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: dev.maxTouchPoints }).catch(() => {});
+  }
   let safeAreaEmulated = false;
   if (cdp && dev.safeArea) {
     try {
@@ -1074,6 +1223,228 @@ async function scenarioBoot(s, { expectPortraitPrompt = false } = {}) {
   return snap;
 }
 
+// ---------------------------------------------------------------------------
+// 加入主畫面：環境偵測、標題提示、教學彈窗（Android／iOS 3 步驟）、standalone、持久化、reduced-motion
+// ---------------------------------------------------------------------------
+
+const IPHONE_SAFARI_ENV = { os: 'ios', formFactor: 'phone', browser: 'safari', guide: 'ios_safari' };
+/** 各裝置預期的安裝環境（src/game/device.ts detectInstallEnvironment）。 */
+const INSTALL_ENV = {
+  landscape: IPHONE_SAFARI_ENV,
+  short: IPHONE_SAFARI_ENV,
+  portrait: IPHONE_SAFARI_ENV,
+  tablet: { os: 'ios', formFactor: 'tablet', browser: 'safari', guide: 'ios_safari' },
+  'tablet-android': { os: 'android', formFactor: 'tablet', browser: 'chrome', guide: 'android_menu' },
+  'ipados-safari': { os: 'ios', formFactor: 'tablet', browser: 'safari', guide: 'ios_safari' },
+  'ipados-chrome': { os: 'ios', formFactor: 'tablet', browser: 'chrome', guide: 'ios_other_browser' },
+  'mac-safari': { os: 'other', formFactor: 'desktop', browser: 'safari', guide: 'unsupported' },
+  'android-phone': { os: 'android', formFactor: 'phone', browser: 'chrome', guide: 'android_menu' },
+  'android-phone-short': { os: 'android', formFactor: 'phone', browser: 'chrome', guide: 'android_menu' },
+  'android-in-app': { os: 'android', formFactor: 'phone', browser: 'in_app', inApp: 'facebook', guide: 'android_in_app' },
+  'ios-line': { os: 'ios', formFactor: 'phone', browser: 'in_app', inApp: 'line', guide: 'ios_in_app' },
+  'ios-standalone': { ...IPHONE_SAFARI_ENV, standalone: true },
+  'android-standalone': { os: 'android', formFactor: 'tablet', browser: 'chrome', guide: 'android_menu', standalone: true },
+  'iphone-dismiss': IPHONE_SAFARI_ENV,
+  'reduced-motion': IPHONE_SAFARI_ENV,
+  'pages-ios': IPHONE_SAFARI_ENV,
+};
+
+function checkInstallEnv(snap, env) {
+  const i = snap?.install ?? {};
+  check(
+    `加入主畫面偵測：${env.os}／${env.formFactor}／${env.browser}${env.inApp ? `(${env.inApp})` : ''}／${env.guide}、standalone=${Boolean(env.standalone)}`,
+    i.os === env.os && i.formFactor === env.formFactor && i.browser === env.browser && (i.inAppBrowser ?? null) === (env.inApp ?? null) && i.guide === env.guide && i.standalone === Boolean(env.standalone) && i.guidePlatform === (env.os === 'android' ? 'android' : 'ios'),
+    i,
+  );
+}
+
+/** 依環境推導教學預設平台、第 1 步場景、切換平台後的第 1 步場景與環境提示語氣（src/ui/installGuideModel.ts）。 */
+function guideExpect(env) {
+  const platform = env.os === 'android' ? 'android' : 'ios';
+  const iosScene = env.guide === 'ios_in_app' ? 'ios-step-1-in-app' : env.os === 'ios' && (env.formFactor === 'tablet' || env.guide === 'ios_other_browser') ? 'ios-step-1-top' : 'ios-step-1-bottom';
+  const androidScene = env.guide === 'android_in_app' ? 'android-step-1-in-app' : 'android-step-1-menu';
+  let notice;
+  if (env.standalone) notice = { tone: 'ok', re: /獨立全螢幕/ };
+  else if (env.guide === 'ios_in_app' || env.guide === 'android_in_app') notice = { tone: 'warn', re: env.inApp === 'line' ? /LINE/ : /Facebook/ };
+  else if (env.guide === 'ios_other_browser') notice = { tone: 'warn', re: /Safari/ };
+  else if (env.os === 'other') notice = { tone: 'info', re: /桌機預覽/ };
+  else notice = { tone: 'info', re: env.os === 'android' ? /Android/ : env.formFactor === 'tablet' ? /iPadOS/ : /iOS Safari/ };
+  return {
+    platform,
+    variant: env.guide,
+    standalone: Boolean(env.standalone),
+    scene1: platform === 'ios' ? iosScene : androidScene,
+    otherScene1: platform === 'ios' ? 'android-step-1-menu' : 'ios-step-1-bottom',
+    notice,
+  };
+}
+
+function safeOf(s) {
+  return s.safeAreaEmulated && s.dev.safeArea ? s.dev.safeArea : { left: 0, right: 0, top: 0, bottom: 0 };
+}
+
+/**
+ * 標題頁加入主畫面：偵測、提示條版面（顯示時）、開啟教學（提示條「動畫教學」或「操作教學與出招表」常駐分頁）、
+ * 預設平台 3 步驟＋切換另一平台＋6 場景零重疊零裁切＋R2、彈窗零 backdrop-filter。
+ */
+async function scenarioInstallTitle(s, { banner = true, oneTap = false, hiddenReason = '', via = banner ? 'banner' : 'menu', autoAdvance = false, reducedMotion = false, tap = true } = {}) {
+  const env = INSTALL_ENV[s.id];
+  checkInstallEnv(await s.snap(), env);
+  await auditTitleBanner(s.page, check, { label: '標題', expect: { visible: banner, os: env.os, guide: env.guide, oneTap, reason: hiddenReason }, safe: safeOf(s) });
+  if (banner && !oneTap) await s.screenshot('00-install-banner');
+  if (via === 'banner') await openGuideFromBanner(s.page, tap);
+  else await openGuideFromMenu(s.page, tap);
+  if (s.dev.mobile !== false) await checkZeroBackdropFilter(s, '加入主畫面教學彈窗');
+  if (reducedMotion) {
+    await auditReducedMotion(s.page, check, { label: '教學' });
+  } else {
+    await auditInstallGuide(s.page, check, { label: `${via === 'banner' ? '提示條開啟' : '常駐分頁'}教學`, tap, expect: guideExpect(env), autoAdvance });
+  }
+  await s.screenshot(`00-install-guide${oneTap ? '-onetap' : ''}`);
+  await closeGuide(s.page, tap);
+}
+
+async function checkBannerHidden(s, where) {
+  check(`${where}：不顯示加入主畫面提示（僅限標題頁）`, !(await s.page.locator(BANNER).first().isVisible()));
+}
+
+/** 直向橫屏引導顯示時：引導在最上層（按鈕可點），加入主畫面提示不穿透、不搶點擊。 */
+async function checkPortraitOverlayOnTop(s) {
+  const r = await s.page.evaluate((sel) => {
+    const overlay = document.querySelector('.ui-portrait-overlay:not(.is-hidden)');
+    if (!overlay) return { overlay: false };
+    const hitOk = (btn) => {
+      const q = btn.getBoundingClientRect();
+      const h = document.elementFromPoint(q.left + q.width / 2, q.top + q.height / 2);
+      return Boolean(h && (h === btn || btn.contains(h)));
+    };
+    const btns = [...overlay.querySelectorAll('button')].filter((b) => b.getBoundingClientRect().width > 0);
+    const b = document.querySelector(sel);
+    const bannerButtons = b ? [...b.querySelectorAll('button')].filter((x) => x.getBoundingClientRect().width > 0) : [];
+    const bannerReachable = bannerButtons.filter((x) => {
+      const q = x.getBoundingClientRect();
+      if (q.bottom < 0 || q.top > innerHeight) return false;
+      const h = document.elementFromPoint(q.left + q.width / 2, Math.min(innerHeight - 1, Math.max(0, q.top + q.height / 2)));
+      return Boolean(h && !overlay.contains(h));
+    }).length;
+    return { overlay: true, buttons: btns.length, buttonsHit: btns.every(hitOk), bannerButtons: bannerButtons.length, bannerReachable };
+  }, BANNER);
+  check('直向橫屏引導在最上層：引導按鈕可點，加入主畫面提示不穿透遮擋', r.overlay && r.buttons >= 1 && r.buttonsHit && r.bannerReachable === 0, r);
+}
+
+/** R3：390×844 直向標題零溢位（h1 不超出容器與視口、頁面無橫向捲動）。 */
+async function checkPortraitTitleR3(s) {
+  const r = await s.page.evaluate(() => {
+    const h = document.querySelector('.ui-screen-title .ui-title-heading');
+    const r0 = h.getBoundingClientRect();
+    return { sw: h.scrollWidth, cw: h.clientWidth, left: Math.round(r0.left), right: Math.round(r0.right), vw: innerWidth, docW: document.documentElement.scrollWidth };
+  });
+  check('R3 直向 390×844 標題零溢位（h1 未超出容器與視口、頁面無橫向捲動）', r.sw <= r.cw + 1 && r.left >= -1 && r.right <= r.vw + 1 && r.docW <= r.vw + 1, r);
+  await checkNoOverflow(s, '直向標題（R3）', ['.ui-title-heading', '.ui-title-sub', '.ui-title-actions button', BANNER]);
+}
+
+async function bootInstall(s) {
+  await s.page.goto(`${ORIGIN}/`, { waitUntil: 'load' });
+  await s.waitScreen('title', 30000);
+  await waitManifestLink(s.page);
+  await sleep(300);
+  if (await s.visible('.ui-portrait-overlay:not(.is-hidden)')) {
+    await checkPortraitOverlayOnTop(s);
+    await s.tapButton('仍以直向繼續');
+    await sleep(250);
+  }
+}
+
+/** 加入主畫面情境矩陣：每個情境獨立 context（獨立 localStorage），只在標題頁與教學彈窗操作。 */
+const INSTALL_SCENARIOS = {
+  async 'ipados-safari'(s) {
+    await scenarioInstallTitle(s);
+  },
+  async 'ipados-chrome'(s) {
+    await scenarioInstallTitle(s);
+    const detail = await s.page.locator(`${BANNER} .ui-install-banner-detail`).first().textContent();
+    check('iPadOS 非 Safari（Chrome）：提示條改提示右上「分享」或改用 Safari', /Safari/.test(detail ?? ''), detail);
+  },
+  async 'mac-safari'(s) {
+    await scenarioInstallTitle(s, { banner: false, hiddenReason: 'Mac 無多點觸控視為桌機', tap: false });
+  },
+  async 'android-phone'(s) {
+    await scenarioInstallTitle(s);
+    const bip = await dispatchBeforeInstallPrompt(s.page);
+    check('Android Chrome：收到 beforeinstallprompt 後提供一鍵安裝（promptAvailable）', bip?.promptAvailable === true, bip && { promptAvailable: bip.promptAvailable });
+    await auditTitleBanner(s.page, check, { label: '標題（一鍵安裝）', expect: { visible: true, os: 'android', guide: 'android_menu', oneTap: true }, safe: safeOf(s) });
+    await openGuideFromBanner(s.page, true);
+    const bar = await s.page.locator('.ui-modal-backdrop:not(.is-hidden) [data-install-onetap="true"]').first().isVisible();
+    check('教學彈窗顯示一鍵安裝列（Android 支援 beforeinstallprompt）', bar);
+    await closeGuide(s.page, true);
+    await auditOneTapPrompt(s.page, check, { label: '標題', tap: true });
+  },
+  async 'android-phone-short'(s) {
+    const bip = await dispatchBeforeInstallPrompt(s.page);
+    check('Android Chrome 超矮橫屏：一鍵安裝可用', bip?.promptAvailable === true);
+    await scenarioInstallTitle(s, { oneTap: true });
+  },
+  async 'android-in-app'(s) {
+    await scenarioInstallTitle(s);
+  },
+  async 'ios-line'(s) {
+    await scenarioInstallTitle(s);
+  },
+  async 'ios-standalone'(s) {
+    await scenarioInstallTitle(s, { banner: false, hiddenReason: 'standalone（navigator.standalone）已從主畫面開啟' });
+  },
+  async 'android-standalone'(s) {
+    await scenarioInstallTitle(s, { banner: false, hiddenReason: 'standalone（display-mode）已從主畫面開啟' });
+  },
+  async 'iphone-dismiss'(s) {
+    await auditTitleBanner(s.page, check, { label: '標題', expect: { visible: true, os: 'ios', guide: 'ios_safari' }, safe: safeOf(s) });
+    await auditHintDismiss(s.page, check, { label: '標題', tap: true, waitTitle: () => s.waitScreen('title', 30000) });
+    await openGuideFromMenu(s.page, true);
+    const st = await s.page.locator('.ui-modal-backdrop:not(.is-hidden) .ui-install-guide[data-install-guide-root="true"]').first().getAttribute('data-platform');
+    check('提示關閉後：操作教學「加入主畫面」常駐分頁仍可重看（iOS 3 步驟）', st === 'ios', st);
+    await closeGuide(s.page, true);
+    await s.tapButton('開始對戰');
+    await s.waitScreen('mode_select');
+    await checkBannerHidden(s, '模式選擇');
+    await s.tapButton('← 返回標題');
+    await s.waitScreen('title');
+    await sleep(200);
+    const back = await s.snap();
+    check('返回標題後提示仍維持關閉（不重新跳出）', back.install.hintDismissed === true && !(await s.page.locator(BANNER).first().isVisible()), back.install);
+  },
+  async 'reduced-motion'(s) {
+    await scenarioInstallTitle(s, { reducedMotion: true });
+  },
+  async 'pages-ios'(s) {
+    await auditWebAppHead(s.page, check, { label: 'Pages（無 CSP）', csp: false, cdp: s.cdp, fighterNames: Object.values(FIGHTERS) });
+    if (!s.cdp) {
+      await sleep(800);
+      const fetched = issues.manifestFetches.filter((x) => x.startsWith(`[${s.dev.label}]`) && !/ fetch$/.test(x));
+      check('WebKit 依 <head> 連結自動抓取 manifest.webmanifest 且 HTTP 200', fetched.length >= 1 && fetched.every((x) => / 200 /.test(x)), fetched);
+    }
+    await auditInPageIcons(s.page, check, { label: 'Pages（無 CSP）', iconRefs: webApp.iconRefs });
+    await auditTitleBanner(s.page, check, { label: 'Pages 標題', expect: { visible: true, os: 'ios', guide: 'ios_safari' }, safe: safeOf(s) });
+  },
+};
+
+async function runInstallMatrix(browser) {
+  const ids = QUICK ? ['ipados-chrome', 'android-phone', 'ios-standalone', 'iphone-dismiss', 'pages-ios'] : Object.keys(INSTALL_SCENARIOS);
+  for (const id of ids) {
+    const s = await openDevice(browser, id);
+    try {
+      await bootInstall(s);
+      await INSTALL_SCENARIOS[id](s);
+    } catch (error) {
+      const msg = String(error?.stack ?? error);
+      console.error(msg);
+      check('情境腳本無中斷', false, msg.split('\n')[0]);
+      await s.screenshot('zz-failure').catch(() => {});
+    } finally {
+      await s.close();
+    }
+  }
+}
+
 const MODAL = '.ui-modal-backdrop:not(.is-hidden)';
 
 /** 系統設定「行動觸控介面」三態分段按鈕（與彈窗標題列的「關閉」鈕區分）。 */
@@ -1426,6 +1797,7 @@ async function checkBattleLayout(s) {
   check('HUD 元件完整落在視口內', hudOutside.length === 0, hudOutside.join(','));
   check('觸控暫停鈕 ≥ 44px 高且隱藏 Esc 字樣', layout.pause && layout.pause.height >= 44 && !layout.pauseKeyVisible, layout.pause && `${Math.round(layout.pause.width)}×${Math.round(layout.pause.height)}，Esc 顯示=${layout.pauseKeyVisible}`);
   await checkZeroBackdropFilter(s, '對戰畫面');
+  await checkBannerHidden(s, '對戰畫面');
   perf[`${s.id}-layout`] = {
     stickZone: layout.zone && [layout.zone.left, layout.zone.top, layout.zone.width, layout.zone.height].map(Math.round),
     button: layout.buttons[0] && [Math.round(layout.buttons[0].rect.width), Math.round(layout.buttons[0].rect.height)],
@@ -1782,7 +2154,7 @@ async function scenarioPause(s) {
   // 暫停內出招表
   await s.tapButton('操作教學與出招表', '.ui-pause-overlay');
   check('暫停內開啟出招表彈窗', await s.visible('.ui-modal-backdrop:not(.is-hidden) .ui-modal-title'));
-  const touchTab = s.page.locator('.ui-modal-backdrop:not(.is-hidden)').getByRole('button', { name: '行動觸控操作', exact: true });
+  const touchTab = s.page.locator('.ui-modal-backdrop:not(.is-hidden)').getByRole('tab', { name: '行動觸控操作', exact: true });
   if (await touchTab.count()) {
     await s.tap(touchTab);
     const text = await s.page.locator('.ui-modal-backdrop:not(.is-hidden) .ui-modal-body').innerText();
@@ -1948,11 +2320,15 @@ async function runLandscape(browser) {
   const s = await openDevice(browser, 'landscape');
   try {
     await scenarioBoot(s);
+    await auditWebAppHead(s.page, check, { label: `標題${APPLY_CSP ? '（預覽 CSP）' : ''}`, csp: APPLY_CSP, cdp: s.cdp, fighterNames: Object.values(FIGHTERS) });
+    await auditInPageIcons(s.page, check, { label: '標題', iconRefs: webApp.iconRefs });
+    await scenarioInstallTitle(s, { autoAdvance: true });
     await s.tapButton('系統設定');
     await scenarioTouchSetting(s, '標題', { expectAuto: true });
     await s.tapButton('開始對戰');
     await s.waitScreen('mode_select');
     check('觸控「開始對戰」→ 模式選擇三張卡', (await s.page.locator('.ui-mode-card').count()) === 3);
+    await checkBannerHidden(s, '模式選擇');
     await checkNoOverflow(s, '模式選擇', ['.ui-mode-card']);
     await s.screenshot('01b-mode');
     await scenarioCharacterSelect(s, { inspectAll: true });
@@ -2187,7 +2563,8 @@ async function runShort(browser) {
   const s = await openDevice(browser, 'short');
   try {
     await scenarioBoot(s);
-    await checkNoOverflow(s, '超矮橫屏標題', ['.ui-title-actions button', '.ui-title-actions', 'h1']);
+    await checkNoOverflow(s, '超矮橫屏標題', ['.ui-title-actions button', '.ui-title-actions', 'h1', BANNER]);
+    await scenarioInstallTitle(s);
     await s.tapButton('開始對戰');
     await s.waitScreen('mode_select');
     await checkNoOverflow(s, '超矮橫屏模式選擇', ['.ui-mode-card', '.ui-btn']);
@@ -2246,10 +2623,14 @@ async function runPortrait(browser) {
     check('直向：顯示橫屏引導提示', await s.visible(prompt));
     check('直向選單：提供「仍以直向繼續」按鈕', await s.button('仍以直向繼續').isVisible());
     await checkNoOverflow(s, '直向橫屏引導', ['.ui-portrait-card']);
+    await checkPortraitOverlayOnTop(s);
     await s.screenshot('01-portrait-prompt');
     await s.tapButton('仍以直向繼續');
     await sleep(200);
     check('直向：略過後引導關閉、標題可操作（不卡死）', !(await s.visible(prompt)) && (await s.button('開始對戰').isVisible()));
+    await checkPortraitTitleR3(s);
+    await scenarioInstallTitle(s);
+    check('直向：關閉教學後橫屏引導不再跳出（略過狀態保留）', !(await s.visible(prompt)));
     await s.tapButton('開始對戰');
     await s.waitScreen('mode_select');
     check('直向：觸控進入模式選擇', true);
@@ -2261,6 +2642,7 @@ async function runPortrait(browser) {
     check('直向進入對戰：自動暫停、觸控停用', !!inBattle && !inBattle.touch.live, inBattle && { paused: inBattle.paused, touch: inBattle.touch });
     check('直向對戰：顯示不可略過的橫屏引導（無「仍以直向繼續」）', (await s.visible(`${prompt}.is-blocking`)) && !(await s.button('仍以直向繼續').isVisible()));
     check('直向對戰：觸控覆層隱藏', !(await s.visible('.ui-touch-overlay:not(.is-hidden)')));
+    await checkBannerHidden(s, '直向對戰（橫屏引導）');
     await s.screenshot('03-portrait-battle-blocked');
     const tickA = (await s.snap()).tick;
     await sleep(600);
@@ -2312,6 +2694,7 @@ async function runTablet(browser, id) {
   const s = await openDevice(browser, id);
   try {
     await scenarioBoot(s);
+    await scenarioInstallTitle(s, { autoAdvance: id === 'tablet-android' });
     await s.tapButton('開始對戰');
     await s.waitScreen('mode_select');
     await checkNoOverflow(s, '平板模式選擇', ['.ui-mode-card']);
@@ -2398,10 +2781,13 @@ async function main() {
     portrait: () => runPortrait(browser),
     tablet: () => runTablet(browser, 'tablet'),
     'tablet-android': () => runTablet(browser, 'tablet-android'),
+    install: () => runInstallMatrix(browser),
   };
   const selected = ONLY.length ? ONLY : Object.keys(runs);
   const fatal = [];
   try {
+    // 加入主畫面靜態與 HTTP 檢核（Node 端直接請求）：public/assets、dist 零 Worker、manifest 與全部引用圖示
+    webApp = await auditWebAppFiles({ root: ROOT, origin: ORIGIN, check });
     for (const id of selected) {
       if (!runs[id]) {
         fatal.push(`未知裝置 ${id}`);
@@ -2412,13 +2798,19 @@ async function main() {
       } catch (error) {
         const msg = String(error?.stack ?? error);
         console.error(msg);
-        fatal.push(`[${DEVICES[id].label}] ${msg.split('\n')[0]}`);
+        fatal.push(`[${DEVICES[id]?.label ?? id}] ${msg.split('\n')[0]}`);
       }
     }
   } finally {
     currentDevice = '';
     const glInvalidOps = [...issues.consoleErrors, ...issues.consoleWarnings].filter((m) => /INVALID_OPERATION/i.test(m));
     check('全程零 Console error', issues.consoleErrors.length === 0, issues.consoleErrors.slice(0, 5).join(' | '));
+    const cspErrors = [...issues.consoleErrors, ...issues.consoleWarnings].filter((m) => /\[CSP\]|Content Security Policy/i.test(m));
+    check(`全程零 CSP 違規（${APPLY_CSP ? '所有同源 HTML／HEAD 回應套用預覽 CSP' : '未套用 CSP'}）`, cspErrors.length === 0, cspErrors.slice(0, 5).join(' | '));
+    const pagesLabels = Object.entries(DEVICES).filter(([, d]) => d.csp === false).map(([, d]) => `[${d.label}]`);
+    const cspManifestFetches = issues.manifestFetches.filter((x) => !pagesLabels.some((l) => x.startsWith(l)) && !/ fetch$/.test(x));
+    if (APPLY_CSP) check('預覽 CSP 情境零瀏覽器自動 manifest 請求（未插入 <head> 連結）', cspManifestFetches.length === 0, cspManifestFetches.slice(0, 5));
+    check('全程零 Worker／Service Worker（Playwright worker／serviceworker 事件與建構攔截）', issues.workers.length === 0 && issues.serviceWorkers.length === 0 && !issues.consoleErrors.some((m) => /\[E2E-WORKER\]/.test(m)), { workers: issues.workers, serviceWorkers: issues.serviceWorkers });
     check('全程零 WebGL INVALID_OPERATION 錯誤或警告（D1 回歸）', glInvalidOps.length === 0, glInvalidOps.slice(0, 5).join(' | '));
     check('全程零未捕獲例外（pageerror）', issues.pageErrors.length === 0, issues.pageErrors.slice(0, 3).join(' | '));
     check('全程零 404／HTTP ≥ 400', issues.badStatus.length === 0, issues.badStatus.slice(0, 5).join(' | '));
@@ -2432,7 +2824,7 @@ async function main() {
       when: new Date().toISOString(),
       engine: ENGINE,
       mode: QUICK ? 'quick' : 'full',
-      devices: selected.map((id) => ({ id, ...DEVICES[id] })),
+      devices: selected.flatMap((id) => (id === 'install' ? Object.keys(INSTALL_DEVICES).map((k) => ({ id: k, ...INSTALL_DEVICES[k] })) : [{ id, ...DEVICES[id] }])),
       webglRenderer: renderer,
       gpu,
       budgets: { frameP95Ms: FRAME_P95_BUDGET_MS, minAvgFps: 30, maxDrawCalls: 80, maxTriangles: 100000 },

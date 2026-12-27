@@ -74,6 +74,105 @@ export interface DeviceProfile {
   readonly mobile: boolean;
 }
 
+// ---------------------------------------------------------------------------
+// 加入主畫面（Add to Home Screen）安裝環境（src/game/device.ts 的 detectInstallEnvironment 純函式推得）
+// ---------------------------------------------------------------------------
+
+/** 作業系統；iPadOS 13+ 桌面版 UA（Macintosh＋maxTouchPoints > 1）歸為 ios。 */
+export type InstallOs = 'ios' | 'android' | 'other';
+export const INSTALL_OSES: readonly InstallOs[] = ['ios', 'android', 'other'];
+
+/** 裝置形態：iPhone／Android 含 Mobile 為 phone；iPad（含桌面版 UA）／Android 無 Mobile 為 tablet。 */
+export type InstallFormFactor = 'phone' | 'tablet' | 'desktop';
+
+/**
+ * 瀏覽器情境。iOS：CriOS → chrome、FxiOS → firefox、EdgiOS → edge、OPiOS／OPT → opera；
+ * Android：SamsungBrowser → samsung、EdgA → edge、OPR → opera、Firefox → firefox、Chrome → chrome。
+ * 站內瀏覽器（LINE／Facebook／Instagram／WeChat／TikTok／系統 WebView）一律為 in_app，細節見 inAppBrowser。
+ */
+export type InstallBrowser = 'safari' | 'chrome' | 'firefox' | 'edge' | 'samsung' | 'opera' | 'in_app' | 'other';
+
+/**
+ * 站內瀏覽器來源；webview = 其他或無品牌標記的站內瀏覽器：iOS WKWebView、Android「; wv)」，
+ * 以及 Google App（GSA/）、KakaoTalk、NAVER、Snapchat、Pinterest、LinkedIn 等（device.ts 的 OTHER_IN_APP_UA）。
+ */
+export type InAppBrowserId = 'line' | 'facebook' | 'instagram' | 'wechat' | 'tiktok' | 'webview';
+
+/** 教學可檢視的平台（教學視窗允許手動切換）。 */
+export type InstallPlatform = 'ios' | 'android';
+export const INSTALL_PLATFORMS: readonly InstallPlatform[] = ['ios', 'android'];
+
+/**
+ * 教學第 1 步的引導變體：
+ * - ios_safari：Safari 分享鈕（iPhone 底部工具列／iPad 右上）→ 加入主畫面 → 新增。
+ * - ios_other_browser：iOS Chrome／Firefox／Edge 等：改用網址列（右上）分享鈕（iOS 16.4+），或改以 Safari 開啟。
+ * - ios_in_app：站內瀏覽器無法加入主畫面，先以右上「⋯」選單「在 Safari 開啟」。
+ * - android_menu：右上「⋮」選單 → 加到主畫面／安裝應用程式 → 確認（可再搭配 beforeinstallprompt 一鍵安裝）。
+ * - android_in_app：站內瀏覽器先以選單「在瀏覽器開啟」（Chrome）。
+ * - unsupported：桌機或其他系統（標題提醒不顯示；教學彈窗仍可檢視兩平台）。
+ */
+export type InstallGuideVariant =
+  | 'ios_safari'
+  | 'ios_other_browser'
+  | 'ios_in_app'
+  | 'android_menu'
+  | 'android_in_app'
+  | 'unsupported';
+
+export interface InstallEnvironment {
+  readonly os: InstallOs;
+  readonly formFactor: InstallFormFactor;
+  readonly browser: InstallBrowser;
+  /** browser 為 in_app 時的來源，其餘為 null。 */
+  readonly inAppBrowser: InAppBrowserId | null;
+  /** 已從主畫面獨立啟動：matchMedia('(display-mode: standalone)') 或 navigator.standalone === true。 */
+  readonly standalone: boolean;
+  /** 教學預設鎖定的平台：android → 'android'，其餘（含 other）→ 'ios'。 */
+  readonly guidePlatform: InstallPlatform;
+  readonly guide: InstallGuideVariant;
+}
+
+/** 一鍵安裝（beforeinstallprompt.prompt()）或系統安裝事件的最近結果。 */
+export type InstallOutcome = 'accepted' | 'dismissed' | 'installed';
+
+/** game → UI 的安裝狀態（啟動時與任何欄位改變時以 GameUi.setInstallState 推送完整新物件）。 */
+export interface InstallUiState {
+  readonly environment: InstallEnvironment;
+  /**
+   * 標題頁非阻塞提示是否可顯示：phone／tablet、os 為 ios／android、非 standalone、未持久化關閉。
+   * UI 只在 title 畫面顯示；對戰、選單其他畫面一律不顯示。
+   */
+  readonly titleHint: boolean;
+  /** 使用者已永久關閉標題提示（localStorage；操作教學彈窗分頁仍常駐可重看）。 */
+  readonly hintDismissed: boolean;
+  /** 已攔截 beforeinstallprompt（Android Chromium 系）：可顯示「一鍵安裝」按鈕。 */
+  readonly promptAvailable: boolean;
+  /** 一鍵安裝對話框進行中（等待 userChoice）；期間按鈕應停用。 */
+  readonly promptPending: boolean;
+  readonly lastOutcome: InstallOutcome | null;
+}
+
+/** window.__ARENA__.snapshot().install（唯讀複本，供 E2E 檢核）。 */
+export interface InstallDebugSnapshot {
+  readonly os: InstallOs;
+  readonly formFactor: InstallFormFactor;
+  readonly browser: InstallBrowser;
+  readonly inAppBrowser: InAppBrowserId | null;
+  readonly standalone: boolean;
+  readonly guidePlatform: InstallPlatform;
+  readonly guide: InstallGuideVariant;
+  readonly titleHint: boolean;
+  readonly hintDismissed: boolean;
+  readonly promptAvailable: boolean;
+  readonly promptPending: boolean;
+  readonly lastOutcome: InstallOutcome | null;
+  /**
+   * manifest 連結狀態（src/game/install.ts 的 linkManifestWhenAllowed）：GitHub Pages 應為 'linked'；
+   * 網頁預覽 CSP（default-src 'none'、無 manifest-src）為 'skipped_csp'；啟動初期為 'pending'。
+   */
+  readonly manifestLink: 'pending' | 'linked' | 'skipped_csp' | 'skipped_error';
+}
+
 /** 畫布比例座標的矩形（0–1，原點左上）。 */
 export interface NormalizedRect {
   x: number;
@@ -431,7 +530,11 @@ export type UiIntent =
   | { readonly type: 'update_settings'; readonly settings: Partial<GameSettings> }
   /** 選角／場地畫面：.ui-showroom-window 相對畫布的比例矩形（版面或尺寸改變時重送；離開時送 null）。 */
   | { readonly type: 'showroom_viewport'; readonly rect: NormalizedRect | null }
-  | { readonly type: 'ui_sound'; readonly cue: UiSoundCue };
+  | { readonly type: 'ui_sound'; readonly cue: UiSoundCue }
+  /** 標題頁加入主畫面提示「不再顯示」：game 寫入 localStorage 並推送 titleHint = false。 */
+  | { readonly type: 'dismiss_install_hint' }
+  /** Android 一鍵安裝：promptAvailable 為 true 時呼叫暫存的 beforeinstallprompt.prompt()；否則忽略。 */
+  | { readonly type: 'request_install' };
 
 /** game → UI 的觸控綁定。 */
 export interface TouchUiBinding {
@@ -474,6 +577,12 @@ export interface GameUi {
    * 選角畫面重量測 .ui-showroom-window 並在比例矩形改變時重送 showroom_viewport。
    */
   syncViewport(box: ViewportBox): void;
+  /**
+   * 加入主畫面狀態：啟動時（首次 show 之前）與 beforeinstallprompt／appinstalled／display-mode 變化、
+   * 提示關閉、一鍵安裝結果後呼叫。標題提示依 titleHint 顯示；操作教學彈窗「加入主畫面」分頁依
+   * environment.guidePlatform 預設平台、guide 決定第 1 步引導、promptAvailable 決定一鍵安裝按鈕。
+   */
+  setInstallState(state: InstallUiState): void;
   /** 顯示無法恢復的錯誤（WebGL 失敗、素材載入失敗），提供返回標題。 */
   showError(message: string): void;
   dispose(): void;

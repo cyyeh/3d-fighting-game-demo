@@ -132,6 +132,8 @@ export function reduceFlow(state: FlowState, event: FlowEvent): FlowState {
     case 'update_settings':
     case 'showroom_viewport':
     case 'ui_sound':
+    case 'dismiss_install_hint':
+    case 'request_install':
       return state;
   }
 }

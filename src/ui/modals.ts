@@ -5,7 +5,13 @@
  */
 
 import { ROSTER, ROSTER_ORDER } from '../data/roster';
-import type { GameSettings, InputStatus, TouchControlsSetting, UiIntent } from '../game/contracts';
+import type {
+  GameSettings,
+  InputStatus,
+  InstallUiState,
+  TouchControlsSetting,
+  UiIntent,
+} from '../game/contracts';
 import type { QualityTier } from '../types/assets';
 import type { FighterId } from '../types/combat';
 import { button, clearElement, el, scrollElementIntoView, setTextIfChanged } from './dom';
@@ -15,9 +21,10 @@ import {
   FIGHTER_STAT_LABELS,
   formatMoveListTabLabel,
 } from './format';
+import { createInstallGuideView, type InstallGuideViewHandle } from './installGuideView';
 import { buildTouchControlRows, formatTouchControlsSetting } from './touchModel';
 
-export type GuideTabId = 'controls' | 'touch' | 'moves' | 'rules';
+export type GuideTabId = 'controls' | 'touch' | 'moves' | 'rules' | 'install';
 
 export interface ModalHostContext {
   emit(intent: UiIntent): void;
@@ -25,6 +32,7 @@ export interface ModalHostContext {
   getInputStatus(): InputStatus;
   getHighlightedFighters(): readonly FighterId[];
   isTouchActive(): boolean;
+  getInstallState(): InstallUiState;
 }
 
 export interface ModalController {
@@ -36,6 +44,7 @@ export interface ModalController {
   syncSettings(settings: Readonly<GameSettings>): void;
   syncInputStatus(status: InputStatus): void;
   syncTouchState(): void;
+  syncInstallState(state: InstallUiState): void;
 }
 
 const QUALITY_OPTIONS: readonly { readonly value: QualityTier; readonly label: string; readonly hint: string }[] = [
@@ -100,8 +109,16 @@ export function createModalController(ctx: ModalHostContext): ModalController {
   let settingsRefs: SettingsDomRefs | null = null;
   let guideControlsRefs: GuideControlsDomRefs | null = null;
   let guideTouchRefs: GuideTouchDomRefs | null = null;
+  let installGuideHandle: InstallGuideViewHandle | null = null;
 
   const playHover = (): void => ctx.emit({ type: 'ui_sound', cue: 'hover' });
+
+  const disposeInstallGuide = (): void => {
+    if (installGuideHandle) {
+      installGuideHandle.dispose();
+      installGuideHandle = null;
+    }
+  };
 
   const close = (): void => {
     if (mode === 'none') return;
@@ -109,6 +126,7 @@ export function createModalController(ctx: ModalHostContext): ModalController {
     settingsRefs = null;
     guideControlsRefs = null;
     guideTouchRefs = null;
+    disposeInstallGuide();
     backdrop.classList.add('is-hidden');
     clearElement(dialog);
   };
@@ -200,6 +218,7 @@ export function createModalController(ctx: ModalHostContext): ModalController {
   };
 
   const mountSettings = (): void => {
+    disposeInstallGuide();
     clearElement(dialog);
     guideControlsRefs = null;
     guideTouchRefs = null;
@@ -750,7 +769,20 @@ export function createModalController(ctx: ModalHostContext): ModalController {
     });
   };
 
+  const renderGuideInstallTab = (): HTMLElement => {
+    guideControlsRefs = null;
+    guideTouchRefs = null;
+    disposeInstallGuide();
+    installGuideHandle = createInstallGuideView({
+      initialInstallState: ctx.getInstallState(),
+      emit: ctx.emit,
+      onHover: playHover,
+    });
+    return installGuideHandle.element;
+  };
+
   const renderGuide = (): void => {
+    disposeInstallGuide();
     clearElement(dialog);
     settingsRefs = null;
     const header = el('div', {
@@ -769,50 +801,42 @@ export function createModalController(ctx: ModalHostContext): ModalController {
       ],
     });
 
+    const tabDefs: readonly { readonly id: GuideTabId; readonly label: string }[] = [
+      { id: 'controls', label: '鍵位與手把配置' },
+      { id: 'touch', label: '行動觸控操作' },
+      { id: 'moves', label: formatMoveListTabLabel() },
+      { id: 'rules', label: '核心戰鬥規則' },
+      { id: 'install', label: '加入主畫面' },
+    ];
+
+    let activeTabBtn: HTMLButtonElement | null = null;
     const tabs = el('div', {
       className: 'ui-modal-tabs',
-      children: [
-        button(
-          '鍵位與手把配置',
-          `ui-tab-btn ${guideTab === 'controls' ? 'is-active' : ''}`,
+      attrs: { role: 'tablist', 'aria-label': '教學與出招表分頁' },
+      children: tabDefs.map((def) => {
+        const active = guideTab === def.id;
+        const tabBtn = button(
+          def.label,
+          `ui-tab-btn ${active ? 'is-active' : ''}`,
           () => {
             ctx.emit({ type: 'ui_sound', cue: 'confirm' });
-            guideTab = 'controls';
+            guideTab = def.id;
             renderGuide();
           },
-          { onHover: playHover },
-        ),
-        button(
-          '行動觸控操作',
-          `ui-tab-btn ${guideTab === 'touch' ? 'is-active' : ''}`,
-          () => {
-            ctx.emit({ type: 'ui_sound', cue: 'confirm' });
-            guideTab = 'touch';
-            renderGuide();
+          {
+            onHover: playHover,
+            attrs: {
+              id: `ui-guide-tab-${def.id}`,
+              role: 'tab',
+              'aria-selected': String(active),
+              'aria-controls': 'ui-guide-tabpanel',
+              'data-guide-tab': def.id,
+            },
           },
-          { onHover: playHover },
-        ),
-        button(
-          formatMoveListTabLabel(),
-          `ui-tab-btn ${guideTab === 'moves' ? 'is-active' : ''}`,
-          () => {
-            ctx.emit({ type: 'ui_sound', cue: 'confirm' });
-            guideTab = 'moves';
-            renderGuide();
-          },
-          { onHover: playHover },
-        ),
-        button(
-          '核心戰鬥規則',
-          `ui-tab-btn ${guideTab === 'rules' ? 'is-active' : ''}`,
-          () => {
-            ctx.emit({ type: 'ui_sound', cue: 'confirm' });
-            guideTab = 'rules';
-            renderGuide();
-          },
-          { onHover: playHover },
-        ),
-      ],
+        );
+        if (active) activeTabBtn = tabBtn;
+        return tabBtn;
+      }),
     });
 
     const content =
@@ -822,7 +846,13 @@ export function createModalController(ctx: ModalHostContext): ModalController {
           ? renderGuideTouchTab()
           : guideTab === 'moves'
             ? renderGuideMovesTab()
-            : renderGuideRulesTab();
+            : guideTab === 'rules'
+              ? renderGuideRulesTab()
+              : renderGuideInstallTab();
+
+    content.id = 'ui-guide-tabpanel';
+    content.setAttribute('role', 'tabpanel');
+    content.setAttribute('aria-labelledby', `ui-guide-tab-${guideTab}`);
 
     const body = el('div', {
       className: 'ui-modal-body ui-guide-body',
@@ -830,6 +860,15 @@ export function createModalController(ctx: ModalHostContext): ModalController {
     });
 
     dialog.append(header, body);
+    if (activeTabBtn) {
+      const targetTab = activeTabBtn;
+      scrollElementIntoView(targetTab, { block: 'nearest', inline: 'center', instant: true });
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() =>
+          scrollElementIntoView(targetTab, { block: 'nearest', inline: 'center', instant: true }),
+        );
+      }
+    }
   };
 
   return {
@@ -858,6 +897,11 @@ export function createModalController(ctx: ModalHostContext): ModalController {
     },
     syncTouchState() {
       applyTouchSummaryInPlace();
+    },
+    syncInstallState(state) {
+      if (mode === 'guide' && guideTab === 'install') {
+        installGuideHandle?.syncInstallState(state);
+      }
     },
   };
 }

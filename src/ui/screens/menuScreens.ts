@@ -4,7 +4,7 @@
 
 import { ROSTER, ROSTER_ORDER } from '../../data/roster';
 import { STAGES, STAGE_ORDER } from '../../data/stages';
-import type { InputStatus, MatchSummary, UiIntent } from '../../game/contracts';
+import type { InputStatus, InstallUiState, MatchSummary, UiIntent } from '../../game/contracts';
 import { ARENA_GEOMETRY } from '../../types/stage';
 import type { FighterId, GameMode, StageId } from '../../types/combat';
 import {
@@ -16,6 +16,11 @@ import {
   setTextIfChanged,
 } from '../dom';
 import { formatRoundEndReason, formatTitleSubtitle, LOADING_TIPS } from '../format';
+import {
+  resolveTitleInstallBannerCopy,
+  shouldShowTitleInstallHint,
+} from '../installGuideModel';
+import { createInstallMiniIcon } from '../installGuideView';
 import type { GuideTabId } from '../modals';
 import { pickRandomStage, stepStageSelection, type GridNavDirection } from '../selectState';
 
@@ -24,11 +29,16 @@ export interface MenuScreenContext {
   openSettings(): void;
   openGuide(tab?: GuideTabId, fighter?: FighterId): void;
   getInputStatus(): InputStatus;
+  getInstallState(): InstallUiState;
 }
 
 export interface InputAwareScreenHandle {
   readonly element: HTMLElement;
   syncInputStatus(status: InputStatus): void;
+}
+
+export interface TitleScreenHandle extends InputAwareScreenHandle {
+  syncInstallState(state: InstallUiState): void;
 }
 
 export interface StageSelectHandle {
@@ -50,7 +60,7 @@ function stageGradient(stageId: StageId): string {
   return `linear-gradient(135deg, ${c0} 0%, ${c3} 45%, ${c1} 76%, ${c2} 100%)`;
 }
 
-export function renderTitleScreen(ctx: MenuScreenContext): InputAwareScreenHandle {
+export function renderTitleScreen(ctx: MenuScreenContext): TitleScreenHandle {
   const hover = (): void => ctx.emit({ type: 'ui_sound', cue: 'hover' });
   const inputStatus = ctx.getInputStatus();
 
@@ -131,6 +141,107 @@ export function renderTitleScreen(ctx: MenuScreenContext): InputAwareScreenHandl
     ],
   });
 
+  const installBadge = el('span', { className: 'ui-install-banner-badge' });
+  const installHeadline = el('strong', { className: 'ui-install-banner-title' });
+  const installDetail = el('span', { className: 'ui-install-banner-detail' });
+
+  const installOneTapBtn = button(
+    '一鍵安裝',
+    'ui-btn ui-btn-primary ui-btn-xs ui-install-banner-onetap is-hidden',
+    () => {
+      // 同步送出以保留瀏覽器 user gesture 上下文
+      ctx.emit({ type: 'request_install' });
+      ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+    },
+    { onHover: hover, attrs: { 'data-install-action': 'one-tap' } },
+  );
+
+  const installGuideBtn = button(
+    '動畫教學',
+    'ui-btn ui-btn-accent ui-btn-xs ui-install-banner-guide',
+    () => {
+      ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+      ctx.openGuide('install');
+    },
+    { onHover: hover, attrs: { 'data-install-action': 'open-guide' } },
+  );
+
+  const installDismissBtn = button(
+    '不再顯示',
+    'ui-btn ui-btn-ghost ui-btn-xs ui-install-banner-dismiss',
+    () => {
+      ctx.emit({ type: 'ui_sound', cue: 'back' });
+      ctx.emit({ type: 'dismiss_install_hint' });
+    },
+    {
+      onHover: hover,
+      attrs: {
+        'data-install-action': 'dismiss-hint',
+        'aria-label': '永久關閉加入主畫面提示',
+      },
+    },
+  );
+
+  const installBanner = el('aside', {
+    className: 'ui-install-banner is-hidden',
+    attrs: {
+      role: 'region',
+      'aria-label': '加入主畫面快捷提示',
+    },
+    dataset: {
+      installBanner: 'title',
+      installVisible: 'false',
+    },
+    children: [
+      el('div', {
+        className: 'ui-install-banner-lead',
+        children: [
+          el('span', {
+            className: 'ui-install-banner-icon',
+            attrs: { 'aria-hidden': 'true' },
+            children: [createInstallMiniIcon()],
+          }),
+          el('div', {
+            className: 'ui-install-banner-copy',
+            children: [
+              el('div', {
+                className: 'ui-install-banner-head',
+                children: [installBadge, installHeadline],
+              }),
+              installDetail,
+            ],
+          }),
+        ],
+      }),
+      el('div', {
+        className: 'ui-install-banner-actions',
+        children: [installOneTapBtn, installGuideBtn, installDismissBtn],
+      }),
+    ],
+  });
+
+  const applyInstallState = (state: InstallUiState): void => {
+    const visible = shouldShowTitleInstallHint('title', state);
+    installBanner.classList.toggle('is-hidden', !visible);
+    installBanner.dataset.installVisible = String(visible);
+    installBanner.dataset.installOs = state.environment.os;
+    installBanner.dataset.installGuide = state.environment.guide;
+    installBanner.dataset.promptAvailable = String(state.promptAvailable);
+    if (!visible) return;
+
+    const copy = resolveTitleInstallBannerCopy(state);
+    setTextIfChanged(installBadge, copy.badge);
+    setTextIfChanged(installHeadline, copy.headline);
+    setTextIfChanged(installDetail, copy.detail);
+    setTextIfChanged(installGuideBtn, copy.guideButtonLabel);
+
+    installOneTapBtn.classList.toggle('is-hidden', !copy.showOneTap);
+    installOneTapBtn.disabled = copy.oneTapDisabled;
+    setTextIfChanged(installOneTapBtn, copy.oneTapLabel);
+  };
+
+  applyInstallState(ctx.getInstallState());
+
   const element = el('section', {
     className: 'ui-screen ui-screen-title',
     children: [
@@ -144,6 +255,7 @@ export function renderTitleScreen(ctx: MenuScreenContext): InputAwareScreenHandl
             text: formatTitleSubtitle(),
           }),
           primaryActions,
+          installBanner,
         ],
       }),
       rosterPreview,
@@ -155,6 +267,9 @@ export function renderTitleScreen(ctx: MenuScreenContext): InputAwareScreenHandl
     element,
     syncInputStatus(status) {
       setTextIfChanged(gpPill, formatTitleGp(status));
+    },
+    syncInstallState(state) {
+      applyInstallState(state);
     },
   };
 }

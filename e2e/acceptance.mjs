@@ -4,11 +4,13 @@
  *
  * 用法：
  *   npm run build && npm run e2e                 完整驗收（12 職業 × 12 場地：標題／選角／選場地遍歷、PvE 基礎／進階、PvP BO3、KO、
- *                                                再戰／換角、12 職業出招表、60 FPS 與 GPU 零洩漏迴圈）
+ *                                                再戰／換角、12 職業出招表、60 FPS 與 GPU 零洩漏迴圈）；加入主畫面（e2e/installAudit.mjs）：
+ *                                                manifest／icons HTTP 200、Web App meta、預覽 CSP 下 skipped_csp 與 Pages 情境 linked、
+ *                                                桌機提示隱藏、教學常駐分頁 iOS／Android 3 步驟、R2、reduced-motion、零 Worker／Service Worker
  *   npm run e2e -- --quick                       快速冒煙（不打滿 BO3）
  *   npm run e2e -- --headed                      開啟可視瀏覽器
  *   npm run e2e -- --swiftshader                 強制軟體算繪（沒有 GPU 的 CI）
- *   npm run e2e -- --no-csp                      不套用網頁預覽代理的 Content-Security-Policy（預設套用）
+ *   npm run e2e -- --no-csp                      不套用網頁預覽代理的 Content-Security-Policy（預設對所有同源 text/html 回應套用，含 HEAD／fetch）
  *   npm run e2e -- --no-proxy                    不模擬預覽代理的併發上限（預設：同時 ≥ 12 個請求回 429，素材延遲 120 ms）
  *   E2E_PORT=4319 E2E_GPU=auto|swiftshader       環境變數覆寫
  *
@@ -23,6 +25,21 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
+import {
+  BANNER,
+  GUIDE_ROOT,
+  auditInPageIcons,
+  auditInstallGuide,
+  auditReducedMotion,
+  auditTitleBanner,
+  auditWebAppFiles,
+  auditWebAppHead,
+  closeGuide,
+  e2eGuardsInit,
+  isHtmlResponse,
+  openGuideFromMenu,
+  workerSnapshot,
+} from './installAudit.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ARGS = new Set(process.argv.slice(2));
@@ -277,8 +294,10 @@ function pageInstrumentation() {
 
 let page;
 let cdp;
-const issues = { consoleErrors: [], consoleWarnings: [], pageErrors: [], requestFailed: [], badStatus: [], external: [] };
+const issues = { consoleErrors: [], consoleWarnings: [], pageErrors: [], requestFailed: [], badStatus: [], external: [], workers: [], serviceWorkers: [] };
 const requestedPaths = new Set();
+/** 加入主畫面：Node 端讀到的 manifest 與全部引用圖示（供頁內經代理再驗一次）。 */
+let webApp = { manifest: null, iconRefs: [] };
 
 const snap = () => page.evaluate(() => (window.__ARENA__ ? window.__ARENA__.snapshot() : null));
 const glLive = () => page.evaluate(() => window.__e2eGl.live());
@@ -402,7 +421,8 @@ function rgbDiff(a, b) {
 /** 操作教學「N 職業出招表與機制」分頁：逐一切換 12 職業分頁，檢查名稱、機制與 8 招（含 1 招必殺）。 */
 async function auditMoveGuide(scope, highlighted = []) {
   const modal = page.locator('.ui-modal-backdrop:not(.is-hidden)');
-  await modal.getByRole('button', { name: `${FIGHTER_IDS.length} 職業出招表與機制`, exact: true }).click();
+  // 教學分頁為 role="tab"（上游 L2/L6 ARIA 修正：tablist／tab／tabpanel）
+  await modal.getByRole('tab', { name: `${FIGHTER_IDS.length} 職業出招表與機制`, exact: true }).click();
   const tabs = modal.locator('.ui-fighter-tabs [role="tab"]');
   check(`${scope}：出招表分頁標籤「${FIGHTER_IDS.length} 職業出招表與機制」且有 ${FIGHTER_IDS.length} 個職業分頁`, (await tabs.count()) === FIGHTER_IDS.length, `${await tabs.count()} 個`);
   const bad = [];
@@ -569,11 +589,52 @@ async function fight(bots, { durationMs, stopWhen, sample }) {
 // 驗收情境
 // ---------------------------------------------------------------------------
 
+/**
+ * GitHub Pages 情境（無預覽 CSP，獨立 context 不經代理）：App 讀到無 CSP 的 HEAD 回應後把 manifest 連結插入 <head>，
+ * Chromium Page.getAppManifest 解析零錯誤；全程零 Console 錯誤（併入全程統計）。
+ */
+async function scenarioPagesManifest(browser) {
+  log('情境 0：GitHub Pages 情境（無 CSP）manifest 連結');
+  const context = await browser.newContext({ viewport: VIEWPORT, deviceScaleFactor: 1 });
+  await context.addInitScript(e2eGuardsInit, { logCsp: true });
+  const p = await context.newPage();
+  p.on('console', (m) => {
+    if (m.type() === 'error') issues.consoleErrors.push(`[Pages] ${m.text()}`);
+  });
+  p.on('pageerror', (e) => issues.pageErrors.push(`[Pages] ${String(e?.stack ?? e)}`));
+  p.on('response', (r) => {
+    if (r.status() >= 400) issues.badStatus.push(`[Pages] ${r.status()} ${r.url()}`);
+  });
+  try {
+    const c = await context.newCDPSession(p);
+    await p.goto(`${ORIGIN}/`, { waitUntil: 'load' });
+    await p.waitForFunction(() => window.__ARENA__?.snapshot?.().screen === 'title', null, { timeout: 30000 });
+    await auditWebAppHead(p, check, { label: 'Pages（無 CSP）', csp: false, cdp: c, fighterNames: Object.values(FIGHTERS) });
+  } finally {
+    await context.close().catch(() => {});
+  }
+}
+
+/** 桌機加入主畫面：環境偵測、提示隱藏、Web App meta／預覽 CSP 下不連結 manifest、常駐教學分頁與 reduced-motion。 */
+async function scenarioDesktopInstall() {
+  const s = await snap();
+  const inst = s.install ?? {};
+  check(
+    '桌機加入主畫面偵測：os=other、formFactor=desktop、guide=unsupported、預設教學平台 iOS、非 standalone',
+    inst.os === 'other' && inst.formFactor === 'desktop' && inst.guide === 'unsupported' && inst.guidePlatform === 'ios' && inst.standalone === false,
+    inst,
+  );
+  await auditTitleBanner(page, check, { label: '桌機 1366×768', expect: { visible: false, reason: '桌機不顯示' } });
+  await auditWebAppHead(page, check, { label: `桌機 1366×768${APPLY_CSP ? '（預覽 CSP）' : ''}`, csp: APPLY_CSP, cdp, fighterNames: Object.values(FIGHTERS) });
+  await auditInPageIcons(page, check, { label: '桌機 1366×768', iconRefs: webApp.iconRefs });
+}
+
 async function scenarioTitleAndGuides() {
   log('情境 1：標題（12 職業展示）、教學出招表、系統設定');
   await page.goto(`${ORIGIN}/`, { waitUntil: 'load' });
   const s = await waitScreen('title', 20000);
   check('標題畫面載入（__ARENA__ 快照 screen=title）', s.screen === 'title');
+  await scenarioDesktopInstall();
   check('標題文字「職業競技場 3D 格鬥」', await page.getByRole('heading', { name: '職業競技場 3D 格鬥' }).isVisible());
   check('WebGL canvas 已掛載', (await page.locator('#stage-host canvas').count()) === 1);
   check(
@@ -639,7 +700,7 @@ async function scenarioTitleAndGuides() {
   await clickButton('操作教學與出招表');
   check('操作教學與出招表彈窗開啟', await visible('.ui-modal-backdrop:not(.is-hidden) .ui-modal-title'));
   for (const tab of ['鍵位與手把配置', '行動觸控操作', `${FIGHTER_IDS.length} 職業出招表與機制`, '核心戰鬥規則']) {
-    await clickButton(tab);
+    await page.locator('.ui-modal-backdrop:not(.is-hidden)').getByRole('tab', { name: tab, exact: true }).click();
     const text = await page.locator('.ui-modal-backdrop:not(.is-hidden) .ui-modal-body').innerText();
     check(`教學分頁「${tab}」有內容`, text.trim().length > 40, `${text.trim().length} 字`);
     if (tab.endsWith('職業出招表與機制')) {
@@ -647,8 +708,23 @@ async function scenarioTitleAndGuides() {
       await auditMoveGuide('標題教學');
     }
   }
+  // 加入主畫面常駐分頁：桌機預設 iOS 3 步驟，可切 Android；自動播放、暫停、6 場景版面與 R2
+  await page.locator('.ui-modal-backdrop:not(.is-hidden) [data-guide-tab="install"]').click();
+  await auditInstallGuide(page, check, {
+    label: '桌機 1366×768 教學',
+    tap: false,
+    autoAdvance: true,
+    expect: { platform: 'ios', variant: 'unsupported', standalone: false, scene1: 'ios-step-1-bottom', otherScene1: 'android-step-1-menu', notice: { tone: 'info', re: /桌機預覽/ } },
+  });
+  await screenshot('02b-guide-install');
   await closeModal();
   check('教學彈窗關閉', !(await visible('.ui-modal-backdrop:not(.is-hidden)')));
+  // prefers-reduced-motion: reduce 重新開啟教學：預設暫停、動畫全停、不自動前進
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await openGuideFromMenu(page, false);
+  await auditReducedMotion(page, check, { label: '桌機 1366×768' });
+  await closeGuide(page, false);
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
 
   await clickButton('系統設定');
   check('系統設定彈窗開啟', await visible('.ui-modal-backdrop:not(.is-hidden) .ui-settings-body'));
@@ -1016,6 +1092,10 @@ async function scenarioPauseMenu() {
   const inMatch = (await snap()).fighters;
   await auditMoveGuide('暫停出招表', inMatch);
   await screenshot('pause-guide');
+  // 對戰中：教學彈窗「加入主畫面」常駐分頁仍可重看，標題提示不出現
+  await page.locator('.ui-modal-backdrop:not(.is-hidden) [data-guide-tab="install"]').click();
+  const guideInBattle = await page.locator(GUIDE_ROOT).first().waitFor({ state: 'visible', timeout: 5000 }).then(() => true, () => false);
+  check('暫停內教學「加入主畫面」常駐分頁可重看，且對戰中標題提示不顯示', guideInBattle && !(await page.locator(BANNER).first().isVisible()) && (await snap()).screen === 'battle');
   await closeModal();
   await page.locator('.ui-pause-overlay').getByRole('button', { name: '繼續對戰', exact: true }).click();
   const s = await waitFor((x) => x.paused === false, 'resume');
@@ -1168,6 +1248,8 @@ async function main() {
   try {
     const context = await browser.newContext({ viewport: VIEWPORT, deviceScaleFactor: 1 });
     await context.addInitScript(pageInstrumentation);
+    await context.addInitScript(e2eGuardsInit, { logCsp: false });
+    context.on('serviceworker', (w) => issues.serviceWorkers.push(w.url()));
     await context.addInitScript(() => {
       document.addEventListener('securitypolicyviolation', (e) => {
         console.error(`[CSP] ${e.violatedDirective} blocked ${e.blockedURI || '(inline/eval)'}`);
@@ -1179,7 +1261,6 @@ async function main() {
         const request = route.request();
         const url = new URL(request.url());
         if (url.protocol === 'blob:' || url.protocol === 'data:' || url.origin !== ORIGIN) return route.continue();
-        const isDocument = request.resourceType() === 'document';
         if (EMULATE_PROXY) {
           proxyStats.requests += 1;
           if (inflight >= PROXY_MAX_INFLIGHT) {
@@ -1193,7 +1274,8 @@ async function main() {
           if (EMULATE_PROXY && url.pathname.includes('/assets/') && PROXY_ASSET_LATENCY_MS > 0) await sleep(PROXY_ASSET_LATENCY_MS);
           const response = await route.fetch();
           const headers = { ...response.headers() };
-          if (isDocument && APPLY_CSP) headers['content-security-policy'] = PREVIEW_CSP;
+          // R1：與真實預覽代理一致，所有同源 text/html 回應（導覽、App 讀 CSP 的 HEAD／fetch）都帶 PREVIEW_CSP
+          if (APPLY_CSP && isHtmlResponse(request, headers)) headers['content-security-policy'] = PREVIEW_CSP;
           await route.fulfill({ response, headers });
         } catch {
           await route.abort().catch(() => {});
@@ -1210,6 +1292,7 @@ async function main() {
       else if (m.type() === 'warning') issues.consoleWarnings.push(entry);
     });
     page.on('pageerror', (e) => issues.pageErrors.push(String(e?.stack ?? e)));
+    page.on('worker', (w) => issues.workers.push(w.url()));
     page.on('requestfailed', (r) => issues.requestFailed.push(`${r.url()} ${r.failure()?.errorText ?? ''}`));
     page.on('response', (r) => {
       if (r.status() >= 400) issues.badStatus.push(`${r.status()} ${r.url()}`);
@@ -1254,6 +1337,11 @@ async function main() {
       Boolean(threeChunk && appChunk && threeChunk !== appChunk && threeBytes > 100_000 && appBytes > 50_000),
       perf.chunks,
     );
+
+    // 0c. 加入主畫面：public/assets 僅 characters/stages、dist 零 Worker、manifest 與全部引用圖示 HTTP 200
+    webApp = await auditWebAppFiles({ root: ROOT, origin: ORIGIN, check });
+    // 0d. GitHub Pages 情境（無 CSP）：manifest 由 App 連結且 Chromium 解析零錯誤
+    await scenarioPagesManifest(browser);
 
     // 1. 標題／模式
     await scenarioTitleAndGuides();
@@ -1399,7 +1487,15 @@ async function main() {
   } finally {
     // 全程錯誤統計
     const glInvalidOps = [...issues.consoleErrors, ...issues.consoleWarnings].filter((m) => /INVALID_OPERATION/i.test(m));
+    const cspErrors = [...issues.consoleErrors, ...issues.consoleWarnings].filter((m) => /\[CSP\]|Content Security Policy/i.test(m));
     check('全程零 Console error', issues.consoleErrors.length === 0, issues.consoleErrors.slice(0, 5).join(' | '));
+    check(`全程零 CSP 違規（${APPLY_CSP ? '所有同源 HTML／HEAD 回應套用預覽 CSP' : '未套用 CSP'}）`, cspErrors.length === 0, cspErrors.slice(0, 5).join(' | '));
+    const workerState = page ? await workerSnapshot(page).catch((e) => ({ error: String(e) })) : null;
+    check(
+      '全程零 Worker／Service Worker（Playwright worker／serviceworker 事件、建構攔截、getRegistrations）',
+      issues.workers.length === 0 && issues.serviceWorkers.length === 0 && workerState?.guards && workerState.guards.worker === 0 && workerState.guards.sharedWorker === 0 && workerState.guards.serviceWorkerRegister === 0 && (workerState.registrations === 0 || workerState.registrations === null) && !workerState.controller,
+      { workers: issues.workers, serviceWorkers: issues.serviceWorkers, ...workerState },
+    );
     check('全程零 WebGL INVALID_OPERATION 錯誤或警告', glInvalidOps.length === 0, glInvalidOps.slice(0, 5).join(' | '));
     check('全程零未捕獲例外（pageerror）', issues.pageErrors.length === 0, issues.pageErrors.slice(0, 3).join(' | '));
     check('全程零 404／HTTP ≥ 400', issues.badStatus.length === 0, issues.badStatus.slice(0, 5).join(' | '));

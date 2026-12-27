@@ -2121,6 +2121,11 @@
   border-bottom: 1px solid var(--ui-border);
 }
 
+.ui-modal-header .ui-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .ui-modal-title {
   margin: 2px 0 0;
   font-size: 20px;
@@ -2860,6 +2865,571 @@
 }
 
 /* --------------------------------------------------------------------------
+ * Add to Home Screen — Title Compact Banner & Animated Step Guide Modal Tab
+ * Zero backdrop-filter (mobile GPU safe), z-index strictly below portrait overlay (55).
+ * -------------------------------------------------------------------------- */
+
+.ui-install-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+  padding: 9px 12px;
+  border-radius: var(--ui-radius-md);
+  background: linear-gradient(135deg, rgba(16, 23, 36, 0.95) 0%, rgba(13, 18, 28, 0.96) 100%);
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  border-left: 3px solid var(--ui-accent);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.36);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.ui-install-banner-lead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ui-install-banner-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 6px;
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  color: #bae6fd;
+  flex-shrink: 0;
+}
+
+.ui-install-mini-svg {
+  display: block;
+}
+
+.ui-install-banner-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ui-install-banner-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.ui-install-banner-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: rgba(255, 122, 26, 0.2);
+  border: 1px solid rgba(255, 122, 26, 0.5);
+  color: #fdba74;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ui-install-banner-title {
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--ui-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ui-install-banner-detail {
+  font-size: 11.5px;
+  color: var(--ui-text-muted);
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ui-install-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.ui-install-banner-actions .ui-btn {
+  min-height: 36px;
+  padding: 6px 12px;
+  white-space: nowrap;
+}
+
+.ui-install-banner-dismiss {
+  margin-left: 4px;
+}
+
+/* Modal Install Guide Tab */
+.ui-install-guide {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ui-install-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ui-install-platform-switch {
+  flex-shrink: 0;
+}
+
+.ui-install-env-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 260px;
+  min-width: 0;
+  padding: 7px 11px;
+  border-radius: var(--ui-radius-sm);
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  font-size: 12px;
+  line-height: 1.4;
+  color: #e0f2fe;
+}
+
+.ui-install-env-notice[data-tone='warn'] {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fef3c7;
+}
+
+.ui-install-env-notice[data-tone='ok'] {
+  background: rgba(45, 212, 136, 0.14);
+  border-color: rgba(45, 212, 136, 0.45);
+  color: #dcfce7;
+}
+
+.ui-install-env-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 3px;
+  background: rgba(11, 14, 20, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  font-size: 11px;
+  font-weight: 800;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ui-install-env-text {
+  min-width: 0;
+}
+
+.ui-install-onetap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border-radius: var(--ui-radius-md);
+  background: rgba(255, 122, 26, 0.12);
+  border: 1px solid rgba(255, 122, 26, 0.42);
+}
+
+.ui-install-onetap[data-tone='ok'] {
+  background: rgba(45, 212, 136, 0.12);
+  border-color: rgba(45, 212, 136, 0.45);
+}
+
+.ui-install-onetap[data-tone='muted'] {
+  background: rgba(148, 163, 184, 0.1);
+  border-color: rgba(148, 163, 184, 0.28);
+}
+
+.ui-install-onetap-text {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ui-text);
+  line-height: 1.4;
+}
+
+.ui-install-onetap-btn {
+  flex-shrink: 0;
+}
+
+.ui-install-onetap-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.ui-install-layout {
+  display: grid;
+  grid-template-columns: minmax(260px, 1.02fr) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.ui-install-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 12px;
+  border-radius: var(--ui-radius-md);
+  background: rgba(10, 15, 24, 0.92);
+  border: 1px solid var(--ui-border-strong);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.ui-install-stage-canvas {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  aspect-ratio: 280 / 166;
+  max-height: 220px;
+  overflow: hidden;
+  border-radius: 8px;
+}
+
+.ui-install-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+}
+
+.ui-install-stage-caption {
+  font-size: 12.5px;
+  font-weight: 800;
+  color: var(--ui-accent-bright);
+  text-align: center;
+  letter-spacing: 0.02em;
+}
+
+.ui-install-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+
+.ui-install-controls .ui-btn {
+  min-height: 32px;
+  padding: 4px 9px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ui-install-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.ui-install-step-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--ui-border);
+  background: rgba(18, 24, 36, 0.9);
+  color: var(--ui-text-muted);
+  font-family: var(--ui-font-mono);
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.ui-install-step-dot.is-active {
+  background: rgba(255, 122, 26, 0.24);
+  border-color: var(--ui-accent);
+  color: #ffffff;
+}
+
+.ui-install-steps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ui-install-step-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: var(--ui-radius-md);
+  border: 1px solid var(--ui-border);
+  background: rgba(18, 24, 36, 0.86);
+  color: var(--ui-text);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.ui-install-step-card:hover {
+  border-color: rgba(255, 255, 255, 0.28);
+  background: rgba(25, 33, 49, 0.94);
+}
+
+.ui-install-step-card.is-active {
+  border-color: var(--ui-accent);
+  background: linear-gradient(135deg, rgba(255, 122, 26, 0.16) 0%, rgba(18, 24, 36, 0.94) 100%);
+  box-shadow: inset 3px 0 0 var(--ui-accent);
+}
+
+.ui-install-step-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.ui-install-step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--ui-text);
+  font-family: var(--ui-font-mono);
+  font-size: 12px;
+  font-weight: 800;
+  flex-shrink: 0;
+}
+
+.ui-install-step-card.is-active .ui-install-step-num {
+  background: var(--ui-accent);
+  color: #ffffff;
+}
+
+.ui-install-step-title {
+  flex: 1 1 auto;
+  font-size: 13.5px;
+  font-weight: 800;
+  line-height: 1.3;
+  color: var(--ui-text);
+}
+
+.ui-install-step-badge {
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  color: #bae6fd;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ui-install-step-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ui-text-muted);
+}
+
+.ui-install-step-hint {
+  font-size: 11px;
+  line-height: 1.4;
+  color: #93c5fd;
+}
+
+/* Pure CSS + SVG Step Keyframe Animations */
+.ui-install-svg .ig-pulse-ring,
+.ui-install-svg .ig-pulse-ring-delayed,
+.ui-install-svg .ig-tap-dot,
+.ui-install-svg .ig-sheet-slide,
+.ui-install-svg .ig-scroll-up,
+.ui-install-svg .ig-dropdown-pop,
+.ui-install-svg .ig-row-highlight,
+.ui-install-svg .ig-flow-arrow,
+.ui-install-svg .ig-app-launch {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.ui-install-svg .ig-pulse-ring {
+  animation: igPulseRing 1.8s cubic-bezier(0.2, 0.7, 0.3, 1) infinite;
+}
+
+.ui-install-svg .ig-pulse-ring-delayed {
+  animation: igPulseRing 1.8s cubic-bezier(0.2, 0.7, 0.3, 1) 0.65s infinite;
+}
+
+.ui-install-svg .ig-tap-dot {
+  animation: igTapDot 1.8s ease-in-out infinite;
+}
+
+.ui-install-svg .ig-sheet-slide {
+  animation: igSheetSlide 2.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.ui-install-svg .ig-scroll-up {
+  animation: igScrollUp 1.5s ease-in-out infinite;
+}
+
+.ui-install-svg .ig-dropdown-pop {
+  transform-origin: top right;
+  animation: igDropdownPop 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.ui-install-svg .ig-row-highlight {
+  animation: igRowHighlight 1.8s ease-in-out infinite;
+}
+
+.ui-install-svg .ig-flow-arrow {
+  animation: igFlowArrow 1.4s ease-in-out infinite;
+}
+
+.ui-install-svg .ig-app-launch {
+  animation: igAppLaunch 2.2s ease-in-out infinite;
+}
+
+.ui-install-guide.is-paused .ui-install-svg .ig-pulse-ring,
+.ui-install-guide.is-paused .ui-install-svg .ig-pulse-ring-delayed,
+.ui-install-guide.is-paused .ui-install-svg .ig-tap-dot,
+.ui-install-guide.is-paused .ui-install-svg .ig-sheet-slide,
+.ui-install-guide.is-paused .ui-install-svg .ig-scroll-up,
+.ui-install-guide.is-paused .ui-install-svg .ig-dropdown-pop,
+.ui-install-guide.is-paused .ui-install-svg .ig-row-highlight,
+.ui-install-guide.is-paused .ui-install-svg .ig-flow-arrow,
+.ui-install-guide.is-paused .ui-install-svg .ig-app-launch {
+  animation-play-state: paused;
+}
+
+@keyframes igPulseRing {
+  0% {
+    opacity: 0.92;
+    transform: scale(0.55);
+  }
+  70% {
+    opacity: 0.12;
+    transform: scale(1.45);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.6);
+  }
+}
+
+@keyframes igTapDot {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  35% {
+    transform: scale(0.76);
+  }
+  65% {
+    transform: scale(1.1);
+  }
+}
+
+@keyframes igSheetSlide {
+  0% {
+    opacity: 0.35;
+    transform: translateY(22px);
+  }
+  30%,
+  85% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  100% {
+    opacity: 0.85;
+    transform: translateY(0);
+  }
+}
+
+@keyframes igScrollUp {
+  0%,
+  100% {
+    transform: translateY(2px);
+    opacity: 0.65;
+  }
+  50% {
+    transform: translateY(-4px);
+    opacity: 1;
+  }
+}
+
+@keyframes igDropdownPop {
+  0% {
+    opacity: 0.3;
+    transform: scale(0.88);
+  }
+  28%,
+  88% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0.92;
+    transform: scale(1);
+  }
+}
+
+@keyframes igRowHighlight {
+  0%,
+  100% {
+    fill-opacity: 0.2;
+  }
+  50% {
+    fill-opacity: 0.42;
+  }
+}
+
+@keyframes igFlowArrow {
+  0%,
+  100% {
+    transform: translateX(-2px);
+    opacity: 0.65;
+  }
+  50% {
+    transform: translateX(3px);
+    opacity: 1;
+  }
+}
+
+@keyframes igAppLaunch {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.06);
+  }
+}
+
+/* --------------------------------------------------------------------------
  * Responsive Scaling — Tablet Landscape (1024×768)
  * -------------------------------------------------------------------------- */
 
@@ -2903,54 +3473,55 @@
     overflow-y: auto;
     touch-action: pan-y;
     padding:
-      max(16px, var(--safe-top))
-      max(16px, var(--safe-right))
-      max(14px, var(--safe-bottom))
-      max(16px, var(--safe-left));
+      max(12px, var(--safe-top))
+      max(14px, var(--safe-right))
+      max(10px, var(--safe-bottom))
+      max(14px, var(--safe-left));
   }
   .ui-title-hero {
     margin-top: 0;
     margin-bottom: 0;
   }
   .ui-title-heading {
-    margin: 6px 0 8px;
-    font-size: clamp(26px, 7.2vw, 44px);
+    margin: 4px 0 6px;
+    font-size: clamp(24px, 6.8vw, 40px);
   }
   .ui-title-sub {
-    margin: 0 0 14px;
-    font-size: 13.5px;
-    line-height: 1.5;
+    margin: 0 0 10px;
+    font-size: 13px;
+    line-height: 1.42;
   }
   .ui-title-actions {
     gap: 8px;
   }
   .ui-title-actions .ui-btn-lg {
-    padding: 10px 18px;
-    font-size: 14px;
+    padding: 9px 16px;
+    font-size: 13.5px;
   }
   .ui-title-roster-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 6px;
-    margin-top: 12px;
+    gap: 5px;
+    margin-top: 8px;
   }
   .ui-title-crest {
-    padding: 6px 8px;
+    padding: 5px 8px;
     gap: 1px;
   }
   .ui-crest-role {
-    font-size: 10px;
+    font-size: 9.5px;
   }
   .ui-crest-name {
-    font-size: 13px;
+    font-size: 12.5px;
   }
   .ui-crest-stage {
-    font-size: 10.5px;
+    font-size: 10px;
   }
   .ui-title-footer {
     flex-wrap: wrap;
-    gap: 8px;
-    margin-top: 12px;
-    padding-top: 10px;
+    gap: 6px;
+    margin-top: 8px;
+    padding-top: 7px;
+    font-size: 11px;
   }
   .ui-roster-cards {
     display: flex;
@@ -3092,6 +3663,58 @@
     flex-direction: column;
     align-items: flex-start;
   }
+  .ui-install-banner {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    margin-top: 8px;
+    padding: 7px 10px;
+  }
+  .ui-install-banner-detail {
+    white-space: normal;
+    font-size: 11px;
+    line-height: 1.3;
+  }
+  .ui-install-banner-actions {
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .ui-install-banner-actions .ui-btn {
+    min-height: 36px;
+    padding: 6px 12px;
+  }
+  .ui-install-banner-dismiss {
+    margin-left: 6px;
+  }
+  .ui-modal-tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    gap: 6px;
+    padding-bottom: 6px;
+    margin-bottom: 10px;
+    touch-action: pan-x pan-y;
+    -webkit-overflow-scrolling: touch;
+  }
+  .ui-tab-btn {
+    flex: 0 0 auto;
+    white-space: nowrap;
+    padding: 7px 12px;
+    font-size: 12.5px;
+  }
+  .ui-install-layout {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+  .ui-install-stage-canvas {
+    max-height: 196px;
+  }
+  .ui-install-onetap {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
 }
 
 /* --------------------------------------------------------------------------
@@ -3154,6 +3777,35 @@
   .ui-title-actions .ui-btn-lg {
     padding: 9px 16px;
     font-size: 14px;
+  }
+  .ui-install-banner {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    margin-top: 7px;
+    padding: 5px 10px;
+  }
+  .ui-install-banner-icon {
+    width: 24px;
+    height: 24px;
+  }
+  .ui-install-banner-detail {
+    display: none;
+  }
+  .ui-install-banner-title {
+    font-size: 12px;
+  }
+  .ui-install-banner-actions {
+    flex-wrap: nowrap;
+    gap: 8px;
+  }
+  .ui-install-banner-actions .ui-btn {
+    min-height: 34px;
+    padding: 5px 11px;
+    font-size: 11.5px;
+  }
+  .ui-install-banner-dismiss {
+    margin-left: 6px;
   }
   .ui-title-roster-strip {
     display: flex;
@@ -3756,6 +4408,73 @@
     padding: 5px 11px;
     font-size: 12px;
   }
+  .ui-install-guide {
+    gap: 8px;
+  }
+  .ui-install-top-row {
+    gap: 8px;
+  }
+  .ui-install-env-notice {
+    padding: 5px 9px;
+    font-size: 11px;
+  }
+  .ui-install-onetap {
+    flex-direction: row;
+    align-items: center;
+    padding: 6px 10px;
+    gap: 8px;
+  }
+  .ui-install-onetap-text {
+    font-size: 11.5px;
+  }
+  .ui-install-layout {
+    grid-template-columns: minmax(220px, 0.94fr) minmax(0, 1fr);
+    gap: 10px;
+  }
+  .ui-install-stage {
+    padding: 8px;
+    gap: 6px;
+  }
+  .ui-install-stage-canvas {
+    max-height: 150px;
+  }
+  .ui-install-stage-caption {
+    font-size: 11.5px;
+  }
+  .ui-install-controls {
+    gap: 4px;
+  }
+  .ui-install-controls .ui-btn {
+    min-height: 32px;
+    padding: 4px 7px;
+    font-size: 11px;
+  }
+  .ui-install-dots {
+    gap: 4px;
+  }
+  .ui-install-step-dot {
+    min-width: 30px;
+    min-height: 30px;
+    padding: 0 5px;
+    font-size: 11px;
+  }
+  .ui-install-steps-list {
+    gap: 6px;
+  }
+  .ui-install-step-card {
+    padding: 7px 9px;
+    gap: 3px;
+  }
+  .ui-install-step-title {
+    font-size: 12px;
+  }
+  .ui-install-step-desc {
+    font-size: 11px;
+    line-height: 1.38;
+  }
+  .ui-install-step-hint {
+    font-size: 10px;
+  }
 }
 
 /* --------------------------------------------------------------------------
@@ -3823,6 +4542,33 @@
     min-height: 36px;
     padding: 7px 14px;
     font-size: 13px;
+  }
+  .ui-install-banner {
+    margin-top: 5px;
+    padding: 3px 8px;
+    gap: 6px;
+  }
+  .ui-install-banner-icon {
+    width: 20px;
+    height: 20px;
+  }
+  .ui-install-banner-badge {
+    padding: 1px 5px;
+    font-size: 9.5px;
+  }
+  .ui-install-banner-title {
+    font-size: 11px;
+  }
+  .ui-install-banner-actions {
+    gap: 8px;
+  }
+  .ui-install-banner-actions .ui-btn {
+    min-height: 32px;
+    padding: 4px 9px;
+    font-size: 11px;
+  }
+  .ui-install-banner-dismiss {
+    margin-left: 6px;
   }
   .ui-title-roster-strip {
     gap: 6px;
@@ -4385,6 +5131,83 @@
     padding: 4px 9px;
     font-size: 11px;
   }
+  .ui-install-guide {
+    gap: 6px;
+  }
+  .ui-install-top-row {
+    gap: 6px;
+  }
+  .ui-install-env-notice {
+    padding: 4px 8px;
+    font-size: 10.5px;
+  }
+  .ui-install-env-badge {
+    font-size: 9.5px;
+    padding: 1px 5px;
+  }
+  .ui-install-onetap {
+    padding: 5px 8px;
+  }
+  .ui-install-onetap-text {
+    font-size: 10.5px;
+  }
+  .ui-install-layout {
+    grid-template-columns: minmax(236px, 0.96fr) minmax(0, 1fr);
+    gap: 8px;
+  }
+  .ui-install-stage {
+    padding: 6px;
+    gap: 5px;
+  }
+  .ui-install-stage-canvas {
+    max-height: 114px;
+  }
+  .ui-install-stage-caption {
+    font-size: 10.5px;
+  }
+  .ui-install-controls {
+    gap: 3px;
+  }
+  .ui-install-controls .ui-btn {
+    min-height: 30px;
+    padding: 3px 6px;
+    font-size: 10.5px;
+  }
+  .ui-install-dots {
+    gap: 3px;
+  }
+  .ui-install-step-dot {
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0 4px;
+    font-size: 10.5px;
+  }
+  .ui-install-steps-list {
+    gap: 4px;
+  }
+  .ui-install-step-card {
+    padding: 5px 8px;
+    gap: 2px;
+  }
+  .ui-install-step-num {
+    width: 18px;
+    height: 18px;
+    font-size: 10.5px;
+  }
+  .ui-install-step-title {
+    font-size: 11.5px;
+  }
+  .ui-install-step-badge {
+    font-size: 9.5px;
+    padding: 1px 5px;
+  }
+  .ui-install-step-desc {
+    font-size: 10.5px;
+    line-height: 1.3;
+  }
+  .ui-install-step-hint {
+    display: none;
+  }
   .ui-portrait-card {
     padding: 14px 18px;
     gap: 6px;
@@ -4448,6 +5271,66 @@
     width: 40px;
     height: 40px;
   }
+  /* 直向手機：加入主畫面教學單欄改 minmax(0, 1fr) 並收斂播放控制列（L1 仍不折行）。
+     否則 nowrap 控制列的 min-content（約 298px＋外框 26px）會撐開 1fr 欄，在 390×844 溢出 304px 內容寬 20px */
+  .ui-install-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ui-install-stage {
+    padding: 8px;
+  }
+  .ui-install-controls {
+    gap: 4px;
+  }
+  .ui-install-controls .ui-btn {
+    padding: 4px 7px;
+    font-size: 11px;
+  }
+  .ui-install-dots {
+    gap: 3px;
+  }
+  .ui-install-step-dot {
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0 4px;
+  }
+}
+
+/* 窄直向手機（360／320 寬）：同一根因再收斂加入主畫面提示與教學，平台切換可縮、控制列維持單行 */
+@media (max-width: 380px) {
+  .ui-install-banner-head {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+  .ui-install-banner-title {
+    white-space: normal;
+  }
+  .ui-install-platform-switch {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+  .ui-install-platform-btn {
+    flex: 1 1 auto;
+    padding: 6px 8px;
+    font-size: 11px;
+  }
+  .ui-install-stage {
+    padding: 4px;
+  }
+  .ui-install-controls {
+    gap: 2px;
+  }
+  .ui-install-controls .ui-btn {
+    padding: 3px 4px;
+    font-size: 10px;
+  }
+  .ui-install-dots {
+    gap: 2px;
+  }
+  .ui-install-step-dot {
+    min-width: 27px;
+    padding: 0 3px;
+  }
 }
 
 /* --------------------------------------------------------------------------
@@ -4462,7 +5345,10 @@
 .ui-root.is-touch-device .ui-pause-overlay,
 .ui-root.is-touch-device .ui-screen-result,
 .ui-root.is-touch-device .ui-modal-backdrop,
-.ui-root.is-touch-device .ui-portrait-overlay {
+.ui-root.is-touch-device .ui-portrait-overlay,
+.ui-root.is-touch-device .ui-install-banner,
+.ui-root.is-touch-device .ui-install-stage,
+.ui-root.is-touch-device .ui-install-step-card {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
@@ -4502,7 +5388,10 @@
   .ui-pause-overlay,
   .ui-screen-result,
   .ui-modal-backdrop,
-  .ui-portrait-overlay {
+  .ui-portrait-overlay,
+  .ui-install-banner,
+  .ui-install-stage,
+  .ui-install-step-card {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
@@ -4544,7 +5433,18 @@
   .hud-meter-ready,
   .ui-touch-btn,
   .ui-touch-btn.is-ready,
-  .ui-portrait-arrow {
+  .ui-portrait-arrow,
+  .ui-install-step-dot,
+  .ui-install-step-card,
+  .ui-install-svg .ig-pulse-ring,
+  .ui-install-svg .ig-pulse-ring-delayed,
+  .ui-install-svg .ig-tap-dot,
+  .ui-install-svg .ig-sheet-slide,
+  .ui-install-svg .ig-scroll-up,
+  .ui-install-svg .ig-dropdown-pop,
+  .ui-install-svg .ig-row-highlight,
+  .ui-install-svg .ig-flow-arrow,
+  .ui-install-svg .ig-app-launch {
     transition: none !important;
     animation: none !important;
   }

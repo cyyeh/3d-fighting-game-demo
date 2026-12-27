@@ -3,8 +3,19 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
-    <meta name="description" content="純前端 3D 寫實職業競技場格鬥網頁遊戲：中華主廚、消防員、外科醫師、建築工人" />
+    <meta name="description" content="純前端 3D 寫實職業競技場格鬥網頁遊戲：12 位職業（中華主廚、消防員、外科醫師、建築工人、鎮暴警員、汽修技師、高壓電工、城市外送員、職業拳擊手、精品咖啡師、伐木工、化學研究員）× 12 張寫實場地，支援單人 AI、同機雙人與手機平板觸控，可加入主畫面全螢幕遊玩" />
     <meta name="theme-color" content="#0b0d12" />
+    <meta name="application-name" content="職業競技場" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="職業競技場" />
+    <!--
+      Web App Manifest：由 src/game/install.ts 的 linkManifestWhenAllowed() 讀取文件回應的 CSP 後才複製到 <head>。
+      GitHub Pages（無 CSP）會連結；網頁預覽 CSP（default-src 'none' 且無 manifest-src）會略過，避免 CSP 違規。
+    -->
+    <template id="app-manifest-link"><link rel="manifest" href="./manifest.webmanifest" /></template>
+    <link rel="apple-touch-icon" sizes="180x180" href="./icons/icon-180.png" />
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%276%27 fill=%27%23f2672a%27/%3E%3C/svg%3E" />
     <title>職業競技場 3D 格鬥</title>
     <style>
