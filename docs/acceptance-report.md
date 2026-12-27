@@ -1,69 +1,84 @@
-# 首版最終驗收報告（2026-12-27）
+# 驗收報告（2026-12-27）
 
-## 驗證門檻（最後一次修改後全新執行）
+## 本輪驗收：行動裝置適配與桌機回歸（2026-12-27）
+
+### 驗證門檻（最後一次程式碼修改後全新執行）
 
 | 指令 | 結果 |
 | --- | --- |
 | `npm run typecheck` | exit 0 |
-| `npm test` | exit 0，41 檔、365 項通過（預覽併發修正後） |
-| `npm run build` | exit 0，JS 1,073.23 kB（gzip 294.19 kB），bundle 不含 WebAssembly |
-| `npm run e2e` | exit 0，97/97 通過（351 秒），全程套用預覽 CSP 並模擬預覽代理併發上限（零 429） |
+| `npm test` | exit 0，46 檔、468 項通過（含觸控輸入、裝置偵測、設定、渲染行動表／context 防護、鏡頭／展示台寬窄比例、iOS 音效解鎖與 UI 觸控純邏輯測試） |
+| `npm run build` | exit 0，JS 1,099.39 kB（gzip 302.71 kB）、CSS 51.92 kB（gzip 10.40 kB），bundle 不含 WebAssembly |
+| `npm run e2e` | exit 0，101/101 通過（329 秒），1366×768 桌機回歸，全程套用預覽 CSP 並模擬代理併發上限 12（245 次請求、峰值併發 6、零 429） |
+| `npm run e2e:mobile` | exit 0，247/247 通過（225 秒），CDP 真實多點觸控涵蓋手機橫向／直向與 iPad／Android 平板，全程套用預覽 CSP 並模擬代理併發上限 12（190 次請求、峰值併發 6、零 429） |
+| `preview_verify`（844×390） | ok（HTTP 200、零 Console 錯誤、零失敗請求） |
 
-E2E 環境：Playwright 1.66.1 無頭 Chromium，`--use-angle=gl-egl`（NVIDIA GB10，OpenGL ES 3.2），1366×768，DPR 1，畫質 medium（陰影 2048）。
+測試環境：Playwright 1.66.1 無頭 Chromium，`--use-angle=gl-egl`（ANGLE / NVIDIA GB10，OpenGL ES 3.2）。
 
-## 交付後修正：網頁預覽空白頁
+### 行動／平板 E2E 實測覆蓋（`e2e/mobile.mjs`，247/247）
+
+| 裝置配置 | 視口 / DPR / 安全區 | 畫質與預算 | 實測驗證重點 | 效能實測 |
+| --- | --- | --- | --- | --- |
+| **iPhone 13 橫向** | 844×390、DPR 3（左 47／右 47／下 21） | `low`、DPR 1.25（畫布 1055×487）、陰影 512 | 防縮放與安全區生效；系統設定觸控「關閉／開啟／自動」與 `localStorage` 持久化；選角 3D 展示台可見（298×232、draw calls 9、29,450 三角面）並可觸控切 4 角與試演；選場地與開戰；搖桿區 138×138、9 鍵 56×44、暫停鈕 74×44（隱藏 Esc），16 個 HUD 元件與觸控區無重疊且落在安全區內；360° 搖桿 5 方向位移（3.55–3.59 m）、8 方向連續旋轉與反推、9 鍵各自觸發、三指並行（搖桿＋輕攻＋重攻，單指放開獨立釋放）、`pointercancel`／暫停／`blur` 防卡鍵、滿氣必殺技與完整 BO3（2–0，KO 慢動作 0.3×） | 廚房 59.6 FPS（p95 16.7 ms，draw calls 平均 54，CPU 4× 降速 60.0 FPS）；工地 59.8 FPS（p95 16.7 ms，draw calls 平均 64） |
+| **iPhone 13 直向** | 390×844、DPR 3（上 47／下 34） | `low`、DPR 1.25（畫布 487×1055）、陰影 512 | 選單顯示橫屏引導並可點「仍以直向繼續」操作不卡死；直向選角 3D 展示台可見（370×321）；直向進戰與對戰中轉直向皆自動暫停、清空按住中的搖桿／按鍵並顯示不可略過橫屏引導；轉回橫向後引導自動關閉，點擊「繼續對戰」可恢復操作（搖桿位移 3.85 m）且無殘留按鍵 | —（流程與旋轉切換驗收） |
+| **iPad Air 橫向** | 1180×820、DPR 2（上 24／下 20） | `low`、DPR 1.25（畫布 1475×1025）、陰影 512 | 選角 3D 展示台 624×619（可切角與試演）；高空鋼構工地對戰搖桿 164×164、9 鍵 66×52、暫停鈕 96×44，HUD 與觸控區無重疊；搖桿位移 3.42 m、輕攻與暫停選單皆通過 | 工地 59.6 FPS（p95 16.7 ms，draw calls 平均 56，三角面峰值 68.1k） |
+| **Android 平板** | 1024×768、DPR 2 | `low`、DPR 1.25（畫布 1280×960）、陰影 512 | 選角 3D 展示台 532×581；火場倉庫對戰搖桿 164×164、9 鍵 66×52、暫停鈕 96×44，HUD 與觸控區無重疊；搖桿位移 3.09 m、輕攻與暫停選單皆通過 | 火場倉庫 59.9 FPS（p95 16.7 ms，draw calls 平均 47，三角面峰值 70.8k） |
+
+- 全程零 Console error、零未捕獲例外（`pageerror`）、零 404／HTTP ≥ 400、零 429、零失敗請求、零外部網路請求（僅同源）。
+- 僅有 1 則來自預覽 CSP `sandbox` 指令本身的瀏覽器警告（`allow-scripts` 與 `allow-same-origin` 同時存在），與遊戲無關。
+
+### 桌機回歸 E2E 實測（`e2e/acceptance.mjs`，101/101）
+
+- 1366×768、DPR 1、預設畫質 `medium`（陰影 2048）：裝置偵測為非觸控／非行動，系統設定觸控預設為「自動」，對戰中不顯示虛擬觸控覆層且暫停鈕保留 `Esc` 提示。
+- 既有閉環全數通過：4 職業預覽試演、4 場地切換、PvE 基礎（2–0）／PvE 進階（0–2）／Local PvP（2–0）BO3、KO 慢動作（0.3×）、單鍵盤雙人分區、虛擬標準手把、重複開戰 GPU 洩漏檢查（第二輪 GL textures／buffers／three geometries 成長皆為 0；回標題殘留 three geometries 2、textures 1）。
+- 場地效能（本輪回歸實測）：廚房 59.8 FPS（p95 16.7 ms，draw calls 61／99，三角面 82.4k）、火場倉庫 59.6 FPS（65／98，76.1k）、手術室 59.7 FPS（67／102，72.3k）、工地 59.9 FPS（69／107，76.9k）、工地 CPU 4× 降速 60.0 FPS（63／94，77.5k）。
+
+### 本輪 E2E 實測發現與修正項目
+
+1. **選場地「進入競技場開戰」按鈕與標題區裁切（`src/styles/ui.css`）**：844×390 下開戰鈕原先需捲動才可見且場地標題被壓扁；已調整行動橫屏版面並補上回歸檢核（按鈕 42 px 高不需捲動即可見可點、場地標題區無裁切）。
+2. **多指按住搖桿時點擊暫停鈕無反應（`src/ui/screens/battleHud.ts`）**：瀏覽器在另一指已按住時不會為第二指點擊合成 `click`；已改由 `pointerup` 觸發暫停並補上「按住搖桿與防禦鍵時另一指點暫停且清空按壓」回歸檢核。
+3. **選角主按鈕高度不足（`src/styles/ui.css`）**：844×390 下原先僅 29 px 高；已調整至 36 px 並補上高度 ≥ 34 px 且免捲動可點擊檢核。
+4. **桌機 E2E 設定鈕撞名（`e2e/acceptance.mjs`）**：系統設定新增觸控開關後導致既有選取器命中重複按鈕；已修正選取器並新增桌機非觸控／不顯示虛擬覆層回歸檢核。
+
+### 授權與離線一致性
+
+- 本輪未異動第三方素材與授權：`LICENSES.md`、`public/LICENSES.md`、`dist/LICENSES.md` 三份檔案皆為 31,507 bytes 且逐位元組一致。
+
+### 已知限制與後續備註（本輪未改）
+
+- **硬體參考限制**：測試機 GPU（NVIDIA GB10）明顯強於實機手機與一般筆電內顯，上述 FPS 僅供參考；draw calls、三角面與像素／陰影預算不受硬體影響。實機手機與筆電內顯 FPS 尚未量測。
+- **844×390 開局對手位置**：844×390 超寬低高度橫屏開局時，對手位於畫面右側可能被技能鍵半遮（本輪記錄為建議改善項，未修改鏡頭或按鍵位置）。
+- **WebGL context 恢復與旋轉恢復**：context 恢復後進行中對戰的場地環境貼圖不會重建（反射可能偏暗）且對戰維持暫停；直向轉回橫向不自動繼續，需玩家點擊「繼續對戰」。
+- 主 JS bundle 約 1.1 MB，後續可視需要拆分 three.js 與遊戲程式碼成獨立 chunk；載入失敗錯誤卡目前提供「返回標題」，後續可評估補上「重試」。
+
+---
+
+## 首版交付與預覽相容修正紀錄（歷史基準）
+
+### 交付後修正：網頁預覽空白頁
 
 - 原因：預覽代理用外部網域轉發請求，但 `vite preview` 預設只放行 localhost 和 IP，其他網域一律回 403「Blocked request」，所以預覽畫面是空白。
 - 修正：`vite.config.ts` 的 `preview.allowedHosts` 和 `server.allowedHosts` 設為 `true`。
-- 驗證：以 Dockerfile 建置映像、無網路啟動，外部網域 Host 回 200；iPhone 13 視窗大小可以看到標題畫面，Console 錯誤 0。另加 `test/game/previewConfig.test.ts` 和一項 E2E 檢核。
+- 驗證：以 Dockerfile 建置映像、無網路啟動，外部網域 Host 回 200；另加 `test/game/previewConfig.test.ts` 與 E2E 檢核。
 
-## 交付後修正：網頁預覽 CSP 擋下角色載入
+### 交付後修正：網頁預覽 CSP 擋下角色載入
 
 - 現象：預覽回報 `CompileError: WebAssembly.instantiate() ... violates ... script-src 'self' 'unsafe-inline'`，角色載不進來，也無法開戰。
-- 原因：預覽代理附加的 CSP 沒有 `wasm-unsafe-eval`、`connect-src` 只允許 `'self'`、`worker-src 'none'`。有兩處違規：
-  1. 動畫庫 `ual_core.glb` 使用 `EXT_meshopt_compression`，`meshopt_decoder.module.js` 一匯入就會 `WebAssembly.instantiate`，被擋下。
-  2. GLTFLoader 在 Chrome 用 `ImageBitmapLoader` 以 `fetch(blob:)` 載入 GLB 內嵌貼圖，被 `connect-src 'self'` 擋下。
-- 修正：
-  - `ual_core.glb` 無損解壓成標準 glTF（1.19 MB → 1.41 MB；27 個動畫片段、5265 條軌道逐值比對，差異 0）。
-  - `src/assets/characters/loader.ts` 移除 meshopt 解碼器，以外掛把內嵌貼圖改走 `TextureLoader`（`<img>` 載入 blob:，屬 img-src，允許）。
-  - LICENSES.md（含 public 副本）、licenses/characters.md、README.md、docs/architecture.md、PIPELINE.md 同步更新。
-- 防再犯：`e2e/acceptance.mjs` 預設套用與預覽相同的 CSP（`--no-csp` 可關閉）；新增 `test/game/previewCsp.test.ts`，檢查執行期程式不用 WASM 解碼器、ImageBitmapLoader、Worker，且 GLB 不依賴壓縮擴充。這項測試在修正前會失敗 3 項。
-- 剩 1 則 Console 警告「allow-scripts 與 allow-same-origin 同時存在」，來自預覽 CSP 本身的 sandbox 指令，與遊戲無關。
+- 原因：預覽代理附加的 CSP 沒有 `wasm-unsafe-eval`、`connect-src` 只允許 `'self'`、`worker-src 'none'`。`ual_core.glb` 使用 `EXT_meshopt_compression`（WASM），且 GLTFLoader 在 Chrome 透過 `ImageBitmapLoader` 以 `fetch(blob:)` 載入內嵌貼圖被擋下。
+- 修正：`ual_core.glb` 無損解壓成標準 glTF（1.19 MB → 1.41 MB；27 個動畫片段、5,265 條軌道逐值比對差異 0）；`src/assets/characters/loader.ts` 移除 meshopt 解碼器，改以外掛走 `TextureLoader`（`<img>` 載入 `blob:`）；新增 `test/game/previewCsp.test.ts` 並於 E2E 預設套用預覽 CSP。
 
-## 交付後修正：預覽中「場地或角色素材載入失敗」
+### 交付後修正：預覽中「場地或角色素材載入失敗」
 
 - 現象：預覽中按「進入競技場開戰」後出現「無法繼續載入畫面：場地或角色素材載入失敗」，停在選場地畫面。
-- 原因：預覽代理對同一預覽同時進行中的請求設有上限，超過 12 個直接回 429。進場時場地與角色會同時發出約 30 個貼圖與 GLB 請求；預覽走 HTTP/2，瀏覽器不會自行限流，因此部分請求被回 429，載入失敗。
-- 修正：新增 `src/assets/requestQueue.ts` 全域素材請求佇列（同時最多 6 個，失敗以 250/500/1000 ms 退避重試，最多 4 次）。角色 GLB、角色貼圖與場地貼圖都改經這個佇列。
-- 防再犯：
-  - E2E 預設模擬預覽代理：同時 ≥ 12 個請求回 429，素材請求延遲 120 ms，並檢核全程零 429。修正前同條件下有 58 個請求被回 429，畫面停在選場地，和預覽中看到的一樣；修正後同時最多 6 個請求，零 429。
-  - 新增 `test/assets/requestQueue.test.ts`（上限、重試、中止），`test/game/previewCsp.test.ts` 另檢查載入器都經過佇列。
+- 原因：預覽代理對同一預覽同時進行中的請求設有上限（超過 12 個直接回 429），HTTP/2 下同時發出約 30 個貼圖與 GLB 請求觸發 429。
+- 修正：新增 `src/assets/requestQueue.ts` 全域素材請求佇列（同時最多 6 個，250/500/1000 ms 退避重試，最多 4 次）；新增 `test/assets/requestQueue.test.ts` 並於桌機與行動 E2E 預設模擬 12 併發上限（零 429）。
 
-## 對照 project-brief.md 首版驗收標準
+---
 
-1. 完整對戰閉環：標題與教學／設定 → 模式（PvE 基礎、PvE 進階、Local PvP）→ 4 職業 3D 選角（每位 ≥ 8 招出招表、展示台試演）→ 4 張場地選擇與切換 → BO3（PvE 基礎 2–0、PvE 進階 0–2、PvP 2–1 打滿 3 回合）→ KO 慢動作（timeScale 0.3）→ 結算 → 再戰、重新選角、更換場地、返回標題。全部通過。
-2. 操作：暫停選單（暫停時模擬停止）、暫停內教學與出招表、單鍵盤左右分區雙人同時移動與出招、Gamepad API（虛擬標準手把：搖桿移動、X 輕攻擊、Start 暫停／恢復）。全部通過。
-3. 授權與離線：`LICENSES.md`、`public/LICENSES.md`、`dist/LICENSES.md` 三份逐位元組一致；全程外部網路請求 0。
-4. 穩定性：Console error 0、warning 0、未捕獲例外 0、HTTP ≥ 400 0、失敗請求 0。
+重跑方式：
 
-## 效能（E2E 實測）
+```bash
+npm run build && npm run e2e:all
+```
 
-| 場地 | 平均 FPS | p95 幀時間 | draw calls 平均／峰值 | 三角面平均 |
-| --- | --- | --- | --- | --- |
-| 商用開放式廚房 | 59.7 | 16.7 ms | 64 / 99 | 82.8k |
-| 火場倉庫 | 59.6 | 16.7 ms | 65 / 95 | 76.0k |
-| 現代急診／手術室 | 59.7 | 16.7 ms | 69 / 102 | 72.6k |
-| 高空鋼構工地 | 59.9 | 16.8 ms | 70 / 102 | 77.3k |
-| 工地（CPU 降速 4×） | 60.0 | 16.8 ms | 67 / 102 | 77.0k |
-
-- 場地預算（`STAGE_PERF_BUDGET`）：draw calls ≤ 120、三角面 ≤ 250k，皆在範圍內。
-- 重複開戰（4 場地 × 2 輪）：第二輪相對第一輪 GL textures、buffers 與 three geometries 成長皆為 0。回標題後殘留 GL textures 5、buffers 4。
-- 限制：測試機 GPU 明顯強於一般筆電內顯，FPS 只能當參考；draw calls 與三角面不受硬體影響。實機筆電 FPS 尚未量測。
-
-## 備註（超出首版範圍，未加做）
-
-- 實機筆電（Intel／AMD 內顯）量測 FPS，必要時預設畫質改為 low。
-- 主 JS bundle 1.1 MB，可拆分 three.js 與遊戲程式碼成兩個 chunk。
-- 載入失敗錯誤卡目前只有「返回標題」，可加「重試」。
-
-重跑方式：`npm run build && npm run e2e`，報告與截圖輸出到 `e2e/artifacts/`。
+報告與截圖分別輸出至 `e2e/artifacts/`（桌機）與 `e2e/artifacts/mobile/`（行動／平板）。

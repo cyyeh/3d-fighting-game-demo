@@ -13,6 +13,7 @@ import type {
   PlayerInputState,
 } from '../types/input';
 import { nextButtonState } from './edges';
+import type { TouchController } from './touch';
 
 export interface KeyboardEventLike {
   readonly code: string;
@@ -42,6 +43,8 @@ export interface InputEnv {
   getGamepads: () => readonly (GamepadLike | null)[];
   /** 可選：瀏覽器 document，用於監聽 visibilitychange。若未提供亦會在 target 上監聽 visibilitychange。 */
   document?: InputEventTarget & { readonly hidden?: boolean };
+  /** 可選：行動觸控控制器（app 持有單例）；來源為 { kind: 'touch' } 時必須提供。 */
+  touch?: TouchController;
 }
 
 function isAnyPressed(codes: readonly KeyCode[], pressedCodes: ReadonlySet<KeyCode>): boolean {

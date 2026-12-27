@@ -117,6 +117,18 @@ export const INPUT_BUTTON_LABELS: Readonly<Record<InputButton, string>> = {
   ultimate: '必殺技（滿氣）',
 };
 
+export const TOUCH_BUTTON_SHORT_LABELS: Readonly<Record<InputButton, string>> = {
+  light: '輕攻',
+  heavy: '重攻',
+  guard: '防禦',
+  jump: '跳躍',
+  dash: '閃避',
+  skill_1: '技 1',
+  skill_2: '技 2',
+  skill_3: '技 3',
+  ultimate: '必殺',
+};
+
 export interface ControlBindingRow {
   readonly action: string;
   readonly solo: string;
@@ -178,20 +190,43 @@ export function buildControlBindingRows(): readonly ControlBindingRow[] {
   return rows;
 }
 
-/** 取得特定邏輯按鍵在指定鍵盤配置下的顯示文字；null 時顯示預設手把按鍵。 */
+/** 取得特定邏輯按鍵在指定鍵盤／手把／觸控配置下的顯示文字；null 時顯示預設手把按鍵。 */
 export function getKeyHintForButton(
   button: InputButton,
   layoutId: KeyboardLayoutId | null,
   hasGamepad = false,
+  hasTouch = false,
 ): string {
   const parts: string[] = [];
+  if (hasTouch) {
+    parts.push(`觸控「${TOUCH_BUTTON_SHORT_LABELS[button]}」`);
+  }
   if (layoutId !== null) {
     parts.push(formatKeyList(DEFAULT_KEYBOARD_LAYOUTS[layoutId].buttons[button]));
   }
-  if (hasGamepad || layoutId === null) {
+  if (hasGamepad || (layoutId === null && !hasTouch)) {
     parts.push(formatGamepadButtonList(DEFAULT_GAMEPAD_LAYOUT.buttons[button]));
   }
   return parts.join(' · ');
+}
+
+/** 格式化實戰 HUD 滿氣必殺提示標籤（支援鍵盤、手把與行動觸控）。 */
+export function formatUltimateReadyLabel(info: {
+  readonly controller: 'human' | 'ai';
+  readonly keyboardLayoutId: KeyboardLayoutId | null;
+  readonly gamepadIndex: number | null;
+  readonly touch?: boolean;
+}): string {
+  if (info.controller === 'ai') return '必殺就緒 MAX';
+  if (info.touch) {
+    if (info.gamepadIndex !== null) {
+      const gp = formatGamepadButtonList(DEFAULT_GAMEPAD_LAYOUT.buttons.ultimate);
+      return `必殺就緒 · 必殺鍵 / ${gp}`;
+    }
+    return '必殺就緒 · 必殺鍵';
+  }
+  const ultKey = getKeyHintForButton('ultimate', info.keyboardLayoutId, info.gamepadIndex !== null);
+  return ultKey ? `必殺就緒 · ${ultKey}` : '必殺就緒 MAX';
 }
 
 // ---------------------------------------------------------------------------
@@ -308,13 +343,14 @@ export function buildFighterMoveRows(
   fighterId: FighterId,
   layoutId: KeyboardLayoutId | null = 'solo',
   hasGamepad = false,
+  hasTouch = false,
 ): readonly MoveDisplayRow[] {
   const spec = ROSTER[fighterId];
   return ATTACK_ACTION_STATES.map((slot) => {
     const move = spec.moves[slot];
     const frameData = getMoveFrameData(moveIdOf(fighterId, slot));
     const button = SLOT_TO_INPUT_BUTTON[slot];
-    const rawKey = getKeyHintForButton(button, layoutId, hasGamepad);
+    const rawKey = getKeyHintForButton(button, layoutId, hasGamepad, hasTouch);
     const keyHint =
       slot === 'light_2' ? `${rawKey} ×2` : slot === 'light_3' ? `${rawKey} ×3` : rawKey;
 

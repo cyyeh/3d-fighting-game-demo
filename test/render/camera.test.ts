@@ -8,6 +8,7 @@ import {
   lerpYaw,
   lineRight,
   fovForPlacement,
+  maxFovForAspect,
   shakeOffset,
   shakeWorldOffset,
   slewSide,
@@ -436,5 +437,106 @@ describe('鏡頭狀態', () => {
   it('最短角插值繞過 ±π，不穿過 0', () => {
     const mid = lerpYaw(Math.PI - 0.2, -Math.PI + 0.2, 0.5);
     expect(Math.abs(mid)).toBeGreaterThan(2.5);
+  });
+});
+
+/** 行動橫屏（844×390、915×412）、16:9、平板 4:3、正方形、平板直向與手機直向。 */
+const DEVICE_ASPECTS = [844 / 390, 915 / 412, 2.17, 16 / 9, 4 / 3, 1, 0.75, 390 / 844, 0.46];
+const SEPARATIONS = [1.5, 6, 12, 20];
+
+describe('寬／窄螢幕鏡頭比例適配', () => {
+  it('maxFovForAspect：橫屏維持桌機上限，直屏隨比例漸增且不超過 100°', () => {
+    for (const aspect of [1, 4 / 3, 16 / 9, 2.17, 3]) expect(maxFovForAspect(aspect)).toBe(LOCK_CAMERA.maxFovDeg);
+    expect(maxFovForAspect(Number.NaN)).toBe(LOCK_CAMERA.maxFovDeg);
+    // aspect = 1 兩側連續。
+    expect(maxFovForAspect(0.999)).toBeCloseTo(LOCK_CAMERA.maxFovDeg, 0);
+    let previous = maxFovForAspect(1);
+    for (let aspect = 0.95; aspect >= 0.2; aspect -= 0.05) {
+      const fov = maxFovForAspect(aspect);
+      expect(fov).toBeGreaterThanOrEqual(previous);
+      expect(fov).toBeLessThanOrEqual(LOCK_CAMERA.portraitMaxFovDeg);
+      previous = fov;
+    }
+    expect(LOCK_CAMERA.portraitMaxFovDeg).toBeLessThanOrEqual(100);
+    expect(maxFovForAspect(0.75)).toBeGreaterThan(70);
+    expect(maxFovForAspect(0.1)).toBe(LOCK_CAMERA.portraitMaxFovDeg);
+    // 直屏保持與 aspect = 1 相同的水平視野。
+    const tanH = Math.tan((maxFovForAspect(0.75) * Math.PI) / 360) * 0.75;
+    expect(tanH).toBeCloseTo(Math.tan((LOCK_CAMERA.maxFovDeg * Math.PI) / 360), 6);
+  });
+
+  it('各種比例 × 間距：雙方腳底與頭頂都在畫面內，鏡頭留在淨空範圍', () => {
+    for (const aspect of DEVICE_ASPECTS) {
+      for (const separation of SEPARATIONS) {
+        const p0 = { x: -separation / 2, y: 0, z: 0 };
+        const p1 = { x: separation / 2, y: 0, z: 0 };
+        const framing = solveGameplayFraming({ p0, p1, previousSide: null, aspect });
+        expectClearance(framing.position);
+        expect(framing.fov).toBeGreaterThanOrEqual(LOCK_CAMERA.fovDeg);
+        expect(framing.fov).toBeLessThanOrEqual(maxFovForAspect(aspect));
+        for (const fighter of [p0, p1]) {
+          for (const height of [0, LOCK_CAMERA.headHeight]) {
+            const ndc = project(framing.position, framing.lookAt, { ...fighter, y: fighter.y + height }, aspect, framing.fov);
+            expect(inside(ndc), `aspect ${aspect.toFixed(2)} 間距 ${separation} 高度 ${height}`).toBe(true);
+          }
+        }
+      }
+    }
+  });
+
+  it('斜向站位與跳躍中（一方離地 2.2m）仍完整入鏡', () => {
+    for (const aspect of DEVICE_ASPECTS) {
+      for (const separation of SEPARATIONS) {
+        const half = separation / 2;
+        const p0 = { x: -half * Math.SQRT1_2, y: 0, z: half * Math.SQRT1_2 };
+        const p1 = { x: half * Math.SQRT1_2, y: 2.2, z: -half * Math.SQRT1_2 };
+        const framing = solveGameplayFraming({ p0, p1, previousSide: null, aspect });
+        expectClearance(framing.position);
+        for (const fighter of [p0, p1]) {
+          for (const height of [0, LOCK_CAMERA.headHeight]) {
+            const ndc = project(framing.position, framing.lookAt, { ...fighter, y: fighter.y + height }, aspect, framing.fov);
+            expect(inside(ndc), `aspect ${aspect.toFixed(2)} 間距 ${separation} 高度 ${height}`).toBe(true);
+          }
+        }
+      }
+    }
+  });
+
+  it('超寬橫屏（約 2.1:1）近身時垂直方向留有邊距，角色大小與 16:9 相同', () => {
+    const p0 = { x: -0.75, y: 0, z: 0 };
+    const p1 = { x: 0.75, y: 0, z: 0 };
+    const wide = solveGameplayFraming({ p0, p1, previousSide: null, aspect: 844 / 390 });
+    const desktop = solveGameplayFraming({ p0, p1, previousSide: null, aspect: 16 / 9 });
+    // 垂直視野固定：超寬只多出左右空間，不改變距離、仰角與視野。
+    expect(wide.distance).toBeCloseTo(desktop.distance, 9);
+    expect(wide.pitch).toBeCloseTo(desktop.pitch, 9);
+    expect(wide.fov).toBe(LOCK_CAMERA.fovDeg);
+    const feet = project(wide.position, wide.lookAt, p0, 844 / 390, wide.fov);
+    const head = project(wide.position, wide.lookAt, { ...p0, y: LOCK_CAMERA.headHeight }, 844 / 390, wide.fov);
+    expect(feet.y).toBeGreaterThan(-0.8);
+    expect(head.y).toBeLessThan(0.8);
+    expect(Math.abs(head.y - feet.y) / 2).toBeGreaterThan(0.3);
+  });
+
+  it('直屏遠距離：視野放大到桌機上限以上，鎖定鏡頭實際輸出也讓雙方入鏡', () => {
+    const aspect = 390 / 844;
+    const p0 = pose(-6);
+    const p1 = pose(6);
+    const camera = createLockCamera();
+    camera.reset(p0, p1, aspect);
+    const view = camera.update({ p0, p1, dt: 1 / 60, aspect, tick: 1, timeScale: 1, phase: 'fighting', smoke: false });
+    expect(view.fov).toBeGreaterThan(LOCK_CAMERA.maxFovDeg);
+    expect(view.fov).toBeLessThanOrEqual(LOCK_CAMERA.portraitMaxFovDeg);
+    expectClearance(view.position);
+    for (const x of [-6, 6]) {
+      for (const y of [0, LOCK_CAMERA.headHeight]) {
+        expect(inside(project(view.position, view.lookAt, { x, y, z: 0 }, aspect, view.fov))).toBe(true);
+      }
+    }
+    // 同樣的站位在橫屏不需要超過桌機上限。
+    const landscape = createLockCamera();
+    landscape.reset(p0, p1, ASPECT);
+    const wide = landscape.update({ p0, p1, dt: 1 / 60, aspect: ASPECT, tick: 1, timeScale: 1, phase: 'fighting', smoke: false });
+    expect(wide.fov).toBeLessThanOrEqual(LOCK_CAMERA.maxFovDeg);
   });
 });

@@ -13,3 +13,5 @@ export type {
   KeyboardEventLike,
 } from './keyboard';
 export { createGamepadProvider } from './gamepad';
+export { createTouchController, createTouchProvider, stickAxesFromOffset } from './touch';
+export type { TouchController, TouchControllerEnv, TouchControllerOptions } from './touch';

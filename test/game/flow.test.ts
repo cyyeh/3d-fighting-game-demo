@@ -73,3 +73,18 @@ describe('遊戲流程狀態機', () => {
     expect(isBattleScreen('stage_select')).toBe(false);
   });
 });
+
+describe('展示台可見區回報', () => {
+  it('showroom_viewport 不改變流程狀態（任何畫面都回傳同一個物件）', () => {
+    const rect = { x: 0.3, y: 0.1, width: 0.4, height: 0.6 };
+    const states = [
+      INITIAL_FLOW,
+      run([{ type: 'open_mode_select' }, { type: 'select_mode', mode: 'pvp', aiDifficulty: null }]),
+      run(TO_BATTLE),
+    ];
+    for (const state of states) {
+      expect(reduceFlow(state, { type: 'showroom_viewport', rect })).toBe(state);
+      expect(reduceFlow(state, { type: 'showroom_viewport', rect: null })).toBe(state);
+    }
+  });
+});

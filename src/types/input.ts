@@ -1,10 +1,11 @@
 /**
- * 輸入契約：單鍵盤雙人分區、單人鍵盤與瀏覽器 Gamepad API（standard mapping）。
+ * 輸入契約：單鍵盤雙人分區、單人鍵盤、瀏覽器 Gamepad API（standard mapping）與行動多點觸控。
  *
  * 規則：本檔不得 import `three` 或其他契約檔的執行期內容；DOM 事件的讀取由 `src/input/` 實作，
  * 本檔只定義「邏輯按鍵」、輸入快照與鍵位設定結構，讓 AI 與真人輸出完全相同的格式。
  *
  * 鍵盤一律使用 `KeyboardEvent.code`（實體鍵位，與鍵盤語系無關）。
+ * 觸控只定義純數值契約（pointerId、CSS px 座標）；PointerEvent 的讀取由 src/ui/ 覆層負責。
  */
 
 // ---------------------------------------------------------------------------
@@ -48,7 +49,7 @@ export interface MoveAxes {
   y: number;
 }
 
-export type InputSourceKind = 'keyboard' | 'gamepad' | 'ai' | 'none';
+export type InputSourceKind = 'keyboard' | 'gamepad' | 'touch' | 'ai' | 'none';
 
 /** 單一玩家於單一模擬 tick 的輸入快照（真人與 AI 共用）。 */
 export interface PlayerInputState {
@@ -250,12 +251,58 @@ export const DEFAULT_GAMEPAD_LAYOUT: Readonly<GamepadLayout> = {
 };
 
 // ---------------------------------------------------------------------------
+// 行動多點觸控（左 360° 虛擬類比搖桿 + 右 9 個戰鬥按鍵）
+// ---------------------------------------------------------------------------
+
+export interface TouchLayout {
+  /** 搖桿圓形死區（0–1，相對搖桿滿刻度半徑）；死區外重映射到 0–1，軸長 ≤ 1。 */
+  deadzone: number;
+  /** 右側戰鬥按鍵（UI 依此順序排列；恰好涵蓋 INPUT_BUTTONS 各一次）。 */
+  buttons: readonly InputButton[];
+}
+
+export const DEFAULT_TOUCH_LAYOUT: Readonly<TouchLayout> = {
+  deadzone: 0.18,
+  buttons: ['light', 'heavy', 'guard', 'jump', 'dash', 'skill_1', 'skill_2', 'skill_3', 'ultimate'],
+};
+
+/** 觸控即時顯示狀態（UI 每幀讀取以繪製搖桿頭與按下回饋）。 */
+export interface TouchControlsSnapshot {
+  /** false = 觸控停用（未啟用、非對戰、暫停、直向、WebGL 遺失）；此時所有輸入被忽略。 */
+  readonly enabled: boolean;
+  /** 已套用死區與歸一化的螢幕相對軸（x+ 右、y+ 上，長度 ≤ 1）。 */
+  readonly stick: { readonly active: boolean; readonly x: number; readonly y: number };
+  readonly held: Readonly<Record<InputButton, boolean>>;
+}
+
+/**
+ * UI 觸控覆層 → 輸入管線的純數值介面。座標一律為 CSS px（PointerEvent.clientX / clientY）。
+ * 實作：src/input/touch.ts 的 createTouchController；UI 只依本型別呼叫（由 game 經 GameUi.setTouchControls 注入）。
+ * 每個 pointerId 獨立追蹤：一指推搖桿的同時其他指可各自按住不同按鍵。
+ */
+export interface TouchControlsSink {
+  /** 搖桿區 pointerdown：以 (originX, originY) 為中心、radiusPx 為滿刻度。已有搖桿指頭或停用時忽略。 */
+  stickStart(pointerId: number, originX: number, originY: number, radiusPx: number): void;
+  /** 只接受目前持有搖桿的 pointerId；螢幕 y 向下，轉成 MoveAxes 時反號（y+ = 上）。 */
+  stickMove(pointerId: number, x: number, y: number): void;
+  /** 戰鬥鍵 pointerdown。同一 pointerId 只持有一個按鍵（後者取代前者）；按下即鎖存，兩次 poll 間的短觸不漏。 */
+  buttonDown(pointerId: number, button: InputButton): void;
+  /** pointerup / pointercancel / lostpointercapture：釋放該 pointerId 持有的搖桿或按鍵；未知 id 忽略。 */
+  release(pointerId: number): void;
+  /** 立即清空所有搖桿、按壓與鎖存（防卡鍵）。 */
+  clearAll(): void;
+  snapshot(): TouchControlsSnapshot;
+}
+
+// ---------------------------------------------------------------------------
 // 玩家輸入來源與整體設定
 // ---------------------------------------------------------------------------
 
 export type PlayerInputSource =
   | { kind: 'keyboard'; layoutId: KeyboardLayoutId }
   | { kind: 'gamepad'; gamepadIndex: number }
+  /** 行動多點觸控（僅 P1；控制器由 src/input/touch.ts 建立並經 InputEnv.touch 注入）。 */
+  | { kind: 'touch' }
   | { kind: 'ai' }
   | { kind: 'none' };
 
@@ -264,6 +311,8 @@ export interface InputConfig {
   players: readonly [PlayerInputSource, PlayerInputSource];
   keyboardLayouts: Readonly<Record<KeyboardLayoutId, KeyboardLayout>>;
   gamepad: Readonly<GamepadLayout>;
+  /** 觸控配置；省略時使用 DEFAULT_TOUCH_LAYOUT。 */
+  touch?: Readonly<TouchLayout>;
   /** 指令緩衝幀數（提早按下的攻擊在此幀數內仍會觸發）。 */
   inputBufferFrames: number;
 }
@@ -287,7 +336,7 @@ export const DEFAULT_PVP_INPUT: Readonly<InputConfig> = {
   inputBufferFrames: 6,
 };
 
-/** 產生/輪詢單一玩家輸入的提供者（`src/input/` 實作鍵盤與手把；AI 另見 PveController）。 */
+/** 產生/輪詢單一玩家輸入的提供者（`src/input/` 實作鍵盤、手把與觸控；AI 另見 PveController）。 */
 export interface PlayerInputProvider {
   readonly source: PlayerInputSource;
   /** 每個模擬 tick 呼叫一次，回傳含邊緣觸發的快照。 */

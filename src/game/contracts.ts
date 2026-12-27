@@ -7,7 +7,8 @@
  * - src/ui/、src/styles/ → 介面流程工程師（實作 CreateGameUi）
  * - src/game/、src/main.ts、index.html、LICENSES.md → 整合架構師（主迴圈、流程狀態機、資源生命週期）
  *
- * 依賴方向：game → render / vfx / audio / ui；render → vfx；ui 與 render / audio 互不 import（一律經 game 轉接）。
+ * 依賴方向：game → render / vfx / audio / ui / input；render → vfx；ui 與 render / audio / input 實作互不 import（一律經 game 轉接，
+ * UI 只 import type 自本檔與 src/types/）。
  * 上游只透過三個 index 引用：src/core/index.ts、src/input/index.ts、src/ai/index.ts、
  * src/assets/characters/index.ts、src/stages/index.ts（唯讀，不得修改上游檔案）。
  * 實作計畫與每幀順序見同目錄 PLAN.md。
@@ -27,7 +28,7 @@ import type {
   StageId,
 } from '../types/combat';
 import type { CharacterVariant, QualityTier } from '../types/assets';
-import type { KeyboardLayoutId } from '../types/input';
+import type { KeyboardLayoutId, TouchControlsSink } from '../types/input';
 import type { StageSceneInstance } from '../types/stage';
 import type { CharacterRigInstanceExt } from '../assets/characters';
 
@@ -43,14 +44,43 @@ export interface GameSettings {
   quality: QualityTier;
   /** 手把指派：p1_first = 第 1 支手把給 P1（PvP 第 2 支給 P2）；p2_first 反之。 */
   gamepadOrder: 'p1_first' | 'p2_first';
+  /** 觸控介面：auto = 依 DeviceProfile.touch；on / off = 強制。 */
+  touchControls: TouchControlsSetting;
 }
 
+export type TouchControlsSetting = 'auto' | 'on' | 'off';
+export const TOUCH_CONTROLS_SETTINGS: readonly TouchControlsSetting[] = ['auto', 'on', 'off'];
+
+/**
+ * 桌機預設。行動裝置在 localStorage 尚無有效 quality 時改用 'low'
+ *（src/game/settings.ts 的 defaultSettingsFor(device)）。
+ */
 export const DEFAULT_GAME_SETTINGS: Readonly<GameSettings> = {
   masterVolume: 0.8,
   muted: false,
   quality: 'medium',
   gamepadOrder: 'p1_first',
+  touchControls: 'auto',
 };
+
+// ---------------------------------------------------------------------------
+// 裝置特徵（src/game/device.ts 由 DeviceProbe 推得；純函式可在 Node 測試）
+// ---------------------------------------------------------------------------
+
+export interface DeviceProfile {
+  /** 主要指標為觸控（pointer: coarse），或具觸控點且無精細指標。 */
+  readonly touch: boolean;
+  /** 手機／平板（含 iPadOS 桌面版 UA）：決定低負載預設畫質與行動渲染上限。 */
+  readonly mobile: boolean;
+}
+
+/** 畫布比例座標的矩形（0–1，原點左上）。 */
+export interface NormalizedRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
 
 // ---------------------------------------------------------------------------
 // 渲染器（src/render/renderer.ts）— 全程只有一個 WebGLRenderer / canvas
@@ -61,6 +91,15 @@ export interface GameRenderer {
   readonly canvas: HTMLCanvasElement;
   /** 目前畫布 CSS 寬 / 高。 */
   readonly aspect: number;
+  /** 建立時的行動旗標：DPR 上限、陰影貼圖與 antialias 改用行動低負載表（renderProfileFor）。 */
+  readonly mobile: boolean;
+  /** WebGL context 遺失中（render / clear 為 no-op）。 */
+  readonly contextLost: boolean;
+  /**
+   * 'lost'：webglcontextlost 已 preventDefault()。'restored'：已重套尺寸／DPR 並標記陰影貼圖重建。
+   * 回傳取消函式。
+   */
+  onContextChange(listener: (status: 'lost' | 'restored') => void): () => void;
   /** 依 RENDER_CONVENTIONS 與畫質調整 pixel ratio（≤ 2）、陰影貼圖大小。 */
   setQuality(quality: QualityTier): void;
   /** 畫布尺寸改變時通知（內部用 ResizeObserver）；回傳取消函式。 */
@@ -78,7 +117,7 @@ export interface GameRenderer {
 }
 
 /** 無法建立 WebGL 時丟出 Error（game 顯示 fatal 訊息）。 */
-export type CreateGameRenderer = (container: HTMLElement, options: { quality: QualityTier }) => GameRenderer;
+export type CreateGameRenderer = (container: HTMLElement, options: { quality: QualityTier; mobile?: boolean }) => GameRenderer;
 
 // ---------------------------------------------------------------------------
 // 戰鬥畫面（src/render/battleView.ts + camera.ts + fighterView.ts + occlusion.ts，內含 VFX）
@@ -164,6 +203,11 @@ export interface ShowroomView {
   setFighters(selection: readonly [FighterPreview | null, FighterPreview | null]): void;
   /** 只改某欄的試演動作（不重新載入 rig）。 */
   setPose(slot: PlayerSlot, pose: ShowroomPose): void;
+  /**
+   * 展示台在畫布中的可見區（UI 的 .ui-showroom-window）；null = 全畫布。
+   * 單／雙人角色須置中並完整入鏡於此區（solveShowroomFraming + camera.setViewOffset）。
+   */
+  setViewport(rect: NormalizedRect | null): void;
   update(dt: number): void;
   render(): void;
   /** 釋放所有 rig、燈光、環境貼圖與幾何。可重複呼叫。 */
@@ -216,8 +260,13 @@ export interface AudioSettings {
 }
 
 export interface AudioSystem {
-  /** 在使用者第一次點擊／按鍵時呼叫（autoplay 政策）；可重複呼叫。 */
+  /**
+   * 使用者手勢（touchstart / touchend / pointerdown / keydown）與回到前景時呼叫；可重複呼叫、不得丟錯。
+   * 狀態為 'suspended' 或 iOS 'interrupted' 時 resume()，並在尚未暖機或剛恢復時播放極短靜音緩衝區。
+   */
   unlock(): void;
+  /** AudioContext.state（'running' | 'suspended' | 'interrupted' | 'closed'）；no-op 實作為 'unavailable'。 */
+  readonly state: string;
   readonly settings: Readonly<AudioSettings>;
   setSettings(settings: Partial<AudioSettings>): void;
   playUi(cue: UiSoundCue): void;
@@ -248,8 +297,10 @@ export interface PlayerBindingInfo {
   keyboardLayoutId: KeyboardLayoutId | null;
   /** 合併使用的手把 index；沒有接手把時為 null。 */
   gamepadIndex: number | null;
-  /** 例：「鍵盤左區＋手把 1」「CPU（進階）」。 */
+  /** 例：「觸控＋單人鍵盤」「鍵盤左區＋手把 1」「CPU（進階）」。 */
   label: string;
+  /** 本欄合併觸控且觸控介面啟用中（只會出現在 P1）。 */
+  touch?: boolean;
 }
 
 export interface InputStatus {
@@ -342,7 +393,22 @@ export type UiIntent =
   | { readonly type: 'reselect_stage' }
   | { readonly type: 'to_title' }
   | { readonly type: 'update_settings'; readonly settings: Partial<GameSettings> }
+  /** 選角／場地畫面：.ui-showroom-window 相對畫布的比例矩形（版面或尺寸改變時重送；離開時送 null）。 */
+  | { readonly type: 'showroom_viewport'; readonly rect: NormalizedRect | null }
   | { readonly type: 'ui_sound'; readonly cue: UiSoundCue };
+
+/** game → UI 的觸控綁定。 */
+export interface TouchUiBinding {
+  /** 觸控控制器（UI 只呼叫型別方法，不 import src/input 實作）。 */
+  readonly controls: TouchControlsSink;
+  /** 觸控介面是否啟用（resolveTouchActive(settings.touchControls, device)）。 */
+  readonly active: boolean;
+  /** 觸控裝置：決定直向橫屏引導與行動版型（touchControls = off 時仍可為 true）。 */
+  readonly touchDevice: boolean;
+}
+
+/** 非致命渲染提示：context_lost = 對戰已暫停並等待恢復；context_restored = 已恢復（數秒後自動隱藏）。 */
+export type RenderNotice = 'context_lost' | 'context_restored' | null;
 
 export interface GameUiHandlers {
   onIntent(intent: UiIntent): void;
@@ -361,6 +427,12 @@ export interface GameUi {
   setSettings(settings: Readonly<GameSettings>): void;
   /** 手把連線變化時呼叫（任何畫面）；battle 畫面顯示連線提示。 */
   setInputStatus(status: InputStatus): void;
+  /**
+   * 啟動時與設定／裝置改變時呼叫。觸控覆層只在 battle、未暫停且 active 時顯示；
+   * 每次 updateHud 讀 controls.snapshot() 繪製搖桿頭、按下回饋與滿氣必殺提示。
+   */
+  setTouchControls(binding: TouchUiBinding): void;
+  setRenderNotice(notice: RenderNotice): void;
   /** 顯示無法恢復的錯誤（WebGL 失敗、素材載入失敗），提供返回標題。 */
   showError(message: string): void;
   dispose(): void;

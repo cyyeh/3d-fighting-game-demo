@@ -16,7 +16,8 @@ import {
   type StatusEffectKind,
 } from '../../types/combat';
 import { button, clearElement, el, setTextIfChanged } from '../dom';
-import { getKeyHintForButton, STATUS_META } from '../format';
+import { formatUltimateReadyLabel, STATUS_META } from '../format';
+import type { GuideTabId } from '../modals';
 import {
   createActiveAnnouncement,
   createHudTracker,
@@ -27,13 +28,14 @@ import {
 export interface BattleHudContext {
   emit(intent: UiIntent): void;
   openSettings(): void;
-  openGuide(tab?: 'controls' | 'moves' | 'rules', fighter?: FighterId): void;
+  openGuide(tab?: GuideTabId, fighter?: FighterId): void;
   getInputStatus(): InputStatus;
 }
 
 export interface BattleHudHandle {
   readonly element: HTMLElement;
-  update(hud: HudModel): void;
+  /** 更新 HUD 並回傳 P1 是否滿氣（供行動觸控必殺鍵高亮提示）。 */
+  update(hud: HudModel): boolean;
   announce(announcement: Announcement): void;
   setPaused(paused: boolean): void;
   syncInputStatus(status: InputStatus): void;
@@ -245,15 +247,46 @@ export function renderBattleHud(
     className: 'hud-clock',
     children: [roundLabel, timerValue],
   });
+  const requestPause = (): void => {
+    ctx.emit({ type: 'ui_sound', cue: 'pause' });
+    ctx.emit({ type: 'pause' });
+  };
+  // 觸控：左手按住搖桿時以另一指點暫停，瀏覽器不會為多指手勢合成 click，
+  // 因此觸控指頭改由 pointerup（放開點仍在按鈕上）觸發，並吞掉隨後可能補發的 click。
+  let pauseTouchId: number | null = null;
+  let pauseTouchAt = Number.NEGATIVE_INFINITY;
   const pauseTrigger = button(
-    '暫停 Esc',
+    '暫停',
     'ui-btn ui-btn-ghost ui-btn-xs hud-pause-trigger',
     () => {
-      ctx.emit({ type: 'ui_sound', cue: 'pause' });
-      ctx.emit({ type: 'pause' });
+      if (performance.now() - pauseTouchAt < 700) return;
+      requestPause();
     },
-    { onHover: hover },
+    {
+      onHover: hover,
+      attrs: { title: '暫停對戰' },
+      children: [
+        el('span', { className: 'hud-pause-label', text: '暫停' }),
+        el('span', { className: 'hud-pause-key', text: 'Esc' }),
+      ],
+    },
   );
+  pauseTrigger.addEventListener('pointerdown', (event) => {
+    if (event.pointerType === 'touch') pauseTouchId = event.pointerId;
+  });
+  pauseTrigger.addEventListener('pointerup', (event) => {
+    if (event.pointerType !== 'touch' || event.pointerId !== pauseTouchId) return;
+    pauseTouchId = null;
+    const rect = pauseTrigger.getBoundingClientRect();
+    const inside =
+      event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom;
+    if (!inside) return;
+    pauseTouchAt = performance.now();
+    requestPause();
+  });
+  pauseTrigger.addEventListener('pointercancel', () => {
+    pauseTouchId = null;
+  });
   const centerCol = el('div', {
     className: 'hud-center-col',
     children: [centerClock, pauseTrigger],
@@ -324,7 +357,10 @@ export function renderBattleHud(
               }, { onHover: hover }),
             ],
           }),
-          el('div', { className: 'ui-pause-hint', text: '提示：按 Esc 或手把 Start 可立即恢復對戰' }),
+          el('div', {
+            className: 'ui-pause-hint',
+            text: '提示：點擊「繼續對戰」，或按 Esc／手把 Start 即可恢復對戰',
+          }),
         ],
       }),
     ],
@@ -358,15 +394,10 @@ export function renderBattleHud(
       }（${status.players[1].label}）`,
     );
 
-    // 更新滿氣必殺提示按鍵
+    // 更新滿氣必殺提示按鍵（支援鍵盤、手把與行動觸控）
     for (const slot of [0, 1] as const) {
       const info = status.players[slot];
-      const ultKey =
-        info.controller === 'ai'
-          ? ''
-          : getKeyHintForButton('ultimate', info.keyboardLayoutId, info.gamepadIndex !== null);
-      const label = ultKey ? `必殺就緒 · ${ultKey}` : '必殺就緒 MAX';
-      setTextIfChanged(fightersDom[slot].meterReady, label);
+      setTextIfChanged(fightersDom[slot].meterReady, formatUltimateReadyLabel(info));
     }
   };
 
@@ -466,6 +497,7 @@ export function renderBattleHud(
       } else {
         annBox.classList.add('is-hidden');
       }
+      return snap.fighters[0].meterFull;
     },
     announce(announcement) {
       tracker.announcement = createActiveAnnouncement(announcement, data.fighters, controllers);

@@ -6,6 +6,7 @@ import type { InputConfig, PlayerInputProvider, PlayerInputSource } from '../typ
 import { createGamepadProvider } from './gamepad';
 import { createKeyboardProvider } from './keyboard';
 import type { InputEnv } from './keyboard';
+import { createTouchProvider } from './touch';
 
 export function createInputProvider(
   source: PlayerInputSource,
@@ -19,6 +20,11 @@ export function createInputProvider(
     }
     case 'gamepad':
       return createGamepadProvider(source, inputConfig.gamepad, env);
+    case 'touch':
+      if (!env.touch) {
+        throw new Error('createInputProvider: source kind "touch" requires env.touch (createTouchController).');
+      }
+      return createTouchProvider(env.touch);
     case 'ai':
     case 'none':
       throw new Error(

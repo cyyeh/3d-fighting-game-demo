@@ -2,7 +2,7 @@
  * 遊戲 UI 總控制器（實作 src/game/contracts.ts 的 CreateGameUi）。
  *
  * 邊界規則：
- * - 不 import src/render/、src/audio/、src/game/ 實作（僅 type-only 引用 contracts.ts）。
+ * - 不 import src/render/、src/audio/、src/game/、src/input/ 實作（僅 type-only 引用 contracts.ts）。
  * - UI 不自行切換主畫面，一律送出 UiIntent 等 game 呼叫 show(screen)。
  * - 戰鬥畫面（含暫停中）嚴禁攔截 Escape 或任何戰鬥鍵位。
  */
@@ -15,12 +15,15 @@ import type {
   GameUi,
   HudModel,
   InputStatus,
+  NormalizedRect,
+  RenderNotice,
   ScreenModel,
+  TouchUiBinding,
   UiIntent,
 } from '../game/contracts';
 import type { FighterId } from '../types/combat';
 import { button, clearElement, el } from './dom';
-import { createModalController } from './modals';
+import { createModalController, type GuideTabId } from './modals';
 import { renderBattleHud, type BattleHudHandle } from './screens/battleHud';
 import { renderCharacterSelectScreen, type CharacterSelectHandle } from './screens/characterSelect';
 import {
@@ -33,12 +36,22 @@ import {
   type LoadingScreenHandle,
   type StageSelectHandle,
 } from './screens/menuScreens';
+import { createPortraitPrompt } from './screens/portraitPrompt';
+import { createTouchControlsOverlay } from './screens/touchControls';
+import {
+  areNormalizedRectsEqual,
+  computeShowroomViewportRect,
+  formatRenderNotice,
+  resolvePortraitPromptState,
+  shouldShowTouchOverlay,
+} from './touchModel';
 
 const INITIAL_SETTINGS: GameSettings = {
   masterVolume: 0.8,
   muted: false,
   quality: 'medium',
   gamepadOrder: 'p1_first',
+  touchControls: 'auto',
 };
 
 const INITIAL_INPUT_STATUS: InputStatus = {
@@ -49,11 +62,33 @@ const INITIAL_INPUT_STATUS: InputStatus = {
   ],
 };
 
+function createPortraitMediaQuery(): MediaQueryList | null {
+  try {
+    return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(orientation: portrait)')
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function readIsPortrait(query: MediaQueryList | null): boolean {
+  if (query) return query.matches;
+  if (typeof window === 'undefined') return false;
+  return window.innerHeight > window.innerWidth;
+}
+
 export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
   const root = el('div', { className: 'ui-root' });
   const screenLayer = el('div', { className: 'ui-screen-layer' });
+  const renderNoticeNode = el('div', {
+    className: 'ui-render-notice is-hidden',
+    attrs: { role: 'status', 'aria-live': 'polite' },
+  });
   const toastNode = el('div', { className: 'ui-toast is-hidden', attrs: { role: 'status' } });
   const errorOverlay = el('div', { className: 'ui-error-overlay is-hidden', attrs: { role: 'alert' } });
+
+  const portraitMedia = createPortraitMediaQuery();
 
   let settings: GameSettings = { ...INITIAL_SETTINGS };
   let inputStatus: InputStatus = INITIAL_INPUT_STATUS;
@@ -64,7 +99,16 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
   let selectHandle: CharacterSelectHandle | null = null;
   let stageHandle: StageSelectHandle | null = null;
   let loadingHandle: LoadingScreenHandle | null = null;
+  let touchBinding: TouchUiBinding | null = null;
+  let battlePaused = false;
+  let renderContextLost = false;
+  let isPortrait = readIsPortrait(portraitMedia);
+  let portraitDismissedForMenu = false;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
+  let renderNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+  let showroomObserver: ResizeObserver | null = null;
+  let showroomMeasureRaf: number | null = null;
+  let lastShowroomViewport: NormalizedRect | null = null;
   let disposed = false;
 
   const emit = (intent: UiIntent): void => {
@@ -90,9 +134,53 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
     getSettings: () => settings,
     getInputStatus: () => inputStatus,
     getHighlightedFighters,
+    isTouchActive: () => touchBinding?.active === true,
   });
 
-  root.append(screenLayer, modals.element, toastNode, errorOverlay);
+  const touchOverlay = createTouchControlsOverlay();
+
+  const syncPortraitAndTouch = (): void => {
+    const touchDevice = touchBinding?.touchDevice === true;
+    const touchActive = touchBinding?.active === true;
+    const portraitBlocked = touchDevice && isPortrait;
+
+    root.classList.toggle('is-portrait', isPortrait);
+    root.classList.toggle('is-touch-device', touchDevice);
+    root.classList.toggle('is-touch-active', touchActive);
+
+    const promptState = resolvePortraitPromptState({
+      touchDevice,
+      portrait: isPortrait,
+      screen: currentScreen?.id ?? null,
+      dismissedForMenu: portraitDismissedForMenu,
+    });
+    portraitPrompt.update(promptState);
+
+    const showTouch = shouldShowTouchOverlay({
+      active: touchActive,
+      screen: currentScreen?.id ?? null,
+      paused: battlePaused,
+      portraitBlocked,
+      contextLost: renderContextLost,
+    });
+    touchOverlay.setVisible(showTouch);
+  };
+
+  const portraitPrompt = createPortraitPrompt(() => {
+    portraitDismissedForMenu = true;
+    emit({ type: 'ui_sound', cue: 'confirm' });
+    syncPortraitAndTouch();
+  });
+
+  root.append(
+    screenLayer,
+    touchOverlay.element,
+    modals.element,
+    portraitPrompt.element,
+    renderNoticeNode,
+    toastNode,
+    errorOverlay,
+  );
   container.appendChild(root);
 
   const showToast = (message: string): void => {
@@ -103,6 +191,101 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
       toastNode.classList.add('is-hidden');
       toastTimer = null;
     }, 3200);
+  };
+
+  // ---------------------------------------------------------------------------
+  // 選角 3D 展示台可見區量測（.ui-showroom-window → showroom_viewport）
+  // ---------------------------------------------------------------------------
+
+  const publishShowroomViewport = (rect: NormalizedRect | null): void => {
+    if (areNormalizedRectsEqual(rect, lastShowroomViewport)) return;
+    lastShowroomViewport = rect;
+    emit({ type: 'showroom_viewport', rect });
+  };
+
+  const detachShowroomObserver = (): void => {
+    if (showroomObserver) {
+      showroomObserver.disconnect();
+      showroomObserver = null;
+    }
+    if (showroomMeasureRaf !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(showroomMeasureRaf);
+      showroomMeasureRaf = null;
+    }
+  };
+
+  const measureShowroomViewportNow = (): void => {
+    if (disposed) return;
+    if (currentScreen?.id !== 'character_select') {
+      publishShowroomViewport(null);
+      return;
+    }
+    const windowEl = screenLayer.querySelector<HTMLElement>('.ui-showroom-window');
+    if (!windowEl) {
+      publishShowroomViewport(null);
+      return;
+    }
+    const stageHost =
+      (typeof document !== 'undefined' ? document.getElementById('stage-host') : null) ?? container;
+    const stageRect = stageHost.getBoundingClientRect();
+    const windowRect = windowEl.getBoundingClientRect();
+    const platesEl = windowEl.querySelector<HTMLElement>('.ui-showroom-plates');
+    const platesRect = platesEl?.getBoundingClientRect();
+    const topExclusion =
+      platesRect && platesRect.height > 0 ? platesRect.bottom + 6 : undefined;
+    const normalized = computeShowroomViewportRect(stageRect, windowRect, topExclusion);
+    publishShowroomViewport(normalized);
+  };
+
+  const scheduleShowroomMeasure = (): void => {
+    if (disposed || currentScreen?.id !== 'character_select') return;
+    if (typeof requestAnimationFrame !== 'function') {
+      measureShowroomViewportNow();
+      return;
+    }
+    if (showroomMeasureRaf !== null) return;
+    showroomMeasureRaf = requestAnimationFrame(() => {
+      showroomMeasureRaf = null;
+      measureShowroomViewportNow();
+    });
+  };
+
+  const attachShowroomObserver = (): void => {
+    detachShowroomObserver();
+    if (currentScreen?.id !== 'character_select') {
+      publishShowroomViewport(null);
+      return;
+    }
+    const windowEl = screenLayer.querySelector<HTMLElement>('.ui-showroom-window');
+    const stageHost =
+      (typeof document !== 'undefined' ? document.getElementById('stage-host') : null) ?? container;
+    if (typeof ResizeObserver !== 'undefined' && windowEl) {
+      showroomObserver = new ResizeObserver(() => scheduleShowroomMeasure());
+      showroomObserver.observe(windowEl);
+      if (stageHost && stageHost !== windowEl) {
+        showroomObserver.observe(stageHost);
+      }
+    }
+    measureShowroomViewportNow();
+    scheduleShowroomMeasure();
+  };
+
+  // ---------------------------------------------------------------------------
+  // 視窗鍵盤與方向事件
+  // ---------------------------------------------------------------------------
+
+  const handleOrientationOrResize = (): void => {
+    if (disposed) return;
+    const nextPortrait = readIsPortrait(portraitMedia);
+    if (!nextPortrait && isPortrait) {
+      // 切回橫向時自動重置選單略過旗標
+      portraitDismissedForMenu = false;
+    }
+    isPortrait = nextPortrait;
+    syncPortraitAndTouch();
+    if (currentScreen?.id === 'character_select') {
+      scheduleShowroomMeasure();
+    }
   };
 
   const handleWindowKeyDown = (event: KeyboardEvent): void => {
@@ -160,23 +343,28 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
 
   if (typeof window !== 'undefined') {
     window.addEventListener('keydown', handleWindowKeyDown);
+    window.addEventListener('resize', handleOrientationOrResize);
+    window.addEventListener('orientationchange', handleOrientationOrResize);
   }
+  portraitMedia?.addEventListener?.('change', handleOrientationOrResize);
 
   const menuCtx = {
     emit,
     openSettings: () => modals.openSettings(),
-    openGuide: (tab?: 'controls' | 'moves' | 'rules', fighter?: FighterId) =>
-      modals.openGuide(tab, fighter),
+    openGuide: (tab?: GuideTabId, fighter?: FighterId) => modals.openGuide(tab, fighter),
     getInputStatus: () => inputStatus,
+    onLayoutChange: () => scheduleShowroomMeasure(),
   };
 
   const renderCurrentScreen = (screen: ScreenModel): void => {
+    detachShowroomObserver();
     clearElement(screenLayer);
     inputAwareHandle = null;
     battleHandle = null;
     selectHandle = null;
     stageHandle = null;
     loadingHandle = null;
+    battlePaused = false;
     modals.close();
     root.dataset.screen = screen.id;
 
@@ -209,7 +397,16 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
         screenLayer.appendChild(renderResultScreen(menuCtx, screen.summary));
         break;
     }
+
+    if (screen.id === 'character_select') {
+      attachShowroomObserver();
+    } else {
+      publishShowroomViewport(null);
+    }
+    syncPortraitAndTouch();
   };
+
+  syncPortraitAndTouch();
 
   return {
     root,
@@ -220,7 +417,8 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
     },
     updateHud(hud: HudModel) {
       if (disposed || !battleHandle) return;
-      battleHandle.update(hud);
+      const p1MeterFull = battleHandle.update(hud);
+      touchOverlay.sync(p1MeterFull);
     },
     announce(announcement: Announcement) {
       if (disposed || !battleHandle) return;
@@ -228,10 +426,12 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
     },
     setPaused(paused: boolean) {
       if (disposed || !battleHandle) return;
+      battlePaused = paused;
       if (!paused) {
         modals.close();
       }
       battleHandle.setPaused(paused);
+      syncPortraitAndTouch();
     },
     setLoading(progress: number, label?: string) {
       if (disposed || !loadingHandle) return;
@@ -253,12 +453,51 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
         const latest = status.gamepads[nextCount - 1];
         showToast(`遊戲手把已連線：${latest ? latest.id : `手把 #${nextCount}`}`);
       } else if (nextCount < prevCount) {
-        showToast('遊戲手把已中斷連線，已自動維持鍵盤操作');
+        showToast(
+          touchBinding?.active
+            ? '遊戲手把已中斷連線，可繼續以觸控或鍵盤操作'
+            : '遊戲手把已中斷連線，已自動維持鍵盤操作',
+        );
       }
 
       modals.syncInputStatus(status);
       battleHandle?.syncInputStatus(status);
       inputAwareHandle?.syncInputStatus(status);
+    },
+    setTouchControls(binding: TouchUiBinding) {
+      if (disposed) return;
+      touchBinding = binding;
+      touchOverlay.setBinding(binding);
+      modals.syncTouchState();
+      syncPortraitAndTouch();
+    },
+    setRenderNotice(notice: RenderNotice) {
+      if (disposed) return;
+      if (renderNoticeTimer !== null) {
+        clearTimeout(renderNoticeTimer);
+        renderNoticeTimer = null;
+      }
+      renderContextLost = notice === 'context_lost';
+      const view = formatRenderNotice(notice);
+      if (!view) {
+        renderNoticeNode.classList.add('is-hidden');
+        clearElement(renderNoticeNode);
+      } else {
+        clearElement(renderNoticeNode);
+        renderNoticeNode.dataset.tone = view.tone;
+        renderNoticeNode.append(
+          el('strong', { className: 'ui-render-notice-title', text: view.title }),
+          el('span', { className: 'ui-render-notice-detail', text: view.detail }),
+        );
+        renderNoticeNode.classList.remove('is-hidden');
+        if (view.autoHideMs !== null) {
+          renderNoticeTimer = setTimeout(() => {
+            renderNoticeNode.classList.add('is-hidden');
+            renderNoticeTimer = null;
+          }, view.autoHideMs);
+        }
+      }
+      syncPortraitAndTouch();
     },
     showError(message: string) {
       if (disposed) return;
@@ -284,13 +523,22 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
     dispose() {
       if (disposed) return;
       disposed = true;
+      detachShowroomObserver();
       if (typeof window !== 'undefined') {
         window.removeEventListener('keydown', handleWindowKeyDown);
+        window.removeEventListener('resize', handleOrientationOrResize);
+        window.removeEventListener('orientationchange', handleOrientationOrResize);
       }
+      portraitMedia?.removeEventListener?.('change', handleOrientationOrResize);
       if (toastTimer !== null) {
         clearTimeout(toastTimer);
         toastTimer = null;
       }
+      if (renderNoticeTimer !== null) {
+        clearTimeout(renderNoticeTimer);
+        renderNoticeTimer = null;
+      }
+      touchOverlay.dispose();
       inputAwareHandle = null;
       battleHandle = null;
       selectHandle = null;
@@ -311,7 +559,9 @@ export {
   formatKeyList,
   formatRoundEndReason,
   formatRoundTimer,
+  formatUltimateReadyLabel,
   getKeyHintForButton,
+  TOUCH_BUTTON_SHORT_LABELS,
 } from './format';
 export {
   createActiveAnnouncement,
@@ -331,3 +581,15 @@ export {
   pickRandomFighter,
   pickSelectFighter,
 } from './selectState';
+export {
+  areNormalizedRectsEqual,
+  buildTouchControlRows,
+  computeShowroomViewportRect,
+  computeStickKnobOffset,
+  formatRenderNotice,
+  formatTouchControlsSetting,
+  getOrderedTouchButtons,
+  resolvePortraitPromptState,
+  shouldShowTouchOverlay,
+  TOUCH_BUTTON_META,
+} from './touchModel';

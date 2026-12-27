@@ -41,7 +41,10 @@ export const LOCK_CAMERA = {
   minDistance: 4.2,
   /** 構圖需要時可拉到淨空邊緣；超出的部分改放大 FOV，不把鏡頭推出 20m。 */
   maxDistance: 22,
+  /** 寬螢幕（aspect ≥ 1）的垂直視野上限；窄／直屏的上限見 maxFovForAspect。 */
   maxFovDeg: 62,
+  /** 直屏放大垂直視野時的絕對上限，避免極窄視窗出現魚眼變形。 */
+  portraitMaxFovDeg: 100,
   /** 戰鬥中側向最多每秒轉這個角度，避免場邊瞬間翻面。 */
   orbitMaxDegPerSec: 110,
   smokeDistanceScale: 0.86,
@@ -207,7 +210,22 @@ function verticalExtent(footY: number, headBaseY: number, lookY: number): number
   return Math.max(lookY - footY, headY - lookY) + LOCK_CAMERA.verticalPadding;
 }
 
-/** 依實際鏡頭到取景點的距離決定垂直 FOV。基礎 40° 不夠時才放大，上限 maxFovDeg。 */
+/**
+ * 垂直視野上限（度）。
+ * - aspect ≥ 1（橫屏、含 2.1:1 超寬）：固定 maxFovDeg，桌機行為不變。
+ * - aspect < 1（窄／直屏）：維持與 aspect = 1 相同的水平視野，垂直視野隨之放大，
+ *   讓遠距離的雙方仍能橫向入鏡；最高 portraitMaxFovDeg。
+ */
+export function maxFovForAspect(aspect: number): number {
+  const base = LOCK_CAMERA.maxFovDeg;
+  if (!Number.isFinite(aspect) || aspect >= 1) return base;
+  const safeAspect = Math.max(aspect, 0.2);
+  const tanBase = Math.tan((base * Math.PI) / 360);
+  const widened = (2 * Math.atan(tanBase / safeAspect) * 180) / Math.PI;
+  return clamp(widened, base, LOCK_CAMERA.portraitMaxFovDeg);
+}
+
+/** 依實際鏡頭到取景點的距離決定垂直 FOV。基礎 40° 不夠時才放大，上限 maxFovForAspect(aspect)。 */
 export function fovForPlacement(
   position: CameraPoint,
   lookAt: CameraPoint,
@@ -228,7 +246,7 @@ export function fovForPlacement(
     vExtent / (LOCK_CAMERA.fill * forwardDist),
   );
   const fov = (2 * Math.atan(tanV) * 180) / Math.PI;
-  return clamp(fov, LOCK_CAMERA.fovDeg, LOCK_CAMERA.maxFovDeg);
+  return clamp(fov, LOCK_CAMERA.fovDeg, maxFovForAspect(aspect));
 }
 
 function pitchForDistance(stylePitch: number, distance: number, lookY: number): number {

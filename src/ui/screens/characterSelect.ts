@@ -12,6 +12,7 @@ import type { AIDifficulty, FighterId, GameMode, PlayerSlot } from '../../types/
 import type { KeyboardLayoutId } from '../../types/input';
 import { button, clearElement, el } from '../dom';
 import { buildFighterMoveRows, FIGHTER_STAT_LABELS } from '../format';
+import type { GuideTabId } from '../modals';
 import {
   buildPreviewSelection,
   cancelSelectSlot,
@@ -26,8 +27,9 @@ import {
 export interface CharacterSelectContext {
   emit(intent: UiIntent): void;
   openSettings(): void;
-  openGuide(tab?: 'controls' | 'moves' | 'rules', fighter?: FighterId): void;
+  openGuide(tab?: GuideTabId, fighter?: FighterId): void;
   getInputStatus(): InputStatus;
+  onLayoutChange?: () => void;
 }
 
 export interface CharacterSelectHandle {
@@ -105,8 +107,10 @@ export function renderCharacterSelectScreen(
     compact: boolean,
   ): HTMLElement => {
     const layout = getSlotLayout(slot);
-    const hasGp = ctx.getInputStatus().players[slot].gamepadIndex !== null;
-    const moves = buildFighterMoveRows(fighterId, layout, hasGp);
+    const slotInfo = ctx.getInputStatus().players[slot];
+    const hasGp = slotInfo.gamepadIndex !== null;
+    const hasTouch = Boolean(slotInfo.touch);
+    const moves = buildFighterMoveRows(fighterId, layout, hasGp, hasTouch);
     const activePose = state.activePose[previewSlot];
 
     return el('div', {
@@ -512,6 +516,7 @@ export function renderCharacterSelectScreen(
     }
 
     bottomDock.append(cards, dockActions);
+    ctx.onLayoutChange?.();
   };
 
   const middle = el('div', {

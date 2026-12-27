@@ -5,33 +5,48 @@
  */
 
 import { ROSTER, ROSTER_ORDER } from '../data/roster';
-import type { GameSettings, InputStatus, UiIntent } from '../game/contracts';
+import type { GameSettings, InputStatus, TouchControlsSetting, UiIntent } from '../game/contracts';
 import type { QualityTier } from '../types/assets';
 import type { FighterId } from '../types/combat';
 import { button, clearElement, el, setTextIfChanged } from './dom';
 import { buildControlBindingRows, buildFighterMoveRows, FIGHTER_STAT_LABELS } from './format';
+import { buildTouchControlRows, formatTouchControlsSetting } from './touchModel';
+
+export type GuideTabId = 'controls' | 'touch' | 'moves' | 'rules';
 
 export interface ModalHostContext {
   emit(intent: UiIntent): void;
   getSettings(): Readonly<GameSettings>;
   getInputStatus(): InputStatus;
   getHighlightedFighters(): readonly FighterId[];
+  isTouchActive(): boolean;
 }
 
 export interface ModalController {
   readonly element: HTMLElement;
   isOpen(): boolean;
   openSettings(): void;
-  openGuide(initialTab?: 'controls' | 'moves' | 'rules', focusFighter?: FighterId): void;
+  openGuide(initialTab?: GuideTabId, focusFighter?: FighterId): void;
   close(): void;
   syncSettings(settings: Readonly<GameSettings>): void;
   syncInputStatus(status: InputStatus): void;
+  syncTouchState(): void;
 }
 
 const QUALITY_OPTIONS: readonly { readonly value: QualityTier; readonly label: string; readonly hint: string }[] = [
-  { value: 'low', label: '低', hint: '優先流暢度・較低陰影與粒子數' },
-  { value: 'medium', label: '中', hint: '筆電均衡建議配置' },
+  { value: 'low', label: '低', hint: '優先流暢度・行動裝置預設，較低陰影與粒子數' },
+  { value: 'medium', label: '中', hint: '桌機與高階平板均衡建議配置' },
   { value: 'high', label: '高', hint: '高解析陰影與完整環境粒子' },
+];
+
+const TOUCH_CONTROLS_OPTIONS: readonly {
+  readonly value: TouchControlsSetting;
+  readonly label: string;
+  readonly hint: string;
+}[] = [
+  { value: 'auto', label: '自動', hint: '自動偵測觸控裝置（手機／平板啟用，桌機隱藏）' },
+  { value: 'on', label: '開啟', hint: '於對戰中一律顯示左側虛擬搖桿與右側 9 鍵' },
+  { value: 'off', label: '關閉', hint: '隱藏觸控覆層，僅使用鍵盤或遊戲手把' },
 ];
 
 interface SettingsDomRefs {
@@ -40,6 +55,8 @@ interface SettingsDomRefs {
   readonly muteBtn: HTMLButtonElement;
   readonly qualitySub: HTMLElement;
   readonly qualityButtons: ReadonlyMap<QualityTier, HTMLButtonElement>;
+  readonly touchSub: HTMLElement;
+  readonly touchButtons: ReadonlyMap<TouchControlsSetting, HTMLButtonElement>;
   readonly gpSub: HTMLElement;
   readonly gpButtons: ReadonlyMap<'p1_first' | 'p2_first', HTMLButtonElement>;
 }
@@ -48,6 +65,12 @@ interface GuideControlsDomRefs {
   readonly p1Span: HTMLElement;
   readonly p2Span: HTMLElement;
   readonly gpSpan: HTMLElement;
+}
+
+interface GuideTouchDomRefs {
+  readonly modeSpan: HTMLElement;
+  readonly stateSpan: HTMLElement;
+  readonly p1Span: HTMLElement;
 }
 
 function formatGamepadSummary(status: InputStatus): string {
@@ -67,10 +90,11 @@ export function createModalController(ctx: ModalHostContext): ModalController {
   backdrop.appendChild(dialog);
 
   let mode: 'none' | 'settings' | 'guide' = 'none';
-  let guideTab: 'controls' | 'moves' | 'rules' = 'controls';
+  let guideTab: GuideTabId = 'controls';
   let guideFighter: FighterId = 'chef';
   let settingsRefs: SettingsDomRefs | null = null;
   let guideControlsRefs: GuideControlsDomRefs | null = null;
+  let guideTouchRefs: GuideTouchDomRefs | null = null;
 
   const playHover = (): void => ctx.emit({ type: 'ui_sound', cue: 'hover' });
 
@@ -79,6 +103,7 @@ export function createModalController(ctx: ModalHostContext): ModalController {
     mode = 'none';
     settingsRefs = null;
     guideControlsRefs = null;
+    guideTouchRefs = null;
     backdrop.classList.add('is-hidden');
     clearElement(dialog);
   };
@@ -109,8 +134,44 @@ export function createModalController(ctx: ModalHostContext): ModalController {
     const hint = QUALITY_OPTIONS.find((q) => q.value === settings.quality)?.hint ?? '';
     setTextIfChanged(settingsRefs.qualitySub, `${hint}（下一場戰鬥載入時生效）`);
 
+    for (const [touchMode, btn] of settingsRefs.touchButtons) {
+      btn.classList.toggle('is-active', settings.touchControls === touchMode);
+    }
+    const touchHint =
+      TOUCH_CONTROLS_OPTIONS.find((t) => t.value === settings.touchControls)?.hint ?? '';
+    setTextIfChanged(
+      settingsRefs.touchSub,
+      `${touchHint}（目前：${ctx.isTouchActive() ? '已啟用' : '未啟用'}）`,
+    );
+
     for (const [order, btn] of settingsRefs.gpButtons) {
       btn.classList.toggle('is-active', settings.gamepadOrder === order);
+    }
+  };
+
+  const applyTouchSummaryInPlace = (): void => {
+    const settings = ctx.getSettings();
+    if (settingsRefs) {
+      const touchHint =
+        TOUCH_CONTROLS_OPTIONS.find((t) => t.value === settings.touchControls)?.hint ?? '';
+      setTextIfChanged(
+        settingsRefs.touchSub,
+        `${touchHint}（目前：${ctx.isTouchActive() ? '已啟用' : '未啟用'}）`,
+      );
+    }
+    if (guideTouchRefs) {
+      setTextIfChanged(
+        guideTouchRefs.modeSpan,
+        `設定模式：${formatTouchControlsSetting(settings.touchControls)}`,
+      );
+      setTextIfChanged(
+        guideTouchRefs.stateSpan,
+        `觸控覆層：${ctx.isTouchActive() ? '對戰中啟用' : '目前停用'}`,
+      );
+      setTextIfChanged(
+        guideTouchRefs.p1Span,
+        `P1 來源：${ctx.getInputStatus().players[0].label}`,
+      );
     }
   };
 
@@ -128,11 +189,15 @@ export function createModalController(ctx: ModalHostContext): ModalController {
           : '手把：未連線',
       );
     }
+    if (guideTouchRefs) {
+      setTextIfChanged(guideTouchRefs.p1Span, `P1 來源：${status.players[0].label}`);
+    }
   };
 
   const mountSettings = (): void => {
     clearElement(dialog);
     guideControlsRefs = null;
+    guideTouchRefs = null;
     const settings = ctx.getSettings();
     const volPct = Math.round(settings.masterVolume * 100);
 
@@ -214,6 +279,31 @@ export function createModalController(ctx: ModalHostContext): ModalController {
       text: `${selectedQualityHint}（下一場戰鬥載入時生效）`,
     });
 
+    const touchButtons = new Map<TouchControlsSetting, HTMLButtonElement>();
+    const touchGroup = el('div', {
+      className: 'ui-segmented',
+      children: TOUCH_CONTROLS_OPTIONS.map((opt) => {
+        const btn = button(
+          opt.label,
+          `ui-seg-btn ${settings.touchControls === opt.value ? 'is-active' : ''}`,
+          () => {
+            ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+            ctx.emit({ type: 'update_settings', settings: { touchControls: opt.value } });
+          },
+          { onHover: playHover, attrs: { title: opt.hint } },
+        );
+        touchButtons.set(opt.value, btn);
+        return btn;
+      }),
+    });
+
+    const selectedTouchHint =
+      TOUCH_CONTROLS_OPTIONS.find((t) => t.value === settings.touchControls)?.hint ?? '';
+    const touchSub = el('div', {
+      className: 'ui-setting-sub',
+      text: `${selectedTouchHint}（目前：${ctx.isTouchActive() ? '已啟用' : '未啟用'}）`,
+    });
+
     const gpButtons = new Map<'p1_first' | 'p2_first', HTMLButtonElement>();
     const gpP1Btn = button(
       '第 1 支手把 → P1',
@@ -283,6 +373,19 @@ export function createModalController(ctx: ModalHostContext): ModalController {
             el('div', {
               className: 'ui-setting-label-group',
               children: [
+                el('div', { className: 'ui-setting-label', text: '行動觸控介面' }),
+                touchSub,
+              ],
+            }),
+            el('div', { className: 'ui-setting-control', children: [touchGroup] }),
+          ],
+        }),
+        el('div', {
+          className: 'ui-setting-row',
+          children: [
+            el('div', {
+              className: 'ui-setting-label-group',
+              children: [
                 el('div', { className: 'ui-setting-label', text: '手把指派順序' }),
                 gpSub,
               ],
@@ -299,6 +402,8 @@ export function createModalController(ctx: ModalHostContext): ModalController {
       muteBtn,
       qualitySub,
       qualityButtons,
+      touchSub,
+      touchButtons,
       gpSub,
       gpButtons,
     };
@@ -307,6 +412,7 @@ export function createModalController(ctx: ModalHostContext): ModalController {
   };
 
   const renderGuideControlsTab = (): HTMLElement => {
+    guideTouchRefs = null;
     const rows = buildControlBindingRows();
     const inputStatus = ctx.getInputStatus();
 
@@ -362,7 +468,93 @@ export function createModalController(ctx: ModalHostContext): ModalController {
         el('div', { className: 'ui-table-scroll', children: [table] }),
         el('p', {
           className: 'ui-tip-note',
-          text: '提示：單鍵盤雙人分區以 U / J / M 欄分隔互不重疊；若筆電鍵盤同時按多鍵出現鬼鍵漏觸發，建議 Local PvP 時至少一方連接瀏覽器支援的標準手把。',
+          text: '提示：單鍵盤雙人分區以 U / J / M 欄分隔互不重疊；若鍵盤同時按多鍵出現鬼鍵漏觸發，建議 Local PvP 連接遊戲手把。手機／平板橫向多點觸控請切換至「行動觸控操作」分頁。',
+        }),
+      ],
+    });
+  };
+
+  const renderGuideTouchTab = (): HTMLElement => {
+    guideControlsRefs = null;
+    const settings = ctx.getSettings();
+    const inputStatus = ctx.getInputStatus();
+    const rows = buildTouchControlRows();
+
+    const modeSpan = el('span', {
+      text: `設定模式：${formatTouchControlsSetting(settings.touchControls)}`,
+    });
+    const stateSpan = el('span', {
+      text: `觸控覆層：${ctx.isTouchActive() ? '對戰中啟用' : '目前停用'}`,
+    });
+    const p1Span = el('span', { text: `P1 來源：${inputStatus.players[0].label}` });
+    guideTouchRefs = { modeSpan, stateSpan, p1Span };
+
+    const overviewCards = el('div', {
+      className: 'ui-rules-grid ui-touch-guide-cards',
+      children: [
+        el('div', {
+          className: 'ui-rule-card',
+          children: [
+            el('h3', { text: '左側 360° 虛擬類比搖桿' }),
+            el('p', {
+              text: '於左下搖桿區任意處按下即動態定錨，往各方向拖曳即可 360° 自由移動；支援獨立多指追蹤，推搖桿同時可由右手按下任意戰鬥鍵。',
+            }),
+          ],
+        }),
+        el('div', {
+          className: 'ui-rule-card',
+          children: [
+            el('h3', { text: '右側 9 鍵與防卡鍵保護' }),
+            el('p', {
+              text: '右側分組配置輕／重攻、防禦、跳躍、閃避、技能一～三與必殺鍵（滿氣 100% 時發光提示）。轉直向、暫停或切出頁面將立即清空按壓防止卡鍵。',
+            }),
+          ],
+        }),
+      ],
+    });
+
+    const table = el('table', {
+      className: 'ui-binding-table',
+      children: [
+        el('thead', {
+          children: [
+            el('tr', {
+              children: [
+                el('th', { text: '操作項目' }),
+                el('th', { text: '觸控按鍵' }),
+                el('th', { text: '畫面位置' }),
+                el('th', { text: '操作說明' }),
+              ],
+            }),
+          ],
+        }),
+        el('tbody', {
+          children: rows.map((row) =>
+            el('tr', {
+              children: [
+                el('td', { className: 'is-action', text: row.action }),
+                el('td', { children: [el('kbd', { className: 'ui-kbd is-touch', text: row.control })] }),
+                el('td', { text: row.zone }),
+                el('td', { text: row.hint }),
+              ],
+            }),
+          ),
+        }),
+      ],
+    });
+
+    return el('div', {
+      className: 'ui-guide-section',
+      children: [
+        el('div', {
+          className: 'ui-info-strip',
+          children: [modeSpan, stateSpan, p1Span],
+        }),
+        overviewCards,
+        el('div', { className: 'ui-table-scroll', children: [table] }),
+        el('p', {
+          className: 'ui-tip-note',
+          text: '提示：手機與平板建議橫向雙手握持遊玩單人對戰（PvE）；若要在觸控裝置進行同機雙人對戰（Local PvP），建議外接標準遊戲手把或鍵盤。可隨時至「系統設定」切換自動／開啟／關閉。',
         }),
       ],
     });
@@ -370,12 +562,14 @@ export function createModalController(ctx: ModalHostContext): ModalController {
 
   const renderGuideMovesTab = (): HTMLElement => {
     guideControlsRefs = null;
+    guideTouchRefs = null;
     const highlighted = ctx.getHighlightedFighters();
     const spec = ROSTER[guideFighter];
     const inputStatus = ctx.getInputStatus();
     const layout = inputStatus.players[0].keyboardLayoutId ?? 'solo';
     const hasGp = inputStatus.gamepads.length > 0;
-    const moves = buildFighterMoveRows(guideFighter, layout, hasGp);
+    const hasTouch = Boolean(inputStatus.players[0].touch);
+    const moves = buildFighterMoveRows(guideFighter, layout, hasGp, hasTouch);
 
     const fighterTabs = el('div', {
       className: 'ui-fighter-tabs',
@@ -480,6 +674,7 @@ export function createModalController(ctx: ModalHostContext): ModalController {
 
   const renderGuideRulesTab = (): HTMLElement => {
     guideControlsRefs = null;
+    guideTouchRefs = null;
     const cards: readonly { readonly title: string; readonly body: string }[] = [
       {
         title: '三戰兩勝（BO3）與倒數計時',
@@ -499,7 +694,7 @@ export function createModalController(ctx: ModalHostContext): ModalController {
       },
       {
         title: '氣量與滿氣必殺技',
-        body: '攻擊命中、成功防禦與受擊皆會累積下方氣條；氣量達 100% 滿氣時可按下必殺技鍵施放專屬高張力終結技。',
+        body: '攻擊命中、成功防禦與受擊皆會累積氣條；氣量達 100% 滿氣時可按下必殺技鍵（或觸控「必殺」鍵）施放專屬高張力終結技。',
       },
     ];
 
@@ -550,6 +745,16 @@ export function createModalController(ctx: ModalHostContext): ModalController {
           { onHover: playHover },
         ),
         button(
+          '行動觸控操作',
+          `ui-tab-btn ${guideTab === 'touch' ? 'is-active' : ''}`,
+          () => {
+            ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+            guideTab = 'touch';
+            renderGuide();
+          },
+          { onHover: playHover },
+        ),
+        button(
           '4 職業出招表與機制',
           `ui-tab-btn ${guideTab === 'moves' ? 'is-active' : ''}`,
           () => {
@@ -575,9 +780,11 @@ export function createModalController(ctx: ModalHostContext): ModalController {
     const content =
       guideTab === 'controls'
         ? renderGuideControlsTab()
-        : guideTab === 'moves'
-          ? renderGuideMovesTab()
-          : renderGuideRulesTab();
+        : guideTab === 'touch'
+          ? renderGuideTouchTab()
+          : guideTab === 'moves'
+            ? renderGuideMovesTab()
+            : renderGuideRulesTab();
 
     const body = el('div', {
       className: 'ui-modal-body ui-guide-body',
@@ -606,9 +813,13 @@ export function createModalController(ctx: ModalHostContext): ModalController {
     close,
     syncSettings(next) {
       if (mode === 'settings') applySettingsInPlace(next);
+      if (mode === 'guide' && guideTab === 'touch') applyTouchSummaryInPlace();
     },
     syncInputStatus(status) {
       applyInputStatusInPlace(status);
+    },
+    syncTouchState() {
+      applyTouchSummaryInPlace();
     },
   };
 }

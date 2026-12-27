@@ -265,6 +265,11 @@ async function clickButton(name) {
   await button(name).first().click();
 }
 
+/** 關閉目前彈窗（標題列「關閉」鈕；系統設定的觸控介面選項也有「關閉」，需區分）。 */
+async function closeModal() {
+  await page.locator('.ui-modal-backdrop:not(.is-hidden) button.ui-btn-ghost', { hasText: /^關閉$/ }).first().click();
+}
+
 async function visible(selector) {
   return page.locator(selector).first().isVisible();
 }
@@ -395,6 +400,11 @@ async function scenarioTitleAndGuides() {
   check('標題畫面載入（__ARENA__ 快照 screen=title）', s.screen === 'title');
   check('標題文字「職業競技場 3D 格鬥」', await page.getByRole('heading', { name: '職業競技場 3D 格鬥' }).isVisible());
   check('WebGL canvas 已掛載', (await page.locator('#stage-host canvas').count()) === 1);
+  check(
+    '桌機裝置偵測：非觸控、非行動，觸控介面預設停用，畫質維持 medium',
+    s.device?.touch === false && s.device?.mobile === false && s.touch?.active === false && s.quality === 'medium',
+    { device: s.device, touchActive: s.touch?.active, quality: s.quality },
+  );
   await screenshot('01-title');
 
   await clickButton('操作教學與出招表');
@@ -409,12 +419,16 @@ async function scenarioTitleAndGuides() {
     }
   }
   await screenshot('02-guide');
-  await page.locator('.ui-modal-backdrop:not(.is-hidden)').getByRole('button', { name: '關閉', exact: true }).click();
+  await closeModal();
   check('教學彈窗關閉', !(await visible('.ui-modal-backdrop:not(.is-hidden)')));
 
   await clickButton('系統設定');
   check('系統設定彈窗開啟', await visible('.ui-modal-backdrop:not(.is-hidden) .ui-settings-body'));
-  await page.locator('.ui-modal-backdrop:not(.is-hidden)').getByRole('button', { name: '關閉', exact: true }).click();
+  const touchAuto = page
+    .locator('.ui-modal-backdrop:not(.is-hidden) .ui-segmented', { has: page.getByRole('button', { name: '自動', exact: true }) })
+    .getByRole('button', { name: '自動', exact: true });
+  check('系統設定：觸控介面選項（自動／開啟／關閉）預設「自動」', (await touchAuto.count()) === 1 && (await touchAuto.evaluate((n) => n.classList.contains('is-active'))));
+  await closeModal();
 
   await clickButton('開始對戰');
   await waitScreen('mode_select');
@@ -448,7 +462,7 @@ async function scenarioCharacterSelectPve(difficulty, p1, p2, inspectRoster) {
     check('點擊招式可於展示台試演（is-previewing）', (await page.locator('.ui-select-move-row.is-previewing').count()) >= 1);
     await clickButton('完整出招表');
     check('選角畫面開啟完整出招表', await visible('.ui-modal-backdrop:not(.is-hidden) .ui-modal-title'));
-    await page.locator('.ui-modal-backdrop:not(.is-hidden)').getByRole('button', { name: '關閉', exact: true }).click();
+    await closeModal();
   }
 
   await pickPve(p1, p2);
@@ -491,6 +505,13 @@ async function scenarioStageSelect(stageId, inspect) {
   check(`場地「${STAGES[stageId]}」載入進入對戰`, s.stageId === stageId, `${loadMs} ms`);
   perf[stageId] = { ...(perf[stageId] ?? {}), loadMs };
   return s;
+}
+
+/** 桌機回歸：預設不顯示虛擬觸控覆層與直向引導，暫停鈕保留 Esc 提示。 */
+async function checkDesktopNoTouch() {
+  const s = await snap();
+  check('桌機對戰：預設不顯示虛擬觸控覆層（搖桿＋9 鍵）', !(await visible('.ui-touch-overlay:not(.is-hidden)')) && !(await visible('.ui-touch-btn')) && s.touch.active === false && s.touch.live === false, s.touch);
+  check('桌機對戰：不顯示橫屏引導、暫停鈕保留 Esc 提示', !(await visible('.ui-portrait-overlay:not(.is-hidden)')) && (await visible('.hud-pause-key')));
 }
 
 async function checkHud() {
@@ -662,7 +683,7 @@ async function scenarioPauseMenu() {
   await screenshot('pause-menu');
   await page.locator('.ui-pause-overlay').getByRole('button', { name: '操作教學與出招表', exact: true }).click();
   check('暫停內開啟教學與出招表', await visible('.ui-modal-backdrop:not(.is-hidden) .ui-modal-title'));
-  await page.locator('.ui-modal-backdrop:not(.is-hidden)').getByRole('button', { name: '關閉', exact: true }).click();
+  await closeModal();
   await page.locator('.ui-pause-overlay').getByRole('button', { name: '繼續對戰', exact: true }).click();
   const s = await waitFor((x) => x.paused === false, 'resume');
   await sleep(400);
@@ -836,6 +857,7 @@ async function main() {
     await scenarioCharacterSelectPve('basic', 'chef', 'firefighter', true);
     await scenarioStageSelect('kitchen', true);
     await checkHud();
+    await checkDesktopNoTouch();
     await screenshot('06-battle-kitchen');
     const soloBot = () => [{ bot: createBot('solo', 11), slot: 0 }];
     await measurePerf('kitchen', soloBot(), QUICK ? 6000 : 12000);

@@ -16,18 +16,52 @@ import {
 import type { CreateGameRenderer, GameRenderer } from '../game/contracts';
 import { RENDER_CONVENTIONS, type QualityTier } from '../types/assets';
 import { STAGE_PERF_BUDGET, type StageSceneInstance } from '../types/stage';
+import { createContextGuard } from './contextGuard';
 
 const CLEAR = 0x0b0d12;
 
-export function pixelRatioForQuality(quality: QualityTier, devicePixelRatio: number): number {
-  const dpr = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1;
-  const cap = quality === 'low' ? 1 : quality === 'medium' ? 1.5 : RENDER_CONVENTIONS.maxPixelRatio;
-  return Math.min(dpr, cap, RENDER_CONVENTIONS.maxPixelRatio);
+/** 依畫質與裝置類別決定的渲染負載上限。 */
+export interface RenderProfile {
+  /** devicePixelRatio 上限（另受 RENDER_CONVENTIONS.maxPixelRatio 限制）。 */
+  maxPixelRatio: number;
+  /** 陰影貼圖邊長（另受 STAGE_PERF_BUDGET.maxShadowMapSize 限制）。 */
+  shadowMapSize: number;
+  /** 建立 WebGL context 時是否開 MSAA（之後切換畫質不會重建 context）。 */
+  antialias: boolean;
 }
 
-export function shadowMapSizeForQuality(quality: QualityTier): number {
-  const desired = quality === 'low' ? 1024 : 2048;
-  return Math.min(desired, STAGE_PERF_BUDGET.maxShadowMapSize);
+const DESKTOP_PROFILES: Readonly<Record<QualityTier, RenderProfile>> = {
+  low: { maxPixelRatio: 1, shadowMapSize: 1024, antialias: false },
+  medium: { maxPixelRatio: 1.5, shadowMapSize: 2048, antialias: true },
+  high: { maxPixelRatio: RENDER_CONVENTIONS.maxPixelRatio, shadowMapSize: 2048, antialias: true },
+};
+
+/**
+ * 行動低負載表。手機 CSS 視口小（約 844×390），low 的 1.25 倍約 51 萬像素，仍不到桌機 low
+ * 在 1366×768 的一半；陰影貼圖各降一級，low 不開 MSAA。
+ */
+const MOBILE_PROFILES: Readonly<Record<QualityTier, RenderProfile>> = {
+  low: { maxPixelRatio: 1.25, shadowMapSize: 512, antialias: false },
+  medium: { maxPixelRatio: 1.5, shadowMapSize: 1024, antialias: true },
+  high: { maxPixelRatio: RENDER_CONVENTIONS.maxPixelRatio, shadowMapSize: 2048, antialias: true },
+};
+
+export function renderProfileFor(quality: QualityTier, mobile = false): RenderProfile {
+  const profile = (mobile ? MOBILE_PROFILES : DESKTOP_PROFILES)[quality];
+  return {
+    maxPixelRatio: Math.min(profile.maxPixelRatio, RENDER_CONVENTIONS.maxPixelRatio),
+    shadowMapSize: Math.min(profile.shadowMapSize, STAGE_PERF_BUDGET.maxShadowMapSize),
+    antialias: profile.antialias,
+  };
+}
+
+export function pixelRatioForQuality(quality: QualityTier, devicePixelRatio: number, mobile = false): number {
+  const dpr = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1;
+  return Math.min(dpr, renderProfileFor(quality, mobile).maxPixelRatio);
+}
+
+export function shadowMapSizeForQuality(quality: QualityTier, mobile = false): number {
+  return renderProfileFor(quality, mobile).shadowMapSize;
 }
 
 function isShadowLight(object: Object3D): object is Light & { shadow: { mapSize: { set(x: number, y: number): void; x: number }; map: { dispose(): void } | null; needsUpdate: boolean } } {
@@ -35,8 +69,8 @@ function isShadowLight(object: Object3D): object is Light & { shadow: { mapSize:
   return light.isLight === true && 'shadow' in light && light.castShadow === true;
 }
 
-export function syncShadowMapSize(root: Object3D, quality: QualityTier): void {
-  const size = shadowMapSizeForQuality(quality);
+export function syncShadowMapSize(root: Object3D, quality: QualityTier, mobile = false): void {
+  const size = shadowMapSizeForQuality(quality, mobile);
   root.traverse((object) => {
     if (!isShadowLight(object)) return;
     if (object.shadow.mapSize.x === size) return;
@@ -47,15 +81,25 @@ export function syncShadowMapSize(root: Object3D, quality: QualityTier): void {
   });
 }
 
+/** context 恢復後陰影貼圖內容已失效：標記全部投影光源重畫。 */
+export function invalidateShadowMaps(root: Object3D): void {
+  root.traverse((object) => {
+    if (isShadowLight(object)) object.shadow.needsUpdate = true;
+  });
+}
+
 function readDevicePixelRatio(): number {
   if (typeof window === 'undefined') return 1;
   return window.devicePixelRatio || 1;
 }
 
+export const WEBGL_UNAVAILABLE_MESSAGE = '此瀏覽器無法建立 WebGL 環境，請改用支援 WebGL 2 的瀏覽器，或關閉其他分頁後重新整理。';
+
 export const createGameRenderer: CreateGameRenderer = (container, options) => {
   let renderer: WebGLRenderer;
+  const mobile = options.mobile === true;
   const parameters: WebGLRendererParameters = {
-    antialias: options.quality !== 'low',
+    antialias: renderProfileFor(options.quality, mobile).antialias,
     alpha: false,
     powerPreference: 'high-performance',
   };
@@ -66,7 +110,7 @@ export const createGameRenderer: CreateGameRenderer = (container, options) => {
       throw new Error('WebGL context missing');
     }
   } catch {
-    throw new Error('此瀏覽器無法建立 WebGL 環境，請改用支援 WebGL 2 的桌機瀏覽器。');
+    throw new Error(WEBGL_UNAVAILABLE_MESSAGE);
   }
 
   renderer.outputColorSpace = SRGBColorSpace;
@@ -94,7 +138,7 @@ export const createGameRenderer: CreateGameRenderer = (container, options) => {
     width = nextWidth;
     height = nextHeight;
     aspect = nextWidth / nextHeight;
-    renderer.setPixelRatio(pixelRatioForQuality(quality, readDevicePixelRatio()));
+    renderer.setPixelRatio(pixelRatioForQuality(quality, readDevicePixelRatio(), mobile));
     renderer.setSize(nextWidth, nextHeight, false);
     for (const listener of [...listeners]) listener(width, height, aspect);
   };
@@ -105,17 +149,44 @@ export const createGameRenderer: CreateGameRenderer = (container, options) => {
 
   let disposed = false;
 
+  // three 的 WebGLRenderer 先註冊自己的監聽（lost 時 preventDefault、restored 時重建 GL 狀態），
+  // 這裡的監聽排在後面：restored 回呼執行時 GL 狀態已重建，可以安全重套尺寸。
+  const contextListeners = new Set<(status: 'lost' | 'restored') => void>();
+  const notifyContext = (status: 'lost' | 'restored'): void => {
+    for (const listener of [...contextListeners]) listener(status);
+  };
+  const guard = createContextGuard(canvas, {
+    onLost: () => notifyContext('lost'),
+    onRestored: () => {
+      if (disposed) return;
+      applySize();
+      renderer.shadowMap.needsUpdate = true;
+      if (sceneForShadows) invalidateShadowMaps(sceneForShadows);
+      notifyContext('restored');
+    },
+  });
+
   const api: GameRenderer = {
     renderer,
     canvas,
     get aspect() {
       return aspect;
     },
+    mobile,
+    get contextLost() {
+      return guard.lost;
+    },
+    onContextChange(listener) {
+      contextListeners.add(listener);
+      return () => {
+        contextListeners.delete(listener);
+      };
+    },
     setQuality(next) {
       if (disposed) return;
       quality = next;
       applySize();
-      if (sceneForShadows) syncShadowMapSize(sceneForShadows, quality);
+      if (sceneForShadows) syncShadowMapSize(sceneForShadows, quality, mobile);
     },
     onResize(listener) {
       listeners.add(listener);
@@ -140,15 +211,16 @@ export const createGameRenderer: CreateGameRenderer = (container, options) => {
       renderer.toneMappingExposure = RENDER_CONVENTIONS.toneMappingExposure * stage.exposure;
       renderer.shadowMap.enabled = true;
       renderer.shadowMap.type = PCFShadowMap;
-      syncShadowMapSize(stage.root, quality);
+      syncShadowMapSize(stage.root, quality, mobile);
     },
     render(scene: Scene, camera: Camera) {
       if (disposed) return;
       sceneForShadows = scene;
+      if (guard.lost) return;
       renderer.render(scene, camera);
     },
     clear() {
-      if (disposed) return;
+      if (disposed || guard.lost) return;
       renderer.setClearColor(CLEAR, 1);
       renderer.clear();
     },
@@ -156,6 +228,8 @@ export const createGameRenderer: CreateGameRenderer = (container, options) => {
       if (disposed) return;
       disposed = true;
       observer?.disconnect();
+      guard.dispose();
+      contextListeners.clear();
       listeners.clear();
       sceneForShadows = null;
       canvas.remove();

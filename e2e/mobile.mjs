@@ -1,0 +1,1650 @@
+#!/usr/bin/env node
+/**
+ * 行動裝置端對端驗收（Playwright + Chromium WebGL，對 `vite preview` 的生產建置執行）。
+ *
+ * 以 CDP Input.dispatchTouchEvent 送出真實多點觸控事件（瀏覽器自行產生 pointerdown/move/up/cancel，
+ * 每指獨立 pointerId），涵蓋：
+ *   - 手機橫向（iPhone 13 844×390、DPR 3、isMobile、hasTouch，模擬瀏海安全區）：行動低畫質與 DPR 預算、
+ *     標題 → 模式 → 選角（3D 展示台實際可見、切角、試演）→ 場地 → BO3；360° 搖桿位移、9 鍵、
+ *     多指同時移動＋攻擊、pointercancel／暫停／blur 防卡鍵、精簡 HUD 與觸控區不重疊、防縮放、
+ *     暫停選單與系統設定觸控開關（自動／開啟／關閉）。
+ *   - 手機直向（390×844）：橫屏引導、選單可略過不卡死、對戰中轉直向自動暫停並清空觸控、轉回橫向恢復操作。
+ *   - 平板（iPad 1180×820、Android 平板 1024×768）：選角 3D 展示台、觸控覆層與對戰構圖。
+ *
+ * 用法：
+ *   npm run build && npm run e2e:mobile               完整行動驗收（含手機橫向 BO3）
+ *   npm run e2e:mobile -- --quick                     快速（不打滿 BO3）
+ *   npm run e2e:mobile -- --only=landscape,portrait   只跑指定裝置（landscape / portrait / tablet / tablet-android）
+ *   npm run e2e:mobile -- --headed | --swiftshader | --no-csp | --no-proxy   同 e2e/acceptance.mjs
+ *   E2E_MOBILE_PORT=4320                              預覽埠
+ *
+ * 產物：e2e/artifacts/mobile/report.json 與各階段截圖。
+ * 結束碼：0 = 全部檢核通過；1 = 有檢核失敗或 Console 致命錯誤／未捕獲例外／404／429／外部請求。
+ */
+
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const ARGV = process.argv.slice(2);
+const ARGS = new Set(ARGV);
+const QUICK = ARGS.has('--quick');
+const HEADED = ARGS.has('--headed');
+const ONLY = (ARGV.find((a) => a.startsWith('--only=')) ?? '').slice('--only='.length).split(',').filter(Boolean);
+const GPU_MODE = ARGS.has('--swiftshader') ? 'swiftshader' : (process.env.E2E_GPU ?? 'auto');
+const PORT = Number(process.env.E2E_MOBILE_PORT ?? 4320);
+const ORIGIN = `http://127.0.0.1:${PORT}`;
+const ART = path.join(ROOT, 'e2e', 'artifacts', 'mobile');
+
+// 與 e2e/acceptance.mjs 相同：Harness Relay 網頁預覽代理的 CSP（無 wasm-unsafe-eval、禁止 worker）與併發 429 模擬。
+const PREVIEW_CSP =
+  "sandbox allow-scripts allow-forms allow-same-origin; default-src 'none'; script-src 'self' 'unsafe-inline'; " +
+  "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; " +
+  "connect-src 'self'; form-action 'self'; base-uri 'self'; worker-src 'none'";
+const APPLY_CSP = !ARGS.has('--no-csp');
+const EMULATE_PROXY = !ARGS.has('--no-proxy');
+const PROXY_MAX_INFLIGHT = 12;
+const PROXY_ASSET_LATENCY_MS = Number(process.env.E2E_ASSET_LATENCY_MS ?? 120);
+const proxyStats = { requests: 0, peakInflight: 0, rejected429: 0 };
+
+const IPHONE_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
+const IPAD_UA =
+  'Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
+const ANDROID_TABLET_UA =
+  'Mozilla/5.0 (Linux; Android 14; SM-X710) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+const DEVICES = {
+  landscape: {
+    label: 'iPhone 13 橫向',
+    viewport: { width: 844, height: 390 },
+    deviceScaleFactor: 3,
+    userAgent: IPHONE_UA,
+    // iPhone 13 橫向：左右瀏海 47px、底部 Home 指示條 21px
+    safeArea: { top: 0, left: 47, bottom: 21, right: 47 },
+  },
+  portrait: {
+    label: 'iPhone 13 直向',
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 3,
+    userAgent: IPHONE_UA,
+    safeArea: { top: 47, left: 0, bottom: 34, right: 0 },
+  },
+  tablet: {
+    label: 'iPad Air 橫向 1180×820',
+    viewport: { width: 1180, height: 820 },
+    deviceScaleFactor: 2,
+    userAgent: IPAD_UA,
+    safeArea: { top: 24, left: 0, bottom: 20, right: 0 },
+  },
+  'tablet-android': {
+    label: 'Android 平板 1024×768',
+    viewport: { width: 1024, height: 768 },
+    deviceScaleFactor: 2,
+    userAgent: ANDROID_TABLET_UA,
+    safeArea: null,
+  },
+};
+
+const FIGHTERS = { chef: '中華主廚', firefighter: '消防員', surgeon: '外科醫師', worker: '建築工人' };
+const STAGES = {
+  kitchen: '商用開放式廚房',
+  warehouse: '火場倉庫／消防演練場',
+  operating_room: '現代急診／手術室',
+  construction_site: '高空鋼構工地',
+};
+const TOUCH_BUTTONS = ['light', 'heavy', 'guard', 'jump', 'dash', 'skill_1', 'skill_2', 'skill_3', 'ultimate'];
+/** 行動 low 畫質的 DPR 上限與陰影貼圖（src/render/renderer.ts MOBILE_PROFILES.low）。 */
+const MOBILE_LOW_BUDGET = { maxPixelRatio: 1.25, shadowMapSize: 512 };
+
+// ---------------------------------------------------------------------------
+// 檢核紀錄
+// ---------------------------------------------------------------------------
+
+const checks = [];
+const perf = {};
+const timeline = [];
+const t0 = Date.now();
+let currentDevice = '';
+
+function log(message) {
+  const line = `[mobile +${((Date.now() - t0) / 1000).toFixed(1)}s] ${message}`;
+  timeline.push(line);
+  console.log(line);
+}
+
+function check(name, ok, detail = '') {
+  const text = typeof detail === 'string' ? detail : JSON.stringify(detail);
+  const full = currentDevice ? `[${currentDevice}] ${name}` : name;
+  checks.push({ name: full, ok: !!ok, detail: text });
+  console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${full}${text ? `  — ${text}` : ''}`);
+  return !!ok;
+}
+
+// ---------------------------------------------------------------------------
+// 預覽伺服器與瀏覽器
+// ---------------------------------------------------------------------------
+
+async function startPreview() {
+  if (!existsSync(path.join(ROOT, 'dist', 'index.html'))) throw new Error('找不到 dist/index.html：請先執行 npm run build');
+  const vite = path.join(ROOT, 'node_modules', 'vite', 'bin', 'vite.js');
+  const child = spawn(process.execPath, [vite, 'preview', '--port', String(PORT), '--strictPort', '--host', '127.0.0.1'], {
+    cwd: ROOT,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  child.stdout.on('data', (d) => (output += d));
+  child.stderr.on('data', (d) => (output += d));
+  for (let i = 0; i < 100; i += 1) {
+    if (child.exitCode !== null) throw new Error(`vite preview 結束（${child.exitCode}）：${output}`);
+    try {
+      if ((await fetch(`${ORIGIN}/`)).ok) return child;
+    } catch {
+      /* 尚未就緒 */
+    }
+    await sleep(150);
+  }
+  child.kill();
+  throw new Error(`vite preview 啟動逾時：${output}`);
+}
+
+const GPU_ARGS = ['--use-angle=gl-egl', '--ignore-gpu-blocklist', '--enable-gpu-rasterization'];
+const COMMON_ARGS = ['--autoplay-policy=no-user-gesture-required', '--js-flags=--expose-gc'];
+
+async function probeRenderer(browser) {
+  const p = await browser.newPage();
+  try {
+    return await p.evaluate(() => {
+      const gl = document.createElement('canvas').getContext('webgl2');
+      if (!gl) return null;
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      return String(ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
+    });
+  } finally {
+    await p.close();
+  }
+}
+
+async function launchBrowser() {
+  if (GPU_MODE !== 'swiftshader') {
+    try {
+      const browser = await chromium.launch({ headless: !HEADED, args: [...GPU_ARGS, ...COMMON_ARGS] });
+      const renderer = await probeRenderer(browser);
+      if (renderer && !/swiftshader/i.test(renderer)) return { browser, renderer, gpu: true };
+      await browser.close();
+    } catch {
+      /* 退回軟體算繪 */
+    }
+  }
+  const browser = await chromium.launch({ headless: !HEADED, args: COMMON_ARGS });
+  return { browser, renderer: await probeRenderer(browser), gpu: false };
+}
+
+/** 注入頁面：幀時間紀錄與 pointer 事件統計（確認觸控事件真的走 pointerType=touch、每指獨立 pointerId）。 */
+function pageInstrumentation() {
+  const frames = [];
+  let last = 0;
+  const tick = (now) => {
+    if (last) frames.push(now - last);
+    last = now;
+    if (frames.length > 60000) frames.splice(0, 30000);
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+  window.__e2eFrames = {
+    take() {
+      const out = frames.slice();
+      frames.length = 0;
+      return out;
+    },
+  };
+  const pointer = { down: 0, cancel: 0, touchDown: 0, ids: new Set(), maxConcurrent: 0, active: new Set() };
+  window.addEventListener(
+    'pointerdown',
+    (e) => {
+      pointer.down += 1;
+      if (e.pointerType === 'touch') pointer.touchDown += 1;
+      pointer.ids.add(e.pointerId);
+      pointer.active.add(e.pointerId);
+      pointer.maxConcurrent = Math.max(pointer.maxConcurrent, pointer.active.size);
+    },
+    true,
+  );
+  const off = (e) => pointer.active.delete(e.pointerId);
+  window.addEventListener('pointerup', off, true);
+  window.addEventListener(
+    'pointercancel',
+    (e) => {
+      pointer.cancel += 1;
+      off(e);
+    },
+    true,
+  );
+  window.__e2ePointer = {
+    stats: () => ({ down: pointer.down, cancel: pointer.cancel, touchDown: pointer.touchDown, distinctIds: pointer.ids.size, maxConcurrent: pointer.maxConcurrent }),
+  };
+  document.addEventListener('securitypolicyviolation', (e) => {
+    console.error(`[CSP] ${e.violatedDirective} blocked ${e.blockedURI || '(inline/eval)'}`);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 單一裝置工作階段
+// ---------------------------------------------------------------------------
+
+const issues = { consoleErrors: [], consoleWarnings: [], pageErrors: [], requestFailed: [], badStatus: [], external: [] };
+
+async function openDevice(browser, id) {
+  const dev = DEVICES[id];
+  currentDevice = dev.label;
+  log(`=== 裝置：${dev.label}（${dev.viewport.width}×${dev.viewport.height}，DPR ${dev.deviceScaleFactor}）===`);
+  const context = await browser.newContext({
+    viewport: dev.viewport,
+    screen: dev.viewport,
+    deviceScaleFactor: dev.deviceScaleFactor,
+    isMobile: true,
+    hasTouch: true,
+    userAgent: dev.userAgent,
+    locale: 'zh-TW',
+  });
+  await context.addInitScript(pageInstrumentation);
+  if (APPLY_CSP || EMULATE_PROXY) {
+    let inflight = 0;
+    await context.route('**/*', async (route) => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (url.origin !== ORIGIN) return route.continue();
+      const isDocument = request.resourceType() === 'document';
+      if (EMULATE_PROXY) {
+        proxyStats.requests += 1;
+        if (inflight >= PROXY_MAX_INFLIGHT) {
+          proxyStats.rejected429 += 1;
+          return route.fulfill({ status: 429, body: '' });
+        }
+        inflight += 1;
+        proxyStats.peakInflight = Math.max(proxyStats.peakInflight, inflight);
+      }
+      try {
+        if (EMULATE_PROXY && url.pathname.includes('/assets/') && PROXY_ASSET_LATENCY_MS > 0) await sleep(PROXY_ASSET_LATENCY_MS);
+        const response = await route.fetch();
+        const headers = { ...response.headers() };
+        if (isDocument && APPLY_CSP) headers['content-security-policy'] = PREVIEW_CSP;
+        await route.fulfill({ response, headers });
+      } catch {
+        await route.abort().catch(() => {});
+      } finally {
+        if (EMULATE_PROXY) inflight -= 1;
+      }
+    });
+  }
+  const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
+  const tag = dev.label;
+  page.on('console', (m) => {
+    const entry = `[${tag}] ${m.type()}: ${m.text()}`;
+    if (m.type() === 'error') issues.consoleErrors.push(entry);
+    else if (m.type() === 'warning') issues.consoleWarnings.push(entry);
+  });
+  page.on('pageerror', (e) => issues.pageErrors.push(`[${tag}] ${String(e?.stack ?? e)}`));
+  page.on('requestfailed', (r) => issues.requestFailed.push(`[${tag}] ${r.url()} ${r.failure()?.errorText ?? ''}`));
+  page.on('response', (r) => {
+    if (r.status() >= 400) issues.badStatus.push(`[${tag}] ${r.status()} ${r.url()}`);
+  });
+  page.on('request', (r) => {
+    const url = new URL(r.url());
+    if (url.protocol === 'data:' || url.protocol === 'blob:') return;
+    if (url.origin !== ORIGIN) issues.external.push(`[${tag}] ${r.url()}`);
+  });
+
+  let safeAreaEmulated = false;
+  if (dev.safeArea) {
+    try {
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: dev.safeArea });
+      safeAreaEmulated = true;
+    } catch (error) {
+      log(`此 Chromium 不支援 Emulation.setSafeAreaInsetsOverride（${String(error?.message ?? error).split('\n')[0]}），改為檢查 CSS env() 宣告`);
+    }
+  }
+  return new Session(id, dev, context, page, cdp, safeAreaEmulated);
+}
+
+class Session {
+  constructor(id, dev, context, page, cdp, safeAreaEmulated) {
+    this.id = id;
+    this.dev = dev;
+    this.context = context;
+    this.page = page;
+    this.cdp = cdp;
+    this.safeAreaEmulated = safeAreaEmulated;
+    /** 進行中的觸控點：id → {x, y}（CDP touchPoints 必須每次帶上全部仍按著的點）。 */
+    this.points = new Map();
+  }
+
+  async close() {
+    await this.context.close().catch(() => {});
+  }
+
+  snap() {
+    return this.page.evaluate(() => (window.__ARENA__ ? window.__ARENA__.snapshot() : null));
+  }
+
+  async waitFor(predicate, label, timeout = 30000, interval = 80) {
+    const deadline = Date.now() + timeout;
+    let last = null;
+    while (Date.now() < deadline) {
+      last = await this.snap();
+      if (last && predicate(last)) return last;
+      await sleep(interval);
+    }
+    throw new Error(`等待逾時：${label}（最後狀態 ${JSON.stringify(last && { screen: last.screen, phase: last.phase, paused: last.paused, round: last.round })}）`);
+  }
+
+  waitScreen(screen, timeout = 30000) {
+    return this.waitFor((s) => s.screen === screen, `screen=${screen}`, timeout);
+  }
+
+  button(name, scope = null) {
+    return (scope ? this.page.locator(scope) : this.page).getByRole('button', { name, exact: true }).first();
+  }
+
+  /** 以真實觸控點擊（Playwright tap → touchstart/touchend，瀏覽器合成 pointer 與 click）。 */
+  async tapButton(name, scope = null) {
+    await this.button(name, scope).tap();
+  }
+
+  async tap(locator) {
+    await locator.first().tap();
+  }
+
+  async screenshot(name) {
+    await this.page.screenshot({ path: path.join(ART, `${this.id}-${name}.png`) });
+  }
+
+  // ---- CDP 多點觸控 ----
+
+  async #dispatch(type) {
+    const touchPoints = [...this.points.entries()].map(([id, p]) => ({ x: p.x, y: p.y, id, radiusX: 6, radiusY: 6, force: 1 }));
+    await this.cdp.send('Input.dispatchTouchEvent', { type, touchPoints });
+  }
+
+  async touchStart(id, x, y) {
+    this.points.set(id, { x, y });
+    await this.#dispatch('touchStart');
+  }
+
+  async touchMove(id, x, y) {
+    this.points.set(id, { x, y });
+    await this.#dispatch('touchMove');
+  }
+
+  /** CDP 的 touchEnd 只放開列出的觸控點（其餘仍按著），因此只帶這一指。 */
+  async touchEnd(id) {
+    const p = this.points.get(id);
+    if (!p) return;
+    this.points.delete(id);
+    await this.cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [{ x: p.x, y: p.y, id, radiusX: 6, radiusY: 6, force: 1 }] });
+  }
+
+  /** touchCancel：瀏覽器對全部進行中的指頭送 pointercancel（模擬系統手勢／來電中斷）。 */
+  async touchCancel() {
+    this.points.clear();
+    await this.cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+  }
+
+  async releaseAll() {
+    for (const id of [...this.points.keys()]) await this.touchEnd(id);
+  }
+
+  async rect(selector) {
+    return this.page.locator(selector).first().evaluate((node) => {
+      const r = node.getBoundingClientRect();
+      return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+    });
+  }
+
+  async center(selector) {
+    const r = await this.rect(selector);
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  }
+
+  async visible(selector) {
+    return this.page.locator(selector).first().isVisible().catch(() => false);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 共用量測
+// ---------------------------------------------------------------------------
+
+function intersectArea(a, b) {
+  const w = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+  const h = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+  return w > 0 && h > 0 ? w * h : 0;
+}
+
+function frameStats(frames) {
+  const valid = frames.filter((f) => f > 0 && f < 1000);
+  if (valid.length === 0) return { frames: 0 };
+  const sorted = valid.slice().sort((a, b) => a - b);
+  const mean = valid.reduce((a, b) => a + b, 0) / valid.length;
+  const pct = (p) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))];
+  return {
+    frames: valid.length,
+    avgFps: Math.round((1000 / mean) * 10) / 10,
+    avgMs: Math.round(mean * 100) / 100,
+    p95Ms: Math.round(pct(0.95) * 100) / 100,
+    over33ms: valid.filter((f) => f > 33.4).length,
+  };
+}
+
+/** 頁面不得有橫向／縱向捲動溢位，指定元素需完全落在視口內。 */
+async function checkNoOverflow(s, label, selectors) {
+  const result = await s.page.evaluate((sels) => {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const doc = document.documentElement;
+    const out = { vw, vh, scrollW: doc.scrollWidth, scrollH: doc.scrollHeight, outside: [], scrollable: [] };
+    for (const sel of sels) {
+      for (const node of document.querySelectorAll(sel)) {
+        const r = node.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) continue;
+        const style = getComputedStyle(node);
+        if (style.visibility === 'hidden' || style.display === 'none') continue;
+        if (r.left < -1 || r.top < -1 || r.right > vw + 1 || r.bottom > vh + 1) {
+          // 位於可觸控捲動的容器內（overflow auto/scroll 且確實可捲）視為可到達；否則就是被裁掉、手指碰不到
+          let scroller = null;
+          for (let a = node.parentElement; a; a = a.parentElement) {
+            const st = getComputedStyle(a);
+            const canY = /(auto|scroll)/.test(st.overflowY) && a.scrollHeight > a.clientHeight + 1;
+            const canX = /(auto|scroll)/.test(st.overflowX) && a.scrollWidth > a.clientWidth + 1;
+            if (canY || canX) {
+              const ar = a.getBoundingClientRect();
+              if (ar.top >= -1 && ar.bottom <= vh + 1 && ar.left >= -1 && ar.right <= vw + 1) scroller = a;
+              break;
+            }
+          }
+          if (scroller) out.scrollable.push(sel);
+          else out.outside.push(`${sel} ${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.right)},${Math.round(r.bottom)}`);
+        }
+      }
+    }
+    return out;
+  }, selectors);
+  check(`${label}：頁面無溢位，主要元素在視口內或位於可觸控捲動的容器內（無裁切）`, result.scrollW <= result.vw + 1 && result.scrollH <= result.vh + 1 && result.outside.length === 0, {
+    viewport: `${result.vw}×${result.vh}`,
+    scroll: `${result.scrollW}×${result.scrollH}`,
+    outside: result.outside.slice(0, 4),
+    inScroller: [...new Set(result.scrollable)],
+  });
+}
+
+/**
+ * 截取區域畫面並在頁面內解碼統計亮度標準差與「非背景」像素比例：
+ * 3D 展示台若被隱藏、裁掉或只剩清除色，標準差會接近 0。回傳 {std, mean, busy, data}。
+ */
+async function regionStats(s, rect) {
+  const clip = {
+    x: Math.max(0, Math.round(rect.left)),
+    y: Math.max(0, Math.round(rect.top)),
+    width: Math.max(1, Math.round(rect.width)),
+    height: Math.max(1, Math.round(rect.height)),
+  };
+  const png = await s.page.screenshot({ clip, scale: 'css' });
+  return s.page.evaluate(async (b64) => {
+    const img = new Image();
+    img.src = `data:image/png;base64,${b64}`;
+    await img.decode();
+    const w = 96;
+    const h = Math.max(1, Math.round((img.height / img.width) * 96));
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const g = c.getContext('2d');
+    g.drawImage(img, 0, 0, w, h);
+    const px = g.getImageData(0, 0, w, h).data;
+    const lum = [];
+    for (let i = 0; i < px.length; i += 4) lum.push(0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]);
+    const mean = lum.reduce((a, b) => a + b, 0) / lum.length;
+    const std = Math.sqrt(lum.reduce((a, b) => a + (b - mean) ** 2, 0) / lum.length);
+    // 清除色 #0b0d12 亮度約 13：與之差 > 18 視為有內容
+    const busy = lum.filter((v) => Math.abs(v - 13) > 18).length / lum.length;
+    return { std: Math.round(std * 10) / 10, mean: Math.round(mean * 10) / 10, busy: Math.round(busy * 1000) / 1000, lum: lum.map((v) => Math.round(v)) };
+  }, png.toString('base64'));
+}
+
+function lumDiff(a, b) {
+  const n = Math.min(a.lum.length, b.lum.length);
+  let sum = 0;
+  for (let i = 0; i < n; i += 1) sum += Math.abs(a.lum[i] - b.lum[i]);
+  return Math.round((sum / Math.max(1, n)) * 10) / 10;
+}
+
+// ---------------------------------------------------------------------------
+// 情境：標題、裝置預設、安全區、防縮放、系統設定觸控開關
+// ---------------------------------------------------------------------------
+
+async function scenarioBoot(s, { expectPortraitPrompt = false } = {}) {
+  await s.page.goto(`${ORIGIN}/`, { waitUntil: 'load' });
+  const snap = await s.waitScreen('title', 30000);
+  check('標題畫面載入（screen=title）', snap.screen === 'title');
+  check('裝置偵測為行動觸控（device.mobile && device.touch）', snap.device.mobile === true && snap.device.touch === true, snap.device);
+  check('觸控介面預設啟用（設定自動 → touch.active）', snap.touch.active === true && snap.touch.live === false, snap.touch);
+  check('行動裝置預設低負載畫質 quality=low', snap.quality === 'low', snap.quality);
+  const canvas = await s.page.evaluate(() => {
+    const c = document.querySelector('#stage-host canvas');
+    return c ? { w: c.width, h: c.height, cw: c.clientWidth, ch: c.clientHeight, dpr: window.devicePixelRatio } : null;
+  });
+  const pr = snap.render?.pixelRatio ?? 0;
+  check(
+    `行動 DPR 預算：pixelRatio ≤ ${MOBILE_LOW_BUDGET.maxPixelRatio}（裝置 DPR ${s.dev.deviceScaleFactor}）且畫布像素 = CSS × pixelRatio`,
+    pr > 0 && pr <= MOBILE_LOW_BUDGET.maxPixelRatio && canvas && Math.abs(canvas.w - Math.round(canvas.cw * pr)) <= 2,
+    { pixelRatio: pr, canvas },
+  );
+  check(`行動陰影貼圖預算 shadowMapSize = ${MOBILE_LOW_BUDGET.shadowMapSize}`, snap.render?.shadowMapSize === MOBILE_LOW_BUDGET.shadowMapSize, String(snap.render?.shadowMapSize));
+  perf[`${s.id}-budget`] = { quality: snap.quality, pixelRatio: pr, shadowMapSize: snap.render?.shadowMapSize, canvas };
+
+  // 防縮放與長按選取
+  const zoom = await s.page.evaluate(() => {
+    const meta = document.querySelector('meta[name="viewport"]')?.getAttribute('content') ?? '';
+    const html = getComputedStyle(document.documentElement);
+    const body = getComputedStyle(document.body);
+    const canvasEl = document.querySelector('#stage-host canvas');
+    return {
+      meta,
+      htmlTouchAction: html.touchAction,
+      bodyUserSelect: body.userSelect || body.webkitUserSelect,
+      overscroll: html.overscrollBehaviorY || html.overscrollBehavior,
+      canvasTouchAction: canvasEl ? getComputedStyle(canvasEl).touchAction : null,
+    };
+  });
+  check(
+    '防誤觸縮放：viewport-fit=cover、touch-action manipulation、user-select none、overscroll none',
+    /viewport-fit=cover/.test(zoom.meta) && zoom.htmlTouchAction === 'manipulation' && zoom.bodyUserSelect === 'none' && /none/.test(zoom.overscroll) && zoom.canvasTouchAction === 'none',
+    zoom,
+  );
+  if (expectPortraitPrompt) return snap;
+  // 標題空白處快速點兩下不得觸發雙擊縮放
+  const vp = s.dev.viewport;
+  await s.page.touchscreen.tap(Math.round(vp.width * 0.5), Math.round(vp.height * 0.08));
+  await sleep(60);
+  await s.page.touchscreen.tap(Math.round(vp.width * 0.5), Math.round(vp.height * 0.08));
+  await sleep(400);
+  const scale = await s.page.evaluate(() => window.visualViewport?.scale ?? 1);
+  check('雙擊空白處不縮放（visualViewport.scale = 1）', Math.abs(scale - 1) < 0.01, String(scale));
+
+  // 安全區
+  if (s.safeAreaEmulated) {
+    const inset = await s.page.evaluate(() => {
+      const probe = document.createElement('div');
+      probe.style.cssText = 'position:fixed;left:0;top:0;padding-left:env(safe-area-inset-left);padding-bottom:env(safe-area-inset-bottom)';
+      document.body.appendChild(probe);
+      const st = getComputedStyle(probe);
+      const out = { left: parseFloat(st.paddingLeft), bottom: parseFloat(st.paddingBottom) };
+      probe.remove();
+      return out;
+    });
+    check('安全區模擬生效（env(safe-area-inset-*) 有值）', inset.left === s.dev.safeArea.left && inset.bottom === s.dev.safeArea.bottom, inset);
+    if (s.dev.safeArea.left > 0) {
+      const actions = await s.rect('.ui-title-actions');
+      check('標題按鈕避開左側瀏海安全區', actions.left >= s.dev.safeArea.left - 1, `left ${Math.round(actions.left)} ≥ ${s.dev.safeArea.left}`);
+    }
+  } else {
+    const css = await s.page.evaluate(() =>
+      [...document.styleSheets].flatMap((sheet) => {
+        try {
+          return [...sheet.cssRules].map((r) => r.cssText);
+        } catch {
+          return [];
+        }
+      }).join('\n'),
+    );
+    check('樣式宣告 env(safe-area-inset-*) 安全區留白', /safe-area-inset-left/.test(css) && /safe-area-inset-bottom/.test(css));
+  }
+  await s.screenshot('01-title');
+  return snap;
+}
+
+const MODAL = '.ui-modal-backdrop:not(.is-hidden)';
+
+/** 系統設定「行動觸控介面」三態分段按鈕（與彈窗標題列的「關閉」鈕區分）。 */
+function touchOption(s, label) {
+  return s.page
+    .locator(`${MODAL} .ui-segmented`, { has: s.page.getByRole('button', { name: '自動', exact: true }) })
+    .getByRole('button', { name: label, exact: true })
+    .first();
+}
+
+async function closeModal(s) {
+  await s.page.locator(`${MODAL} button.ui-btn-ghost`, { hasText: '關閉' }).first().tap();
+  await sleep(150);
+}
+
+/** 系統設定觸控介面：自動／開啟／關閉三態皆可點選，且立即反映在 touch.active。 */
+async function scenarioTouchSetting(s, scope, { expectAuto }) {
+  check(`${scope}：系統設定彈窗開啟`, await s.visible(`${MODAL} .ui-settings-body`));
+  for (const [label, expected] of [['關閉', false], ['開啟', true], ['自動', expectAuto]]) {
+    await touchOption(s, label).tap();
+    const snap = await s.waitFor((x) => x.touch.active === expected, `touch.active=${expected}`, 3000).catch(() => null);
+    const active = await touchOption(s, label).evaluate((n) => n.classList.contains('is-active'));
+    check(`${scope}：系統設定觸控「${label}」→ touch.active=${expected}`, snap !== null && active, { touchActive: snap?.touch.active ?? null, buttonActive: active });
+  }
+  const stored = await s.page.evaluate(() => {
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const v = localStorage.getItem(localStorage.key(i)) ?? '';
+      if (v.includes('touchControls')) return v;
+    }
+    return '';
+  });
+  check(`${scope}：觸控設定寫入 localStorage`, /"touchControls":"auto"/.test(stored), stored.slice(0, 160));
+  await closeModal(s);
+  check(`${scope}：系統設定彈窗可觸控關閉`, !(await s.visible(MODAL)));
+}
+
+// ---------------------------------------------------------------------------
+// 情境：選角 3D 展示台
+// ---------------------------------------------------------------------------
+
+async function scenarioCharacterSelect(s, { inspectAll = true } = {}) {
+  await s.tap(s.page.locator('.ui-mode-card', { hasText: '單人對戰・基礎 AI' }));
+  await s.waitScreen('character_select');
+  check('選角：4 位職業卡', (await s.page.locator('.ui-roster-card').count()) === 4);
+  await sleep(1500);
+  const win = await s.rect('.ui-showroom-window');
+  const vp = s.dev.viewport;
+  const display = await s.page.locator('.ui-showroom-window').first().evaluate((n) => getComputedStyle(n).display);
+  check(
+    '3D 展示台 .ui-showroom-window 未隱藏且尺寸足夠（≥ 200×150）並在視口內',
+    display !== 'none' && win.width >= 200 && win.height >= 150 && win.left >= -1 && win.top >= -1 && win.right <= vp.width + 1 && win.bottom <= vp.height + 1,
+    { display, rect: [win.left, win.top, win.width, win.height].map(Math.round) },
+  );
+  // 不與資訊欄、選角卡重疊
+  const overlaps = await s.page.evaluate(() => {
+    const w = document.querySelector('.ui-showroom-window').getBoundingClientRect();
+    const out = [];
+    for (const sel of ['.ui-roster-card', '.ui-dossier', '.ui-select-actions button', '.ui-select-topbar']) {
+      for (const n of document.querySelectorAll(sel)) {
+        const r = n.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0 || getComputedStyle(n).visibility === 'hidden') continue;
+        const ix = Math.min(w.right, r.right) - Math.max(w.left, r.left);
+        const iy = Math.min(w.bottom, r.bottom) - Math.max(w.top, r.top);
+        if (ix > 2 && iy > 2) out.push(`${sel} ${Math.round(ix)}×${Math.round(iy)}`);
+      }
+    }
+    return out;
+  });
+  check('3D 展示台不與職業資訊欄／選角卡／按鈕重疊', overlaps.length === 0, overlaps.slice(0, 4).join(' | '));
+  await checkNoOverflow(s, '選角畫面', ['.ui-roster-card', '.ui-showroom-window', '.ui-select-actions button', '.ui-select-topbar']);
+
+  const snap = await s.snap();
+  check('展示台實際算繪（draw calls > 0、三角形 > 1000）', snap.render.calls > 0 && snap.render.triangles > 1000, snap.render);
+  const before = await regionStats(s, win);
+  check('展示台區域畫面有 3D 內容（亮度標準差 > 10、非背景像素 > 15%）', before.std > 10 && before.busy > 0.15, { std: before.std, mean: before.mean, busy: before.busy });
+  perf[`${s.id}-showroom`] = { rect: [win.left, win.top, win.width, win.height].map(Math.round), std: before.std, busy: before.busy };
+  await s.screenshot('02-select');
+
+  if (inspectAll) {
+    let prev = before;
+    for (const [id, name] of Object.entries(FIGHTERS)) {
+      if (id === 'chef') continue;
+      await s.tap(s.page.locator('.ui-roster-card', { hasText: name }));
+      await sleep(1200);
+      const selected = await s.page.locator('.ui-dossier-left .ui-dossier-name').first().innerText().catch(() => '');
+      const now = await regionStats(s, await s.rect('.ui-showroom-window'));
+      const diff = lumDiff(prev, now);
+      check(`觸控切換角色「${name}」：選取更新且展示台畫面改變`, selected.includes(name) && diff > 2 && now.std > 10, { diff, std: now.std });
+      prev = now;
+    }
+    await s.screenshot('03-select-worker');
+    // 試演招式
+    const rows = s.page.locator('.ui-select-move-row');
+    check('出招表 ≥ 8 招', (await rows.count()) >= 8, String(await rows.count()));
+    const a = await regionStats(s, await s.rect('.ui-showroom-window'));
+    await rows.nth(4).scrollIntoViewIfNeeded().catch(() => {});
+    await s.tap(rows.nth(4));
+    await sleep(500);
+    const previewing = await s.page.locator('.ui-select-move-row.is-previewing').count();
+    const b = await regionStats(s, await s.rect('.ui-showroom-window'));
+    check('觸控點擊招式於展示台試演（is-previewing 且畫面變化）', previewing >= 1 && lumDiff(a, b) > 1.5, { previewing, diff: lumDiff(a, b) });
+    await s.screenshot('04-select-preview');
+  }
+}
+
+/** 主要按鈕不需捲動即完整可見，且中心點未被其他元素遮住（真人手指點得到）。 */
+async function checkCtaReachable(s, label, name) {
+  const r = await s.page.evaluate((text) => {
+    const b = [...document.querySelectorAll('button')].find((n) => n.textContent.trim() === text && n.getClientRects().length > 0);
+    if (!b) return null;
+    const rc = b.getBoundingClientRect();
+    const hit = document.elementFromPoint(rc.left + rc.width / 2, rc.top + rc.height / 2);
+    return { rect: [rc.left, rc.top, rc.right, rc.bottom].map(Math.round), inView: rc.top >= 0 && rc.left >= 0 && rc.bottom <= innerHeight && rc.right <= innerWidth, hit: !!hit && b.contains(hit), h: Math.round(rc.height) };
+  }, name);
+  check(`${label}：「${name}」不需捲動即可見且可點（≥ 34px 高）`, !!r && r.inView && r.hit && r.h >= 34, r);
+}
+
+async function pickAndStart(s, p1, p2, stageId) {
+  await s.tap(s.page.locator('.ui-roster-card', { hasText: FIGHTERS[p1] }));
+  await checkCtaReachable(s, '選角', '鎖定職業・選擇對手 →');
+  await s.tapButton('鎖定職業・選擇對手 →');
+  await s.tap(s.page.locator('.ui-roster-card', { hasText: FIGHTERS[p2] }));
+  await s.tapButton('確認陣容・前往選場地 →');
+  await s.waitScreen('stage_select');
+  check('選場地：4 張場地卡', (await s.page.locator('.ui-stage-card').count()) === 4);
+  await checkNoOverflow(s, '選場地畫面', ['.ui-stage-card', '.ui-btn']);
+  await s.tap(s.page.locator('.ui-stage-card', { hasText: STAGES[stageId] }));
+  await checkCtaReachable(s, '選場地', '進入競技場開戰');
+  const hero = await s.page.locator('.ui-stage-detail-hero').first().evaluate((n) => ({ h: Math.round(n.getBoundingClientRect().height), sh: n.scrollHeight }));
+  check('選場地：詳情欄場地標題區未被壓扁裁切', hero.h + 1 >= hero.sh && hero.h >= 40, hero);
+  await s.screenshot('05-stage-select');
+  await s.tapButton('進入競技場開戰');
+  const started = Date.now();
+  const snap = await s.waitScreen('battle', 90000);
+  check(`場地「${STAGES[stageId]}」載入進入對戰`, snap.stageId === stageId, `${Date.now() - started} ms`);
+  return snap;
+}
+
+// ---------------------------------------------------------------------------
+// 情境：對戰觸控
+// ---------------------------------------------------------------------------
+
+const STICK_ID = 1;
+const ACTIONABLE = /^(idle|move|guard)$/;
+
+async function waitActionable(s, timeout = 6000) {
+  return s
+    .waitFor((x) => x.phase === 'fighting' && !x.paused && ACTIONABLE.test(x.fighterDetail[0].action) && x.fighterDetail[0].y < 0.05, 'P1 可操作', timeout, 50)
+    .catch(() => null);
+}
+
+/** 檢查觸控覆層構圖：9 鍵、搖桿、HUD 互不重疊、皆在視口與安全區內、觸控目標 ≥ 44px。 */
+async function checkBattleLayout(s) {
+  const layout = await s.page.evaluate(() => {
+    const rect = (n) => {
+      const r = n.getBoundingClientRect();
+      return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+    };
+    const visible = (n) => {
+      if (n.closest('.is-hidden')) return false;
+      const st = getComputedStyle(n);
+      if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+      const r = n.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const overlay = document.querySelector('.ui-touch-overlay');
+    const buttons = [...document.querySelectorAll('.ui-touch-btn')].map((n) => ({ id: n.dataset.touchButton, label: n.textContent.trim(), rect: rect(n), visible: visible(n) }));
+    const zone = document.querySelector('.ui-touch-stick-zone');
+    const base = document.querySelector('.ui-touch-stick-base');
+    const hudSelectors = [
+      '.hud-top-bar .hud-hp-track',
+      '.hud-fighter-name',
+      '.hud-subbars',
+      '.hud-clock',
+      '.hud-pause-trigger',
+      '.hud-meter-track',
+      '.hud-meter-head',
+      '.hud-input-pill',
+      '.hud-win-pips',
+      '.hud-status-row',
+    ];
+    const hud = [];
+    for (const sel of hudSelectors) for (const n of document.querySelectorAll(sel)) if (visible(n)) hud.push({ sel, rect: rect(n) });
+    const pauseKey = document.querySelector('.hud-pause-key');
+    return {
+      overlayVisible: overlay ? visible(overlay) && !overlay.classList.contains('is-hidden') : false,
+      buttons,
+      zone: zone && visible(zone) ? rect(zone) : null,
+      base: base ? rect(base) : null,
+      hud,
+      pauseKeyVisible: pauseKey ? visible(pauseKey) : false,
+      pause: document.querySelector('.hud-pause-trigger') ? rect(document.querySelector('.hud-pause-trigger')) : null,
+      vw: innerWidth,
+      vh: innerHeight,
+    };
+  });
+  check('對戰中顯示觸控覆層（搖桿＋9 鍵）', layout.overlayVisible && layout.zone !== null && layout.buttons.filter((b) => b.visible).length === 9, `${layout.buttons.filter((b) => b.visible).length} 鍵`);
+  check('9 個戰鬥鍵順序與標籤（輕攻／重攻／防禦／跳躍／衝刺／技能一～三／必殺）', TOUCH_BUTTONS.every((id) => layout.buttons.some((b) => b.id === id)), layout.buttons.map((b) => `${b.id}:${b.label}`).join(' '));
+  const small = layout.buttons.filter((b) => b.rect.width < 44 || b.rect.height < 44).map((b) => b.id);
+  check('觸控按鍵 ≥ 44×44 px', small.length === 0, small.join(',') || layout.buttons.map((b) => `${Math.round(b.rect.width)}×${Math.round(b.rect.height)}`)[0]);
+  const pairs = [];
+  for (let i = 0; i < layout.buttons.length; i += 1)
+    for (let j = i + 1; j < layout.buttons.length; j += 1)
+      if (intersectArea(layout.buttons[i].rect, layout.buttons[j].rect) > 0) pairs.push(`${layout.buttons[i].id}/${layout.buttons[j].id}`);
+  if (layout.zone) for (const b of layout.buttons) if (intersectArea(b.rect, layout.zone) > 0) pairs.push(`stick/${b.id}`);
+  check('9 鍵彼此及與搖桿區互不重疊', pairs.length === 0, pairs.join(','));
+  const sa = s.safeAreaEmulated && s.dev.safeArea ? s.dev.safeArea : { left: 0, right: 0, top: 0, bottom: 0 };
+  const outside = [];
+  for (const b of layout.buttons) {
+    const r = b.rect;
+    if (r.left < sa.left - 0.5 || r.right > layout.vw - sa.right + 0.5 || r.bottom > layout.vh - sa.bottom + 0.5 || r.top < sa.top - 0.5) outside.push(b.id);
+  }
+  if (layout.zone) {
+    const r = layout.zone;
+    if (r.left < sa.left - 0.5 || r.bottom > layout.vh - sa.bottom + 0.5) outside.push('stick');
+  }
+  check(`觸控區完整落在視口與安全區內（左 ${sa.left}／右 ${sa.right}／下 ${sa.bottom}）`, outside.length === 0, outside.join(','));
+  const hudHits = [];
+  const touchRects = [...layout.buttons.map((b) => ({ id: b.id, rect: b.rect })), ...(layout.zone ? [{ id: 'stick-zone', rect: layout.zone }] : [])];
+  for (const h of layout.hud) for (const t of touchRects) if (intersectArea(h.rect, t.rect) > 4) hudHits.push(`${h.sel}×${t.id}`);
+  check('精簡 HUD（血條／防禦／機制／計時／氣條／暫停鈕）與搖桿及 9 鍵無重疊', hudHits.length === 0, hudHits.slice(0, 5).join(' | ') || `${layout.hud.length} 個 HUD 元件`);
+  const hudOutside = layout.hud.filter((h) => h.rect.left < -1 || h.rect.right > layout.vw + 1 || h.rect.top < -1 || h.rect.bottom > layout.vh + 1).map((h) => h.sel);
+  check('HUD 元件完整落在視口內', hudOutside.length === 0, hudOutside.join(','));
+  check('觸控暫停鈕 ≥ 44px 高且隱藏 Esc 字樣', layout.pause && layout.pause.height >= 44 && !layout.pauseKeyVisible, layout.pause && `${Math.round(layout.pause.width)}×${Math.round(layout.pause.height)}，Esc 顯示=${layout.pauseKeyVisible}`);
+  perf[`${s.id}-layout`] = {
+    stickZone: layout.zone && [layout.zone.left, layout.zone.top, layout.zone.width, layout.zone.height].map(Math.round),
+    button: layout.buttons[0] && [Math.round(layout.buttons[0].rect.width), Math.round(layout.buttons[0].rect.height)],
+    pause: layout.pause && [Math.round(layout.pause.width), Math.round(layout.pause.height)],
+  };
+  return layout;
+}
+
+/** 以搖桿推往 (ux, uy)（單位向量，螢幕座標 y 向下）holdMs，回傳 P1 位移向量與搖桿讀值。 */
+async function pushStick(s, ux, uy, holdMs = 900) {
+  const zone = await s.rect('.ui-touch-stick-zone');
+  const cx = zone.left + zone.width / 2;
+  const cy = zone.top + zone.height / 2;
+  const startSnap = await s.snap();
+  const start = startSnap.fighterDetail[0];
+  const foe = startSnap.fighterDetail[1];
+  const t0Push = Date.now();
+  let early = null;
+  await s.touchStart(STICK_ID, cx, cy);
+  // 分段拖曳到 56px 外（超過死區，達半徑上限）
+  for (let k = 1; k <= 4; k += 1) {
+    await s.touchMove(STICK_ID, cx + ux * 14 * k, cy + uy * 14 * k);
+    await sleep(16);
+  }
+  await sleep(120);
+  const mid = await s.snap();
+  const deadline = Date.now() + holdMs;
+  // 期間只出現 idle／move 才算「純搖桿位移」（被 AI 打中擊退的位移不採計）
+  let clean = /^(idle|move)$/.test(mid.fighterDetail[0].action);
+  while (Date.now() < deadline) {
+    await s.touchMove(STICK_ID, cx + ux * 56 + (Math.random() - 0.5), cy + uy * 56 + (Math.random() - 0.5));
+    const x = await s.snap();
+    if (!/^(idle|move)$/.test(x.fighterDetail[0].action) || x.phase !== 'fighting') clean = false;
+    // 推滿後約 0.3 s 的初段位移：繞場弧線尚短，方向最接近輸入方向（整段可能繞行 60° 以上）
+    if (!early && Date.now() - t0Push >= 330) early = { dx: x.fighterDetail[0].x - start.x, dz: x.fighterDetail[0].z - start.z };
+    await sleep(60);
+  }
+  const end = (await s.snap()).fighterDetail[0];
+  await s.touchEnd(STICK_ID);
+  await sleep(80);
+  const after = await s.snap();
+  return {
+    dx: end.x - start.x,
+    dz: end.z - start.z,
+    dist: Math.hypot(end.x - start.x, end.z - start.z),
+    early: early ?? { dx: end.x - start.x, dz: end.z - start.z },
+    debug: { p1Start: [start.x, start.z], p1End: [end.x, end.z], foeStart: [foe.x, foe.z] }.p1Start && { p1: [start.x, start.z, end.x, end.z].map((n) => Math.round(n * 100) / 100), foe: [foe.x, foe.z].map((n) => Math.round(n * 100) / 100) },
+    stick: mid.touch.stick,
+    released: !after.touch.stick.active,
+    clean,
+  };
+}
+
+/**
+ * 一指按住搖桿不放、在死區外依序轉 8 個方向（螢幕 0°=右，逆時針每 45°），每段約 0.24 s。
+ * 鏡頭跟隨在短時間內轉動很小，相鄰兩段的行進方向應以同一旋向相差約 45°；接著不放開直接反推驗證相反方向。
+ * 被 AI 打中（出現 idle／move 以外的動作）就重試。
+ */
+async function stickSweep(s) {
+  const zone = await s.rect('.ui-touch-stick-zone');
+  const cx = zone.left + zone.width / 2;
+  const cy = zone.top + zone.height / 2;
+  const seg = async (angleDeg, ms) => {
+    const a = (angleDeg * Math.PI) / 180;
+    await s.touchMove(STICK_ID, cx + Math.cos(a) * 56, cy - Math.sin(a) * 56);
+    const from = (await s.snap()).fighterDetail[0];
+    let clean = true;
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      await sleep(50);
+      await s.touchMove(STICK_ID, cx + Math.cos(a) * 56 + (Math.random() - 0.5), cy - Math.sin(a) * 56);
+      const x = await s.snap();
+      if (!/^(idle|move)$/.test(x.fighterDetail[0].action) || x.phase !== 'fighting') clean = false;
+    }
+    const to = (await s.snap()).fighterDetail[0];
+    return { dx: to.x - from.x, dz: to.z - from.z, d: Math.hypot(to.x - from.x, to.z - from.z), clean };
+  };
+  const cos = (a, b) => (a.dx * b.dx + a.dz * b.dz) / Math.max(1e-6, a.d * b.d);
+  let best = null;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    await waitActionable(s);
+    await s.touchStart(STICK_ID, cx, cy);
+    const segs = [];
+    for (let i = 0; i < 8; i += 1) segs.push(await seg(i * 45, 240));
+    const lr = [await seg(0, 300), await seg(180, 300)];
+    const ud = [await seg(90, 300), await seg(270, 300)];
+    await s.touchEnd(STICK_ID);
+    const turns = [];
+    for (let i = 1; i < segs.length; i += 1) {
+      const a = segs[i - 1];
+      const b = segs[i];
+      const cross = a.dx * b.dz - a.dz * b.dx;
+      turns.push(Math.round((Math.sign(cross) * Math.acos(Math.max(-1, Math.min(1, cos(a, b)))) * 180) / Math.PI));
+    }
+    const clean = [...segs, ...lr, ...ud].every((x) => x.clean);
+    // 鏡頭會跟著繞行轉動（貼近對手時每秒可轉數十度），因此允許少數段落被鏡頭旋轉抵銷：
+    // 7 次轉向中至少 5 次與多數旋向一致且落在 15°–90°。
+    const dominant = Math.sign(turns.reduce((a, t) => a + Math.sign(t), 0)) || 1;
+    const goodTurns = turns.filter((t) => Math.sign(t) === dominant && Math.abs(t) >= 15 && Math.abs(t) <= 90).length;
+    const allMoved = segs.every((x) => x.d > 0.3);
+    const result = {
+      ok: clean && goodTurns >= 5 && allMoved,
+      goodTurns,
+      clean,
+      moved: segs.map((x) => Math.round(x.d * 100) / 100),
+      turns,
+      reverseLr: cos(lr[0], lr[1]),
+      reverseUd: cos(ud[0], ud[1]),
+    };
+    best = result;
+    if (clean) break;
+    await sleep(600);
+  }
+  return best;
+}
+
+async function scenarioStick(s) {
+  log('情境：360° 虛擬類比搖桿');
+  const dirs = { 右: [1, 0], 左: [-1, 0], 上: [0, -1], 下: [0, 1], 右上: [Math.SQRT1_2, -Math.SQRT1_2] };
+  const results = {};
+  for (const [name, [ux, uy]] of Object.entries(dirs)) {
+    let best = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      await waitActionable(s);
+      const r = await pushStick(s, ux, uy, 500);
+      if (!best || (r.clean && !best.clean) || (r.clean === best.clean && r.dist > best.dist)) best = r;
+      if (r.clean && r.dist > 0.6) break;
+    }
+    results[name] = best;
+    const axisOk = Math.abs(best.stick.x - ux) < 0.25 && Math.abs(best.stick.y + uy) < 0.25;
+    check(`搖桿推「${name}」：讀值方向正確且 P1 位移 > 0.6 m、放開後歸零`, best.stick.active && axisOk && best.dist > 0.6 && best.released, {
+      stick: [best.stick.x.toFixed(2), best.stick.y.toFixed(2)],
+      moved: best.dist.toFixed(2),
+    });
+  }
+  const sweep = await stickSweep(s);
+  check(
+    '搖桿不放開連續轉一圈（8 方向各 0.24 s）：每段皆位移，行進方向依序同向旋轉約 45°（≥ 5/7 段）',
+    sweep.ok,
+    { moved: sweep.moved, turnDeg: sweep.turns, goodTurns: sweep.goodTurns, clean: sweep.clean },
+  );
+  check('搖桿不放開直接反推（右→左、上→下）：行進方向相反', sweep.reverseLr < -0.5 && sweep.reverseUd < -0.5, `左右 cos ${sweep.reverseLr.toFixed(2)}、上下 cos ${sweep.reverseUd.toFixed(2)}`);
+  perf[`${s.id}-stickSweep`] = sweep;
+  perf[`${s.id}-stick`] = Object.fromEntries(
+    Object.entries(results).map(([k, v]) => [k, { stick: [v.stick.x, v.stick.y].map((n) => Math.round(n * 100) / 100), moved: Math.round(v.dist * 100) / 100, early: [v.early.dx, v.early.dz].map((n) => Math.round(n * 100) / 100), ...v.debug }]),
+  );
+}
+
+const BUTTON_ACTION = {
+  light: (d) => /^light_/.test(d.action),
+  heavy: (d) => /^heavy/.test(d.action),
+  guard: (d) => d.action === 'guard',
+  jump: (d) => d.action === 'jump' || d.y > 0.15,
+  dash: (d) => d.action === 'dash',
+  skill_1: (d) => d.action === 'skill_1',
+  skill_2: (d) => d.action === 'skill_2',
+  skill_3: (d) => d.action === 'skill_3',
+  ultimate: (d) => d.action === 'ultimate',
+};
+
+/** 按住按鍵 holdMs，期間取樣 held 與 P1 動作；回傳是否觸發對應動作。 */
+async function pressButton(s, id, fingerId, holdMs = 120) {
+  const c = await s.center(`.ui-touch-btn[data-touch-button="${id}"]`);
+  await s.touchStart(fingerId, c.x, c.y);
+  let held = false;
+  let fired = false;
+  let pressedClass = false;
+  const deadline = Date.now() + holdMs;
+  do {
+    const x = await s.snap();
+    if (x.touch.held.includes(id)) held = true;
+    if (BUTTON_ACTION[id](x.fighterDetail[0])) fired = true;
+    if (!pressedClass) pressedClass = await s.page.locator(`.ui-touch-btn[data-touch-button="${id}"]`).evaluate((n) => n.classList.contains('is-held'));
+  } while (Date.now() < deadline);
+  await s.touchEnd(fingerId);
+  for (let i = 0; i < 8 && !fired; i += 1) {
+    const x = await s.snap();
+    if (BUTTON_ACTION[id](x.fighterDetail[0])) fired = true;
+    await sleep(30);
+  }
+  const after = await s.snap();
+  return { held, fired, pressedClass, releasedClean: !after.touch.held.includes(id) };
+}
+
+async function scenarioButtons(s) {
+  log('情境：9 個戰鬥按鍵');
+  const results = {};
+  for (const id of TOUCH_BUTTONS) {
+    if (id === 'ultimate') continue;
+    let best = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      await waitActionable(s);
+      // 技能與跳躍需要冷卻／落地：每次間隔 0.6 s
+      const r = await pressButton(s, id, 2 + attempt, id === 'guard' ? 400 : 140);
+      best = r;
+      if (r.fired) break;
+      await sleep(600);
+    }
+    results[id] = best;
+    check(`觸控「${id}」鍵：按住登錄 held、按下回饋 is-held、觸發對應動作、放開清除`, best.held && best.pressedClass && best.fired && best.releasedClean, best);
+    await sleep(350);
+  }
+  // 必殺：氣條未滿時按下只登錄不發動；滿氣（BO3 中）再驗證發動
+  const meter = (await s.snap()).fighterDetail[0].meter;
+  const ult = await pressButton(s, 'ultimate', 8, 140);
+  check('觸控「ultimate」鍵：按住登錄 held 且放開清除（未滿氣不發動）', ult.held && ult.releasedClean && (meter >= 100 || !ult.fired), { ...ult, meter });
+  return results;
+}
+
+async function scenarioMultiTouch(s) {
+  log('情境：多指同時移動＋攻擊、中斷防卡鍵');
+  await waitActionable(s);
+  const zone = await s.rect('.ui-touch-stick-zone');
+  const cx = zone.left + zone.width / 2;
+  const cy = zone.top + zone.height / 2;
+  const light = await s.center('.ui-touch-btn[data-touch-button="light"]');
+  const heavy = await s.center('.ui-touch-btn[data-touch-button="heavy"]');
+  const startPos = (await s.snap()).fighterDetail[0];
+  const before = await s.page.evaluate(() => window.__e2ePointer.stats());
+  await s.touchStart(STICK_ID, cx, cy);
+  await s.touchMove(STICK_ID, cx + 30, cy - 30);
+  await s.touchMove(STICK_ID, cx + 50, cy - 40);
+  await s.touchStart(2, light.x, light.y);
+  await s.touchStart(3, heavy.x, heavy.y);
+  await sleep(150);
+  const during = await s.snap();
+  let attacked = false;
+  for (let i = 0; i < 10; i += 1) {
+    const x = await s.snap();
+    if (/^(light_|heavy)/.test(x.fighterDetail[0].action)) attacked = true;
+    await s.touchMove(STICK_ID, cx + 50 + (i % 2), cy - 40);
+    await sleep(60);
+  }
+  const ptr = await s.page.evaluate(() => window.__e2ePointer.stats());
+  check(
+    '三指同時：搖桿推動中且同時按住輕攻＋重攻（獨立 pointerId）',
+    during.touch.stick.active && during.touch.held.includes('light') && during.touch.held.includes('heavy') && ptr.maxConcurrent >= 3 && ptr.touchDown - before.touchDown >= 3,
+    { stick: during.touch.stick, held: during.touch.held, maxConcurrentPointers: ptr.maxConcurrent },
+  );
+  check('三指同時：P1 出招（輕攻或重攻）', attacked);
+  // 放開輕攻那隻指頭：只釋放該 pointer
+  await s.touchEnd(2);
+  await sleep(60);
+  const partial = await s.snap();
+  check('放開其中一指只釋放該鍵（重攻與搖桿仍按住）', !partial.touch.held.includes('light') && partial.touch.held.includes('heavy') && partial.touch.stick.active, partial.touch);
+  // 系統中斷（touchcancel → pointercancel）：全部清空
+  await s.touchStart(4, (await s.center('.ui-touch-btn[data-touch-button="guard"]')).x, (await s.center('.ui-touch-btn[data-touch-button="guard"]')).y);
+  await sleep(60);
+  const preCancel = await s.snap();
+  await s.touchCancel();
+  await sleep(120);
+  const afterCancel = await s.snap();
+  const ptrAfter = await s.page.evaluate(() => window.__e2ePointer.stats());
+  check(
+    'touchcancel（pointercancel）中斷後搖桿與所有按鍵立即放開不卡鍵',
+    preCancel.touch.held.includes('guard') && !afterCancel.touch.stick.active && afterCancel.touch.held.length === 0 && ptrAfter.cancel > ptr.cancel,
+    { before: preCancel.touch.held, after: afterCancel.touch, pointercancel: ptrAfter.cancel - ptr.cancel },
+  );
+  // move／guard 只可能由玩家輸入產生（AI 的攻擊只會造成受擊、倒地等動作）
+  await sleep(250);
+  const residual = new Set();
+  for (let i = 0; i < 12; i += 1) {
+    const a = (await s.snap()).fighterDetail[0].action;
+    if (a === 'move' || a === 'guard') residual.add(a);
+    await sleep(70);
+  }
+  check('中斷後 P1 不再出現移動或防禦動作（無殘留輸入）', residual.size === 0, [...residual].join(',') || 'idle／受擊以外無輸入動作');
+  void startPos;
+
+  // 視窗失焦（切 App）：clearAll
+  await waitActionable(s);
+  await s.touchStart(STICK_ID, cx, cy);
+  await s.touchMove(STICK_ID, cx + 50, cy);
+  const g = await s.center('.ui-touch-btn[data-touch-button="guard"]');
+  await s.touchStart(5, g.x, g.y);
+  await sleep(100);
+  const preBlur = await s.snap();
+  await s.page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  await sleep(80);
+  const afterBlur = await s.snap();
+  check('視窗 blur 時清空仍按住的搖桿與按鍵', preBlur.touch.stick.active && preBlur.touch.held.includes('guard') && !afterBlur.touch.stick.active && afterBlur.touch.held.length === 0, { before: preBlur.touch.held, after: afterBlur.touch.held });
+  await s.releaseAll();
+  await sleep(200);
+}
+
+async function scenarioPause(s) {
+  log('情境：觸控暫停選單（按住按鍵中暫停防卡鍵）');
+  await waitActionable(s);
+  const zone = await s.rect('.ui-touch-stick-zone');
+  const cx = zone.left + zone.width / 2;
+  const cy = zone.top + zone.height / 2;
+  await s.touchStart(STICK_ID, cx, cy);
+  await s.touchMove(STICK_ID, cx - 50, cy);
+  const g = await s.center('.ui-touch-btn[data-touch-button="guard"]');
+  await s.touchStart(6, g.x, g.y);
+  await sleep(100);
+  const pre = await s.snap();
+  // 第三指點暫停鈕
+  const p = await s.center('.hud-pause-trigger');
+  await s.touchStart(7, p.x, p.y);
+  await sleep(40);
+  await s.touchEnd(7);
+  const paused = await s.waitFor((x) => x.paused, 'paused', 3000).catch(() => null);
+  check('觸控暫停鈕：對戰暫停且暫停選單顯示', !!paused && (await s.visible('.ui-pause-overlay:not(.is-hidden)')));
+  check('暫停時觸控停用並清空仍按住的搖桿與防禦鍵', pre.touch.held.includes('guard') && pre.touch.stick.active && paused && !paused.touch.live && paused.touch.held.length === 0 && !paused.touch.stick.active, { before: pre.touch, after: paused?.touch });
+  check('暫停時隱藏觸控覆層', !(await s.visible('.ui-touch-overlay:not(.is-hidden)')));
+  await s.releaseAll();
+  const tickA = (await s.snap()).tick;
+  await sleep(500);
+  check('暫停期間模擬不前進', (await s.snap()).tick === tickA);
+  await checkNoOverflow(s, '暫停選單', ['.ui-pause-card', '.ui-pause-actions button']);
+  await s.screenshot('07-pause');
+  // 暫停內系統設定觸控三態
+  await s.tapButton('系統設定', '.ui-pause-overlay');
+  await scenarioTouchSetting(s, '暫停選單', { expectAuto: true });
+  // 暫停內出招表
+  await s.tapButton('操作教學與出招表', '.ui-pause-overlay');
+  check('暫停內開啟出招表彈窗', await s.visible('.ui-modal-backdrop:not(.is-hidden) .ui-modal-title'));
+  const touchTab = s.page.locator('.ui-modal-backdrop:not(.is-hidden)').getByRole('button', { name: '行動觸控操作', exact: true });
+  if (await touchTab.count()) {
+    await s.tap(touchTab);
+    const text = await s.page.locator('.ui-modal-backdrop:not(.is-hidden) .ui-modal-body').innerText();
+    check('教學「行動觸控操作」分頁列出搖桿與 9 鍵', /搖桿/.test(text) && /必殺/.test(text) && /技能/.test(text), `${text.length} 字`);
+  } else check('教學「行動觸控操作」分頁存在', false);
+  await closeModal(s);
+  await s.tapButton('繼續對戰', '.ui-pause-overlay');
+  const resumed = await s.waitFor((x) => !x.paused && x.touch.live, 'resume', 3000).catch(() => null);
+  check('觸控「繼續對戰」恢復且觸控重新接受輸入、無殘留按鍵', !!resumed && resumed.touch.held.length === 0 && !resumed.touch.stick.active, resumed?.touch);
+  check('恢復後觸控覆層重新顯示', await s.visible('.ui-touch-overlay:not(.is-hidden)'));
+}
+
+/** 觸控機器人：搖桿往前（偶爾斜向），第二指隨機點按鍵，滿氣放必殺。 */
+async function touchFight(s, { durationMs, stopWhen, onSample }) {
+  const zone = await s.rect('.ui-touch-stick-zone');
+  const cx = zone.left + zone.width / 2;
+  const cy = zone.top + zone.height / 2;
+  const centers = {};
+  for (const id of TOUCH_BUTTONS) centers[id] = await s.center(`.ui-touch-btn[data-touch-button="${id}"]`);
+  let stickOn = false;
+  let angle = -Math.PI / 2;
+  let tapCount = 0;
+  let ultimateFired = false;
+  let ultimateAttempts = 0;
+  const deadline = Date.now() + durationMs;
+  let x = await s.snap();
+  let lastSample = 0;
+  while (Date.now() < deadline) {
+    if (stopWhen && stopWhen(x)) break;
+    const live = x.touch.live;
+    if (!live) {
+      if (stickOn) {
+        await s.releaseAll();
+        stickOn = false;
+      }
+      await sleep(150);
+      x = await s.snap();
+      continue;
+    }
+    if (Math.random() < 0.15) angle = -Math.PI / 2 + (Math.random() - 0.5) * 1.6;
+    const px = cx + Math.cos(angle) * 54;
+    const py = cy + Math.sin(angle) * 54;
+    if (!stickOn) {
+      await s.touchStart(STICK_ID, cx, cy);
+      stickOn = true;
+    }
+    await s.touchMove(STICK_ID, px, py);
+    const meterFull = (x.fighterDetail?.[0]?.meter ?? 0) >= 100;
+    const r = Math.random();
+    const id = meterFull && r < 0.5 ? 'ultimate' : r < 0.35 ? 'light' : r < 0.5 ? 'heavy' : r < 0.6 ? 'skill_1' : r < 0.68 ? 'skill_2' : r < 0.75 ? 'skill_3' : r < 0.82 ? 'guard' : r < 0.86 ? 'dash' : r < 0.88 ? 'jump' : null;
+    if (id) {
+      // CDP 觸控點 id 有上限：第二指在 2–9 之間輪替（搖桿固定 1）
+      const finger = 2 + (tapCount++ % 8);
+      await s.touchStart(finger, centers[id].x, centers[id].y);
+      await sleep(55);
+      await s.touchEnd(finger);
+      if (id === 'ultimate') {
+        ultimateAttempts += 1;
+        for (let i = 0; i < 6 && !ultimateFired; i += 1) {
+          const y = await s.snap();
+          if (y.fighterDetail?.[0]?.action === 'ultimate') ultimateFired = true;
+          await sleep(40);
+        }
+      }
+    }
+    await sleep(30);
+    if (Date.now() - lastSample > 250) {
+      lastSample = Date.now();
+      x = await s.snap();
+      if (onSample) onSample(x);
+    }
+  }
+  await s.releaseAll();
+  return { last: await s.snap(), ultimateFired, ultimateAttempts };
+}
+
+async function scenarioBo3(s) {
+  log('情境：觸控打完 BO3');
+  const rounds = new Set();
+  let minTimeScale = 1;
+  let maxWins = [0, 0];
+  let ultReadySeen = false;
+  let lastTick = -1;
+  let lastTickAt = Date.now();
+  const result = await touchFight(s, {
+    durationMs: 7 * 60 * 1000,
+    stopWhen: (x) => x && (x.screen === 'result' || x.phase === 'match_end' || Date.now() - lastTickAt > 12000),
+    onSample: (x) => {
+      if (!x) return;
+      if (x.tick !== lastTick) {
+        lastTick = x.tick;
+        lastTickAt = Date.now();
+      }
+      if (x.round) rounds.add(x.round);
+      if (x.timeScale !== null) minTimeScale = Math.min(minTimeScale, x.timeScale);
+      if (x.roundWins) maxWins = [Math.max(maxWins[0], x.roundWins[0]), Math.max(maxWins[1], x.roundWins[1])];
+      if ((x.fighterDetail?.[0]?.meter ?? 0) >= 100) ultReadySeen = true;
+    },
+  });
+  if (ultReadySeen) {
+    // 滿氣時必殺鍵應發光
+    void 0;
+  }
+  let last = result.last;
+  const endDeadline = Date.now() + 25000;
+  while (Date.now() < endDeadline && last.screen !== 'result') {
+    if (last.timeScale !== null) minTimeScale = Math.min(minTimeScale, last.timeScale);
+    await sleep(80);
+    last = await s.snap();
+  }
+  check('觸控 BO3 跑完進入結算畫面', last.screen === 'result', [...rounds].join(','));
+  check('BO3 有回合切換（≥ 2 回合）且勝方 2 勝', rounds.size >= 2 && Math.max(...maxWins, ...(last.roundWins ?? [0, 0])) >= 2, { rounds: [...rounds], wins: maxWins });
+  check('KO 慢動作（timeScale < 1）', minTimeScale < 1, String(minTimeScale));
+  check('滿氣時觸控「必殺」鍵發動必殺技', !ultReadySeen || result.ultimateFired, { ultReadySeen, attempts: result.ultimateAttempts, fired: result.ultimateFired });
+  check('結算畫面隱藏觸控覆層', !(await s.visible('.ui-touch-overlay:not(.is-hidden)')) && !last.touch.live);
+  await checkNoOverflow(s, '結算畫面', ['.ui-btn']);
+  for (const b of ['再戰一場', '重新選角', '更換場地', '返回標題']) check(`結算按鈕「${b}」可見`, await s.button(b).isVisible());
+  await s.screenshot('08-result');
+  perf[`${s.id}-bo3`] = { rounds: [...rounds], wins: last.roundWins, ultimate: { ready: ultReadySeen, fired: result.ultimateFired } };
+  return last;
+}
+
+async function measureBattlePerf(s, key, ms) {
+  await s.page.evaluate(() => window.__e2eFrames.take());
+  const samples = [];
+  await touchFight(s, { durationMs: ms, onSample: (x) => x?.render && samples.push(x.render) });
+  const frames = frameStats(await s.page.evaluate(() => window.__e2eFrames.take()));
+  const last = samples.at(-1) ?? {};
+  perf[key] = {
+    ...frames,
+    drawCallsAvg: Math.round(samples.reduce((a, r) => a + r.calls, 0) / Math.max(1, samples.length)),
+    trianglesMax: Math.max(0, ...samples.map((r) => r.triangles)),
+    pixelRatio: last.pixelRatio,
+    shadowMapSize: last.shadowMapSize,
+    textures: last.textures,
+    geometries: last.geometries,
+  };
+  log(`效能 ${key}: ${JSON.stringify(perf[key])}`);
+  return perf[key];
+}
+
+// ---------------------------------------------------------------------------
+// 各裝置流程
+// ---------------------------------------------------------------------------
+
+async function runLandscape(browser) {
+  const s = await openDevice(browser, 'landscape');
+  try {
+    await scenarioBoot(s);
+    await s.tapButton('系統設定');
+    await scenarioTouchSetting(s, '標題', { expectAuto: true });
+    await s.tapButton('開始對戰');
+    await s.waitScreen('mode_select');
+    check('觸控「開始對戰」→ 模式選擇三張卡', (await s.page.locator('.ui-mode-card').count()) === 3);
+    await checkNoOverflow(s, '模式選擇', ['.ui-mode-card']);
+    await s.screenshot('01b-mode');
+    await scenarioCharacterSelect(s, { inspectAll: true });
+    await pickAndStart(s, 'chef', 'firefighter', 'kitchen');
+    await s.waitFor((x) => x.phase === 'fighting', 'fighting', 20000);
+    const snap = await s.snap();
+    check('對戰中觸控啟用（touch.active && touch.live）', snap.touch.active && snap.touch.live, snap.touch);
+    check('對戰中 DPR 仍符合行動預算', snap.render.pixelRatio <= MOBILE_LOW_BUDGET.maxPixelRatio && snap.render.shadowMapSize === MOBILE_LOW_BUDGET.shadowMapSize, snap.render);
+    await checkBattleLayout(s);
+    await s.screenshot('06-battle');
+    // 戰鬥覆層上雙指捏合不得縮放頁面
+    const z = await s.rect('.ui-touch-overlay .ui-touch-stick-zone');
+    await s.cdp.send('Input.synthesizePinchGesture', { x: Math.round(z.left + z.width / 2), y: Math.round(z.top + z.height / 2), scaleFactor: 2, gestureSourceType: 'touch' }).catch(() => {});
+    await sleep(300);
+    check('戰鬥中雙指捏合不縮放頁面（visualViewport.scale = 1）', Math.abs((await s.page.evaluate(() => window.visualViewport?.scale ?? 1)) - 1) < 0.01);
+    await s.releaseAll();
+    // 對 AI 的觸控冒煙（精準輸入驗證在後面的觸控實驗場：同機雙人、P2 不操作，排除 AI 干擾）
+    let movedPve = 0;
+    for (let i = 0; i < 4 && movedPve <= 0.6; i += 1) {
+      await waitActionable(s);
+      movedPve = Math.max(movedPve, (await pushStick(s, 1, 0, 600)).dist);
+    }
+    check('PvE 對戰：觸控搖桿可移動 P1', movedPve > 0.6, `${movedPve.toFixed(2)} m`);
+    await scenarioPause(s);
+    const p = await measureBattlePerf(s, 'landscape-kitchen', QUICK ? 5000 : 10000);
+    check('行動橫向對戰幀率 ≥ 30 FPS（低畫質）', p.avgFps >= 30, `${p.avgFps} FPS，p95 ${p.p95Ms} ms`);
+    await s.cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
+    const t = await measureBattlePerf(s, 'landscape-kitchen-cpu4x', QUICK ? 4000 : 8000);
+    await s.cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+    check('CPU 4× 降速（模擬中階手機）仍可運行 ≥ 20 FPS', t.avgFps >= 20, `${t.avgFps} FPS`);
+    if (!QUICK) {
+      // 從 0–0 重新開始以完整跑 BO3
+      await s.tap(s.page.locator('.hud-pause-trigger'));
+      await s.waitFor((x) => x.paused, 'paused');
+      await s.tapButton('再戰一場', '.ui-pause-overlay');
+      await s.waitFor((x) => x.screen === 'battle' && x.round === 1 && !x.paused && x.roundWins?.[0] === 0 && x.roundWins?.[1] === 0, 'rematch', 15000);
+      await scenarioBo3(s);
+      await s.tapButton('更換場地');
+      await s.waitScreen('stage_select');
+      await s.tap(s.page.locator('.ui-stage-card', { hasText: STAGES.construction_site }));
+      await s.tapButton('進入競技場開戰');
+      await s.waitScreen('battle', 90000);
+      await s.waitFor((x) => x.phase === 'fighting', 'fighting', 20000);
+      await checkBattleLayout(s);
+      await s.screenshot('09-battle-construction');
+      const p2 = await measureBattlePerf(s, 'landscape-construction', 6000);
+      check('行動橫向（高空鋼構工地）幀率 ≥ 30 FPS', p2.avgFps >= 30, `${p2.avgFps} FPS`);
+    }
+    // 設定觸控「關閉」→ 對戰中覆層隱藏；改回「自動」恢復
+    await s.tap(s.page.locator('.hud-pause-trigger'));
+    await s.waitFor((x) => x.paused, 'paused');
+    await s.tapButton('系統設定', '.ui-pause-overlay');
+    await touchOption(s, '關閉').tap();
+    await closeModal(s);
+    await s.tapButton('繼續對戰', '.ui-pause-overlay');
+    await s.waitFor((x) => !x.paused, 'resume');
+    await sleep(300);
+    const off = await s.snap();
+    check('觸控設定「關閉」：對戰中隱藏觸控覆層且不接受觸控', !(await s.visible('.ui-touch-overlay:not(.is-hidden)')) && !off.touch.active && !off.touch.live, off.touch);
+    await s.tap(s.page.locator('.hud-pause-trigger'));
+    await s.waitFor((x) => x.paused, 'paused');
+    await s.tapButton('系統設定', '.ui-pause-overlay');
+    await touchOption(s, '自動').tap();
+    await closeModal(s);
+    await s.tapButton('繼續對戰', '.ui-pause-overlay');
+    const on = await s.waitFor((x) => !x.paused && x.touch.live, 'touch live', 3000).catch(() => null);
+    check('觸控設定改回「自動」：對戰中觸控覆層恢復', !!on && (await s.visible('.ui-touch-overlay:not(.is-hidden)')));
+    // 返回標題資源釋放
+    await s.tap(s.page.locator('.hud-pause-trigger'));
+    await s.waitFor((x) => x.paused, 'paused');
+    await s.tapButton('返回標題', '.ui-pause-overlay');
+    await s.waitScreen('title');
+    await sleep(800);
+    const end = await s.snap();
+    check('返回標題：觸控停用、three.js geometries／textures 已釋放（≤ 5）', !end.touch.live && end.render.geometries <= 5 && end.render.textures <= 5, end.render);
+    await runTouchLab(s);
+  } finally {
+    await s.releaseAll().catch(() => {});
+    await s.close();
+  }
+}
+
+/**
+ * 觸控實驗場：同機雙人對戰、P2 不操作（站樁），排除 AI 攻擊造成的位移與硬直，
+ * 精準驗證 360° 搖桿、9 鍵、多指與中斷防卡鍵、滿氣必殺。
+ */
+async function runTouchLab(s) {
+  log('情境：觸控實驗場（同機雙人，P2 站樁）');
+  await s.tapButton('開始對戰');
+  await s.waitScreen('mode_select');
+  await s.tap(s.page.locator('.ui-mode-card', { hasText: '同機雙人對戰' }));
+  await s.waitScreen('character_select');
+  await s.tap(s.page.locator('.ui-roster-card', { hasText: FIGHTERS.chef }).getByRole('button', { name: 'P1', exact: true }));
+  await s.tap(s.page.locator('.ui-roster-card', { hasText: FIGHTERS.firefighter }).getByRole('button', { name: 'P2', exact: true }));
+  await checkCtaReachable(s, 'PvP 選角', '確認雙方並選場地 →');
+  await s.tapButton('確認雙方並選場地 →');
+  await s.waitScreen('stage_select');
+  await s.tap(s.page.locator('.ui-stage-card', { hasText: STAGES.operating_room }));
+  await s.tapButton('進入競技場開戰');
+  await s.waitScreen('battle', 90000);
+  const ready = await s.waitFor((x) => x.phase === 'fighting', 'fighting', 20000);
+  check('同機雙人：P1 觸控啟用（P2 為鍵盤／手把）', ready.mode === 'pvp' && ready.touch.active && ready.touch.live, ready.touch);
+  await checkBattleLayout(s);
+  await scenarioStick(s);
+  await scenarioButtons(s);
+  await scenarioMultiTouch(s);
+  // 重置回合計時，再累積氣條驗證必殺
+  await s.tap(s.page.locator('.hud-pause-trigger'));
+  await s.waitFor((x) => x.paused, 'paused');
+  await s.tapButton('再戰一場', '.ui-pause-overlay');
+  await s.waitFor((x) => x.round === 1 && !x.paused && x.phase === 'fighting', 'rematch fighting', 20000);
+  await scenarioUltimate(s);
+  await s.tap(s.page.locator('.hud-pause-trigger'));
+  await s.waitFor((x) => x.paused, 'paused');
+  await s.tapButton('返回標題', '.ui-pause-overlay');
+  await s.waitScreen('title');
+}
+
+/** 靠近站樁的 P2 連續輕攻／重攻累積氣條，滿氣時必殺鍵發光（is-ready），按下發動必殺技。 */
+async function scenarioUltimate(s) {
+  log('情境：觸控累積氣條與必殺技');
+  const deadline = Date.now() + 60000;
+  let dir = 1;
+  let taps = 0;
+  const centers = {
+    light: await s.center('.ui-touch-btn[data-touch-button="light"]'),
+    heavy: await s.center('.ui-touch-btn[data-touch-button="heavy"]'),
+  };
+  let x = await s.snap();
+  while (Date.now() < deadline && x.fighterDetail[0].meter < 100) {
+    const me = x.fighterDetail[0];
+    const foe = x.fighterDetail[1];
+    const dist = Math.hypot(me.x - foe.x, me.z - foe.z);
+    if (x.phase !== 'fighting') {
+      await sleep(200);
+    } else if (dist > 1.9) {
+      const r = await pushStick(s, dir, 0, 300);
+      const after = (await s.snap()).fighterDetail;
+      if (Math.hypot(after[0].x - after[1].x, after[0].z - after[1].z) >= dist - 0.1) dir = -dir;
+      void r;
+    } else {
+      const id = taps % 4 === 3 ? 'heavy' : 'light';
+      const finger = 2 + (taps++ % 6);
+      await s.touchStart(finger, centers[id].x, centers[id].y);
+      await sleep(50);
+      await s.touchEnd(finger);
+      await sleep(140);
+    }
+    x = await s.snap();
+  }
+  const meter = x.fighterDetail[0].meter;
+  await sleep(150);
+  const readyClass = await s.page.locator('.ui-touch-btn[data-touch-button="ultimate"]').evaluate((n) => n.classList.contains('is-ready'));
+  check('觸控攻擊累積氣條至 100%，必殺鍵發光（is-ready）', meter >= 100 && readyClass, { meter, readyClass, taps });
+  let fired = false;
+  for (let i = 0; i < 4 && !fired && meter >= 100; i += 1) {
+    await waitActionable(s);
+    fired = (await pressButton(s, 'ultimate', 8, 140)).fired;
+    if (!fired) await sleep(400);
+  }
+  check('滿氣按觸控「必殺」鍵發動必殺技（action=ultimate）', fired);
+  await s.screenshot('10-ultimate');
+}
+
+async function runPortrait(browser) {
+  const s = await openDevice(browser, 'portrait');
+  try {
+    await scenarioBoot(s, { expectPortraitPrompt: true });
+    const prompt = '.ui-portrait-overlay:not(.is-hidden)';
+    check('直向：顯示橫屏引導提示', await s.visible(prompt));
+    check('直向選單：提供「仍以直向繼續」按鈕', await s.button('仍以直向繼續').isVisible());
+    await checkNoOverflow(s, '直向橫屏引導', ['.ui-portrait-card']);
+    await s.screenshot('01-portrait-prompt');
+    await s.tapButton('仍以直向繼續');
+    await sleep(200);
+    check('直向：略過後引導關閉、標題可操作（不卡死）', !(await s.visible(prompt)) && (await s.button('開始對戰').isVisible()));
+    await s.tapButton('開始對戰');
+    await s.waitScreen('mode_select');
+    check('直向：觸控進入模式選擇', true);
+    await checkNoOverflow(s, '直向模式選擇', ['.ui-mode-card']);
+    await scenarioCharacterSelect(s, { inspectAll: false });
+    await s.screenshot('02-portrait-select');
+    await pickAndStart(s, 'surgeon', 'worker', 'operating_room');
+    const inBattle = await s.waitFor((x) => x.paused, '直向對戰自動暫停', 20000).catch(() => null);
+    check('直向進入對戰：自動暫停、觸控停用', !!inBattle && !inBattle.touch.live, inBattle && { paused: inBattle.paused, touch: inBattle.touch });
+    check('直向對戰：顯示不可略過的橫屏引導（無「仍以直向繼續」）', (await s.visible(`${prompt}.is-blocking`)) && !(await s.button('仍以直向繼續').isVisible()));
+    check('直向對戰：觸控覆層隱藏', !(await s.visible('.ui-touch-overlay:not(.is-hidden)')));
+    await s.screenshot('03-portrait-battle-blocked');
+    const tickA = (await s.snap()).tick;
+    await sleep(600);
+    check('直向引導期間模擬不前進', (await s.snap()).tick === tickA);
+
+    // 轉為橫向
+    await s.page.setViewportSize({ width: 844, height: 390 });
+    await sleep(500);
+    check('轉回橫向：橫屏引導自動消失', !(await s.visible(prompt)));
+    check('轉回橫向：暫停選單可見可操作', await s.visible('.ui-pause-overlay:not(.is-hidden)'));
+    await s.tapButton('繼續對戰', '.ui-pause-overlay');
+    const resumed = await s.waitFor((x) => !x.paused && x.touch.live && x.phase === 'fighting', 'resume landscape', 15000).catch(() => null);
+    check('轉回橫向後恢復對戰且觸控接受輸入', !!resumed);
+    await checkBattleLayout(s);
+    await s.screenshot('04-rotated-landscape');
+    let moved = 0;
+    for (let i = 0; i < 3 && moved <= 0.6; i += 1) {
+      await waitActionable(s);
+      moved = Math.max(moved, (await pushStick(s, 1, 0, 800)).dist);
+    }
+    check('轉回橫向後搖桿可移動 P1', moved > 0.6, `${moved.toFixed(2)} m`);
+
+    // 對戰中按住按鍵轉直向：自動暫停並清空
+    await waitActionable(s);
+    const zone = await s.rect('.ui-touch-stick-zone');
+    await s.touchStart(STICK_ID, zone.left + zone.width / 2, zone.top + zone.height / 2);
+    await s.touchMove(STICK_ID, zone.left + zone.width / 2 + 50, zone.top + zone.height / 2);
+    const g = await s.center('.ui-touch-btn[data-touch-button="guard"]');
+    await s.touchStart(2, g.x, g.y);
+    await sleep(100);
+    const pre = await s.snap();
+    await s.page.setViewportSize({ width: 390, height: 844 });
+    const rotated = await s.waitFor((x) => x.paused, 'portrait auto pause', 3000).catch(() => null);
+    check('對戰中轉直向：自動暫停、清空仍按住的搖桿與按鍵', pre.touch.held.includes('guard') && !!rotated && rotated.touch.held.length === 0 && !rotated.touch.stick.active && !rotated.touch.live, { before: pre.touch.held, after: rotated?.touch });
+    check('對戰中轉直向：顯示橫屏引導', await s.visible(`${prompt}.is-blocking`));
+    await s.touchCancel();
+    await s.page.setViewportSize({ width: 844, height: 390 });
+    await sleep(400);
+    await s.tapButton('繼續對戰', '.ui-pause-overlay');
+    const back = await s.waitFor((x) => !x.paused && x.touch.live, 'resume', 5000).catch(() => null);
+    check('再轉回橫向並繼續：無殘留按鍵', !!back && back.touch.held.length === 0 && !back.touch.stick.active, back?.touch);
+  } finally {
+    await s.releaseAll().catch(() => {});
+    await s.close();
+  }
+}
+
+async function runTablet(browser, id) {
+  const s = await openDevice(browser, id);
+  try {
+    await scenarioBoot(s);
+    await s.tapButton('開始對戰');
+    await s.waitScreen('mode_select');
+    await checkNoOverflow(s, '平板模式選擇', ['.ui-mode-card']);
+    await scenarioCharacterSelect(s, { inspectAll: id === 'tablet' });
+    await pickAndStart(s, 'worker', 'surgeon', id === 'tablet' ? 'construction_site' : 'warehouse');
+    await s.waitFor((x) => x.phase === 'fighting', 'fighting', 20000);
+    const snap = await s.snap();
+    check('平板對戰：觸控啟用', snap.touch.active && snap.touch.live, snap.touch);
+    await checkBattleLayout(s);
+    await s.screenshot('06-battle');
+    let moved = 0;
+    for (let i = 0; i < 3 && moved <= 0.6; i += 1) {
+      await waitActionable(s);
+      moved = Math.max(moved, (await pushStick(s, 0, -1, 800)).dist);
+    }
+    check('平板：搖桿可移動 P1', moved > 0.6, `${moved.toFixed(2)} m`);
+    let fired = false;
+    for (let i = 0; i < 5 && !fired; i += 1) {
+      await waitActionable(s);
+      fired = (await pressButton(s, 'light', 2 + i)).fired;
+      await sleep(300);
+    }
+    check('平板：輕攻鍵觸發輕攻擊', fired);
+    const p = await measureBattlePerf(s, `${id}-battle`, QUICK ? 4000 : 8000);
+    check('平板對戰幀率 ≥ 30 FPS', p.avgFps >= 30, `${p.avgFps} FPS`);
+    await s.tap(s.page.locator('.hud-pause-trigger'));
+    const paused = await s.waitFor((x) => x.paused, 'paused', 3000).catch(() => null);
+    check('平板：觸控暫停與暫停選單', !!paused && (await s.visible('.ui-pause-overlay:not(.is-hidden)')));
+    await checkNoOverflow(s, '平板暫停選單', ['.ui-pause-card']);
+    await s.tapButton('返回標題', '.ui-pause-overlay');
+    await s.waitScreen('title');
+  } finally {
+    await s.releaseAll().catch(() => {});
+    await s.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 主流程
+// ---------------------------------------------------------------------------
+
+async function main() {
+  mkdirSync(ART, { recursive: true });
+  const server = await startPreview();
+  const { browser, renderer, gpu } = await launchBrowser();
+  log(`WebGL renderer：${renderer}（${gpu ? 'GPU' : '軟體算繪'}）；預覽 CSP：${APPLY_CSP ? '套用' : '未套用'}；預覽代理併發上限：${EMULATE_PROXY ? `${PROXY_MAX_INFLIGHT}（素材延遲 ${PROXY_ASSET_LATENCY_MS} ms）` : '未模擬'}`);
+  const runs = {
+    landscape: () => runLandscape(browser),
+    portrait: () => runPortrait(browser),
+    tablet: () => runTablet(browser, 'tablet'),
+    'tablet-android': () => runTablet(browser, 'tablet-android'),
+  };
+  const selected = ONLY.length ? ONLY : Object.keys(runs);
+  const fatal = [];
+  try {
+    for (const id of selected) {
+      if (!runs[id]) {
+        fatal.push(`未知裝置 ${id}`);
+        continue;
+      }
+      try {
+        await runs[id]();
+      } catch (error) {
+        const msg = String(error?.stack ?? error);
+        console.error(msg);
+        fatal.push(`[${DEVICES[id].label}] ${msg.split('\n')[0]}`);
+      }
+    }
+  } finally {
+    currentDevice = '';
+    check('全程零 Console error', issues.consoleErrors.length === 0, issues.consoleErrors.slice(0, 5).join(' | '));
+    check('全程零未捕獲例外（pageerror）', issues.pageErrors.length === 0, issues.pageErrors.slice(0, 3).join(' | '));
+    check('全程零 404／HTTP ≥ 400', issues.badStatus.length === 0, issues.badStatus.slice(0, 5).join(' | '));
+    check('全程零失敗請求', issues.requestFailed.length === 0, issues.requestFailed.slice(0, 5).join(' | '));
+    check('全程零外部網路請求（僅同源）', issues.external.length === 0, issues.external.slice(0, 5).join(' | '));
+    if (EMULATE_PROXY) check(`同時進行中的請求不超過預覽代理上限（< ${PROXY_MAX_INFLIGHT}），零 429`, proxyStats.rejected429 === 0, proxyStats);
+    for (const f of fatal) check('情境腳本無中斷', false, f);
+    const failed = checks.filter((c) => !c.ok);
+    const report = {
+      when: new Date().toISOString(),
+      mode: QUICK ? 'quick' : 'full',
+      devices: selected.map((id) => ({ id, ...DEVICES[id] })),
+      webglRenderer: renderer,
+      gpu,
+      durationSeconds: Math.round((Date.now() - t0) / 1000),
+      summary: { total: checks.length, passed: checks.length - failed.length, failed: failed.length },
+      checks,
+      perf,
+      proxyStats,
+      issues: { ...issues, consoleWarnings: issues.consoleWarnings.slice(0, 50) },
+      timeline,
+    };
+    writeFileSync(path.join(ART, 'report.json'), JSON.stringify(report, null, 2));
+    console.log(`\n行動驗收結果：${report.summary.passed}/${report.summary.total} 通過（${report.durationSeconds}s）→ e2e/artifacts/mobile/report.json`);
+    if (failed.length) console.log(`失敗項目：\n${failed.map((c) => `  - ${c.name} ${c.detail}`).join('\n')}`);
+    await browser.close().catch(() => {});
+    server.kill();
+    process.exitCode = failed.length === 0 ? 0 : 1;
+  }
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

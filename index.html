@@ -2,7 +2,7 @@
 <html lang="zh-Hant">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="description" content="純前端 3D 寫實職業競技場格鬥網頁遊戲：中華主廚、消防員、外科醫師、建築工人" />
     <meta name="theme-color" content="#0b0d12" />
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%276%27 fill=%27%23f2672a%27/%3E%3C/svg%3E" />
@@ -11,16 +11,27 @@
       html,
       body {
         margin: 0;
+        width: 100%;
         height: 100%;
+        height: 100dvh;
         background: #0b0d12;
         color: #e8ecf2;
         font-family: 'Noto Sans TC', 'PingFang TC', 'Microsoft JhengHei', system-ui, sans-serif;
         overflow: hidden;
+        overscroll-behavior: none;
+        touch-action: manipulation;
+        -webkit-touch-callout: none;
+        -webkit-user-select: none;
+        user-select: none;
+        -webkit-tap-highlight-color: transparent;
       }
       #app,
       #stage-host {
         position: fixed;
         inset: 0;
+        width: 100%;
+        height: 100vh;
+        height: 100dvh;
       }
       #stage-host {
         z-index: 0;
@@ -34,6 +45,9 @@
       #ui-host {
         position: fixed;
         inset: 0;
+        width: 100%;
+        height: 100vh;
+        height: 100dvh;
         z-index: 10;
         pointer-events: none;
       }
@@ -41,7 +55,11 @@
         display: grid;
         place-items: center;
         height: 100%;
-        padding: 24px;
+        padding:
+          max(24px, env(safe-area-inset-top))
+          max(24px, env(safe-area-inset-right))
+          max(24px, env(safe-area-inset-bottom))
+          max(24px, env(safe-area-inset-left));
         box-sizing: border-box;
         text-align: center;
         line-height: 1.6;

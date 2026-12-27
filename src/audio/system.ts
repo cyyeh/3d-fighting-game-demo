@@ -6,6 +6,7 @@
 import type { AudioSettings, AudioSystem, CreateAudioSystem, UiSoundCue } from '../game/contracts';
 import type { CombatEvent, DeepReadonly, MatchState, StageId } from '../types/combat';
 import { cueForUi, cuesForCombatEvent, lowpassHzForTimeScale, voiceForCue, type CueId } from './cues';
+import { createAudioUnlocker } from './unlock';
 
 const MAX_VOICES = 8;
 
@@ -31,6 +32,7 @@ function createNoop(initial: AudioSettings): AudioSystem {
   };
   return {
     unlock() {},
+    state: 'unavailable',
     get settings() {
       return settings;
     },
@@ -89,6 +91,7 @@ function createLive(context: AudioContext, initial: AudioSettings): AudioSystem 
   let battleEnabled = true;
   let voices = 0;
   let disposed = false;
+  const unlocker = createAudioUnlocker(context);
 
   const applyMaster = (): void => {
     master.gain.value = settings.muted ? 0 : settings.masterVolume;
@@ -160,7 +163,12 @@ function createLive(context: AudioContext, initial: AudioSettings): AudioSystem 
   return {
     unlock() {
       if (disposed) return;
-      if (context.state === 'suspended') void context.resume();
+      // 'suspended' 與 iOS 'interrupted' 都要 resume，並在手勢內播極短靜音緩衝區。
+      unlocker.unlock();
+    },
+    get state() {
+      // iOS Safari 會回報標準型別以外的 'interrupted'。
+      return disposed ? 'closed' : String(context.state);
     },
     get settings() {
       return settings;
@@ -213,7 +221,11 @@ function createLive(context: AudioContext, initial: AudioSettings): AudioSystem 
       ambienceGain.disconnect();
       master.disconnect();
       lowpass.disconnect();
-      void context.close();
+      try {
+        void context.close().catch(() => undefined);
+      } catch {
+        // 已關閉時忽略。
+      }
     },
   };
 }

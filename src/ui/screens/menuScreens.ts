@@ -9,11 +9,12 @@ import { ARENA_GEOMETRY } from '../../types/stage';
 import type { FighterId, GameMode, StageId } from '../../types/combat';
 import { button, clearElement, el, setTextIfChanged } from '../dom';
 import { formatRoundEndReason } from '../format';
+import type { GuideTabId } from '../modals';
 
 export interface MenuScreenContext {
   emit(intent: UiIntent): void;
   openSettings(): void;
-  openGuide(tab?: 'controls' | 'moves' | 'rules', fighter?: FighterId): void;
+  openGuide(tab?: GuideTabId, fighter?: FighterId): void;
   getInputStatus(): InputStatus;
 }
 
@@ -104,10 +105,17 @@ export function renderTitleScreen(ctx: MenuScreenContext): InputAwareScreenHandl
     ],
   });
 
-  const formatTitleGp = (status: InputStatus): string =>
-    status.gamepads.length > 0
-      ? `已連線手把：${status.gamepads.length} 支`
+  const formatTitleGp = (status: InputStatus): string => {
+    const hasTouch = Boolean(status.players[0].touch);
+    if (status.gamepads.length > 0) {
+      return hasTouch
+        ? `觸控就緒・已連線手把 ${status.gamepads.length} 支`
+        : `已連線手把：${status.gamepads.length} 支`;
+    }
+    return hasTouch
+      ? '觸控介面就緒・支援橫向多點觸控'
       : '鍵盤就緒・可隨時接入手把';
+  };
 
   const gpPill = el('span', {
     className: 'ui-gp-pill',
@@ -117,7 +125,7 @@ export function renderTitleScreen(ctx: MenuScreenContext): InputAwareScreenHandl
   const footer = el('div', {
     className: 'ui-title-footer',
     children: [
-      el('span', { text: '三戰兩勝 BO3｜全 3D 鎖定競技場｜單鍵盤雙人分區 & Gamepad API' }),
+      el('span', { text: '三戰兩勝 BO3｜全 3D 鎖定競技場｜鍵盤・手把・行動觸控' }),
       gpPill,
     ],
   });
@@ -225,7 +233,7 @@ export function renderModeSelectScreen(ctx: MenuScreenContext): InputAwareScreen
         tag: 'SINGLE PLAYER · PvE',
         title: '單人對戰・基礎 AI',
         desc: '與穩定節奏的職業對手切磋，適合熟悉 360° 走位、連段節奏與各職業專屬機制。',
-        bullets: ['單人鍵盤（WASD + JKL / UIO）或手把', '自由選擇對手職業或隨機應戰', 'BO3 三戰兩勝制'],
+        bullets: ['支援單人鍵盤、遊戲手把與行動多點觸控', '自由選擇對手職業或隨機應戰', 'BO3 三戰兩勝制'],
         tone: 'pve-basic',
         onSelect: () => ctx.emit({ type: 'select_mode', mode: 'pve', aiDifficulty: 'basic' }),
       }),
@@ -243,7 +251,7 @@ export function renderModeSelectScreen(ctx: MenuScreenContext): InputAwareScreen
         desc: '雙人同螢幕熱血對決！單一動態鎖定鏡頭完整框住雙方，不做分割畫面。',
         bullets: [
           '支援單鍵盤左右分區（P1 左區 / P2 右區）',
-          '自動合併偵測瀏覽器 Gamepad 遊戲手把',
+          '自動合併偵測瀏覽器 Gamepad 遊戲手把（行動裝置亦可外接）',
           '選角畫面支援雙人即時同步選擇與鏡像變色',
         ],
         tone: 'pvp',
@@ -254,10 +262,14 @@ export function renderModeSelectScreen(ctx: MenuScreenContext): InputAwareScreen
 
   const formatDeviceText = (status: InputStatus): string =>
     `目前裝置：P1 ${status.players[0].label}｜P2 ${status.players[1].label}`;
-  const formatModeGpText = (status: InputStatus): string =>
-    status.gamepads.length > 0
-      ? `已連線手把 ${status.gamepads.length} 支（可於設定切換 P1/P2 優先順序）`
+  const formatModeGpText = (status: InputStatus): string => {
+    if (status.gamepads.length > 0) {
+      return `已連線手把 ${status.gamepads.length} 支（可於設定切換 P1/P2 優先順序）`;
+    }
+    return status.players[0].touch
+      ? '提示：支援橫向多點觸控，亦可外接手把或鍵盤'
       : '提示：插上手把並按任意鍵即可自動啟用';
+  };
 
   const deviceSpan = el('span', { text: formatDeviceText(inputStatus) });
   const gpSpan = el('span', { text: formatModeGpText(inputStatus) });

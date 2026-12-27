@@ -15,7 +15,10 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "e2e": "node e2e/acceptance.mjs",
-    "e2e:quick": "node e2e/acceptance.mjs --quick"
+    "e2e:quick": "node e2e/acceptance.mjs --quick",
+    "e2e:mobile": "node e2e/mobile.mjs",
+    "e2e:mobile:quick": "node e2e/mobile.mjs --quick",
+    "e2e:all": "node e2e/acceptance.mjs && node e2e/mobile.mjs"
   },
   "dependencies": {
     "three": "^0.188.0"

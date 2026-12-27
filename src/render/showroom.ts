@@ -23,6 +23,7 @@ import { MOVE_TIMINGS, loadCharacterRig, type CharacterRigInstanceExt } from '..
 import type {
   CreateShowroomView,
   FighterPreview,
+  NormalizedRect,
   ShowroomPose,
   ShowroomView,
 } from '../game/contracts';
@@ -40,8 +41,136 @@ export const SHOWROOM_CAMERA = {
   lookAt: { x: 0, y: 0.86, z: 0 },
 } as const;
 
+/**
+ * 取景要容納的角色外框（公尺）。高度含頭頂上方的帽子與舉起的道具；
+ * 半寬含出招時伸出的手腳與道具，雙人時為 ±0.7 的站位再加一個身位。
+ */
+export const SHOWROOM_SUBJECT = {
+  minY: -0.03,
+  maxY: 1.95,
+  soloHalfWidth: 0.95,
+  duoHalfWidth: 1.5,
+  /** 外框佔可見區的比例上限（四周留邊）。 */
+  fill: 0.92,
+  /** 鏡頭高於取景中心的量，沿用 SHOWROOM_CAMERA 的微俯角。 */
+  cameraRise: 0.16,
+  minFov: 8,
+  maxFov: 110,
+} as const;
+
+/** 小於此比例的矩形視為無效（版面尚未量到尺寸），退回全畫布取景。 */
+const MIN_VIEWPORT_SPAN = 0.04;
+
+export interface ShowroomViewOffset {
+  fullWidth: number;
+  fullHeight: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ShowroomFraming {
+  /** 垂直視野（度），對應整張畫布的高度。 */
+  fov: number;
+  position: { x: number; y: number; z: number };
+  lookAt: { x: number; y: number; z: number };
+  /**
+   * PerspectiveCamera.setViewOffset 的參數：把光軸從畫布中心平移到可見區中心（鏡頭不轉動，
+   * 角色沒有透視歪斜）。null = 不平移。fullWidth / fullHeight = 畫布寬高比。
+   */
+  viewOffset: ShowroomViewOffset | null;
+}
+
+export interface ShowroomFramingInput {
+  /** 畫布寬 / 高。 */
+  aspect: number;
+  /** true = 只有一位角色（置中）；false = 雙人左右分站。 */
+  solo: boolean;
+  /** 展示台可見區（畫布比例座標，原點左上）；null = 全畫布。 */
+  viewport: NormalizedRect | null;
+}
+
+function clamp01(value: number): number {
+  return Math.min(1, Math.max(0, value));
+}
+
+/** 夾進畫布範圍；無效或過小時回傳 null。 */
+export function normalizeShowroomViewport(rect: NormalizedRect | null | undefined): NormalizedRect | null {
+  if (!rect) return null;
+  const values = [rect.x, rect.y, rect.width, rect.height];
+  if (!values.every((value) => typeof value === 'number' && Number.isFinite(value))) return null;
+  const left = clamp01(rect.x);
+  const top = clamp01(rect.y);
+  const right = clamp01(rect.x + rect.width);
+  const bottom = clamp01(rect.y + rect.height);
+  const width = right - left;
+  const height = bottom - top;
+  if (width < MIN_VIEWPORT_SPAN || height < MIN_VIEWPORT_SPAN) return null;
+  return { x: left, y: top, width, height };
+}
+
+function fovFromTan(tanHalf: number): number {
+  const fov = (2 * Math.atan(tanHalf) * 180) / Math.PI;
+  return Math.min(SHOWROOM_SUBJECT.maxFov, Math.max(SHOWROOM_SUBJECT.minFov, fov));
+}
+
+/**
+ * 選角展示台取景。
+ * - viewport = null：沿用 SHOWROOM_CAMERA（桌機 16:9 構圖不變）；畫布太窄、角色會被左右裁切時才放大視野。
+ * - 有 viewport：光軸平移到可見區中心，視野放大或縮小到角色外框剛好完整落在可見區內
+ *   （單人看 soloHalfWidth、雙人看 duoHalfWidth，高度看 minY–maxY）。
+ */
+export function solveShowroomFraming(input: ShowroomFramingInput): ShowroomFraming {
+  const aspect = Number.isFinite(input.aspect) && input.aspect > 0 ? Math.max(input.aspect, 0.2) : 16 / 9;
+  const halfWidth = input.solo ? SHOWROOM_SUBJECT.soloHalfWidth : SHOWROOM_SUBJECT.duoHalfWidth;
+  const fill = SHOWROOM_SUBJECT.fill;
+  const viewport = normalizeShowroomViewport(input.viewport);
+
+  if (!viewport) {
+    const distance = Math.hypot(
+      SHOWROOM_CAMERA.position.z - SHOWROOM_CAMERA.lookAt.z,
+      SHOWROOM_CAMERA.position.y - SHOWROOM_CAMERA.lookAt.y,
+    );
+    const tanBase = Math.tan((SHOWROOM_CAMERA.fov * Math.PI) / 360);
+    const tanWidth = halfWidth / (distance * aspect * fill);
+    return {
+      fov: fovFromTan(Math.max(tanBase, tanWidth)),
+      position: { ...SHOWROOM_CAMERA.position },
+      lookAt: { ...SHOWROOM_CAMERA.lookAt },
+      viewOffset: null,
+    };
+  }
+
+  const centerY = (SHOWROOM_SUBJECT.minY + SHOWROOM_SUBJECT.maxY) * 0.5;
+  const halfHeight = (SHOWROOM_SUBJECT.maxY - SHOWROOM_SUBJECT.minY) * 0.5;
+  const position = { x: 0, y: centerY + SHOWROOM_SUBJECT.cameraRise, z: SHOWROOM_CAMERA.position.z };
+  const lookAt = { x: 0, y: centerY, z: 0 };
+  const distance = Math.hypot(position.z - lookAt.z, position.y - lookAt.y);
+  // 可見區佔畫布高度 viewport.height、寬度 viewport.width：換算成整張畫布的半視角正切。
+  const tanHeight = halfHeight / (distance * viewport.height * fill);
+  const tanWidth = halfWidth / (distance * viewport.width * aspect * fill);
+  const centerX = viewport.x + viewport.width * 0.5;
+  const centerYNorm = viewport.y + viewport.height * 0.5;
+  return {
+    fov: fovFromTan(Math.max(tanHeight, tanWidth)),
+    position,
+    lookAt,
+    viewOffset: {
+      fullWidth: aspect,
+      fullHeight: 1,
+      x: (0.5 - centerX) * aspect,
+      y: 0.5 - centerYNorm,
+      width: aspect,
+      height: 1,
+    },
+  };
+}
+
 const VICTORY_SECONDS = 2.2;
 const POSE_HOLD = 0.15;
+/** 單人↔雙人切換時視野的阻尼；版面或畫布尺寸改變時直接對齊。 */
+const FOV_LAMBDA = 10;
 
 export interface SlotTransform {
   x: number;
@@ -127,7 +256,7 @@ export const createShowroomView: CreateShowroomView = (options): ShowroomView =>
   const key = new DirectionalLight(0xfff1df, 3.2);
   key.position.set(2.4, 5.4, 3.4);
   key.castShadow = true;
-  const shadowSize = shadowMapSizeForQuality(options.quality);
+  const shadowSize = shadowMapSizeForQuality(options.quality, options.gameRenderer.mobile === true);
   key.shadow.mapSize.set(shadowSize, shadowSize);
   key.shadow.camera.near = 0.4;
   key.shadow.camera.far = 16;
@@ -166,6 +295,33 @@ export const createShowroomView: CreateShowroomView = (options): ShowroomView =>
   const slots: [SlotRuntime, SlotRuntime] = [emptySlot(), emptySlot()];
   let disposed = false;
   const quality: QualityTier = options.quality;
+  let viewport: NormalizedRect | null = null;
+  let framedLayout = '';
+  let framedFov: number = SHOWROOM_CAMERA.fov;
+
+  /** 依目前畫布比例、可見區與人數更新鏡頭。版面改變時直接對齊，只有人數改變時以阻尼過渡。 */
+  const frameCamera = (dt: number): void => {
+    const aspect = Math.max(options.gameRenderer.aspect, 0.2);
+    const solo = (slots[0].preview ? 1 : 0) + (slots[1].preview ? 1 : 0) < 2;
+    const framing = solveShowroomFraming({ aspect, solo, viewport });
+    const layoutKey = viewport
+      ? `${aspect}|${viewport.x}|${viewport.y}|${viewport.width}|${viewport.height}`
+      : `${aspect}|full`;
+    const snap = layoutKey !== framedLayout;
+    framedLayout = layoutKey;
+    if (snap || Math.abs(framing.fov - framedFov) < 0.02) framedFov = framing.fov;
+    else if (dt > 0) framedFov += (framing.fov - framedFov) * (1 - Math.exp(-FOV_LAMBDA * dt));
+    camera.fov = framedFov;
+    camera.position.set(framing.position.x, framing.position.y, framing.position.z);
+    camera.lookAt(framing.lookAt.x, framing.lookAt.y, framing.lookAt.z);
+    const offset = framing.viewOffset;
+    if (offset) {
+      camera.setViewOffset(offset.fullWidth, offset.fullHeight, offset.x, offset.y, offset.width, offset.height);
+    } else {
+      camera.aspect = aspect;
+      camera.clearViewOffset();
+    }
+  };
 
   const layout = (): void => {
     const count = (slots[0].preview ? 1 : 0) + (slots[1].preview ? 1 : 0);
@@ -283,17 +439,21 @@ export const createShowroomView: CreateShowroomView = (options): ShowroomView =>
       slot.elapsed = 0;
       slot.instance += 1;
     },
+    setViewport(rect) {
+      if (disposed) return;
+      viewport = normalizeShowroomViewport(rect);
+    },
     update(dt) {
       if (disposed) return;
       const step = Number.isFinite(dt) ? Math.min(Math.max(dt, 0), 0.1) : 0;
       layout();
       playSlot(slots[0], step);
       playSlot(slots[1], step);
+      frameCamera(step);
     },
     render() {
       if (disposed) return;
-      camera.aspect = Math.max(options.gameRenderer.aspect, 0.2);
-      camera.updateProjectionMatrix();
+      frameCamera(0);
       options.gameRenderer.renderer.toneMappingExposure = RENDER_CONVENTIONS.toneMappingExposure;
       options.gameRenderer.renderer.shadowMap.enabled = true;
       options.gameRenderer.renderer.shadowMap.type = PCFShadowMap;

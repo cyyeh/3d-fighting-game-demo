@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { ATTACK_ACTION_STATES, COMBAT_BASELINE, FIGHTER_IDS } from '../../src/types/combat';
-import { DEFAULT_GAMEPAD_LAYOUT, DEFAULT_KEYBOARD_LAYOUTS, STANDARD_GAMEPAD_BUTTON } from '../../src/types/input';
+import {
+  DEFAULT_GAMEPAD_LAYOUT,
+  DEFAULT_KEYBOARD_LAYOUTS,
+  INPUT_BUTTONS,
+  STANDARD_GAMEPAD_BUTTON,
+} from '../../src/types/input';
 import {
   buildControlBindingRows,
   buildFighterMoveRows,
@@ -10,7 +15,9 @@ import {
   formatKeyList,
   formatRoundEndReason,
   formatRoundTimer,
+  formatUltimateReadyLabel,
   getKeyHintForButton,
+  TOUCH_BUTTON_SHORT_LABELS,
 } from '../../src/ui/format';
 
 describe('ui/format', () => {
@@ -48,12 +55,49 @@ describe('ui/format', () => {
     expect(ultimateRow?.gamepad).toBe(formatGamepadButton(DEFAULT_GAMEPAD_LAYOUT.buttons.ultimate[0] ?? 11));
   });
 
-  it('produces keyboard and gamepad hints for combat buttons', () => {
+  it('produces keyboard, gamepad, and touch hints for combat buttons', () => {
     expect(getKeyHintForButton('ultimate', 'solo', false)).toBe(';');
     expect(getKeyHintForButton('ultimate', 'split_p1', false)).toBe('B');
     expect(getKeyHintForButton('ultimate', 'split_p2', false)).toBe(',');
     expect(getKeyHintForButton('ultimate', 'solo', true)).toBe('; · R3');
     expect(getKeyHintForButton('ultimate', null, true)).toBe('R3');
+    expect(getKeyHintForButton('ultimate', null, false, true)).toBe('觸控「必殺」');
+    expect(getKeyHintForButton('ultimate', 'solo', false, true)).toBe('觸控「必殺」 · ;');
+    expect(getKeyHintForButton('light', 'solo', true, true)).toContain('觸控「輕攻」');
+  });
+
+  it('provides concise non-empty touch short labels for every combat button and formats ultimate HUD hint', () => {
+    const labels = INPUT_BUTTONS.map((btn) => TOUCH_BUTTON_SHORT_LABELS[btn]);
+    expect(labels.every((label) => label.length > 0)).toBe(true);
+    expect(new Set(labels).size).toBe(INPUT_BUTTONS.length);
+
+    expect(
+      formatUltimateReadyLabel({ controller: 'ai', keyboardLayoutId: null, gamepadIndex: null }),
+    ).toBe('必殺就緒 MAX');
+    expect(
+      formatUltimateReadyLabel({
+        controller: 'human',
+        keyboardLayoutId: 'solo',
+        gamepadIndex: null,
+        touch: false,
+      }),
+    ).toBe('必殺就緒 · ;');
+    expect(
+      formatUltimateReadyLabel({
+        controller: 'human',
+        keyboardLayoutId: 'solo',
+        gamepadIndex: null,
+        touch: true,
+      }),
+    ).toBe('必殺就緒 · 必殺鍵');
+    expect(
+      formatUltimateReadyLabel({
+        controller: 'human',
+        keyboardLayoutId: 'solo',
+        gamepadIndex: 0,
+        touch: true,
+      }),
+    ).toBe('必殺就緒 · 必殺鍵 / R3');
   });
 
   it('formats round timer frames with ceil rounding and urgent threshold at 10s', () => {
@@ -75,7 +119,7 @@ describe('ui/format', () => {
     expect(formatRoundEndReason('timeout')).toContain('時間');
   });
 
-  it('builds 8 move rows with core frame data for all 4 fighters', () => {
+  it('builds 8 move rows with core frame data for all 4 fighters (including optional touch hint)', () => {
     for (const fighterId of FIGHTER_IDS) {
       const rows = buildFighterMoveRows(fighterId, 'solo', false);
       expect(rows.length).toBe(ATTACK_ACTION_STATES.length);
@@ -87,6 +131,8 @@ describe('ui/format', () => {
           expect(row.meterCost).toBe(COMBAT_BASELINE.ultimateMeterCost);
         }
       }
+      const touchRows = buildFighterMoveRows(fighterId, 'solo', false, true);
+      expect(touchRows.every((row) => row.keyHint.includes('觸控'))).toBe(true);
     }
   });
 });

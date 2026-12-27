@@ -130,6 +130,7 @@ export function reduceFlow(state: FlowState, event: FlowEvent): FlowState {
 
     case 'preview_fighters':
     case 'update_settings':
+    case 'showroom_viewport':
     case 'ui_sound':
       return state;
   }

@@ -3,7 +3,7 @@
  */
 
 export { startGameApp, RESULT_DELAY_SECONDS } from './app';
-export type { GameApp, GameAppHosts, GameDebugSnapshot } from './app';
+export type { GameApp, GameAppHosts, GameDebugSnapshot, GameDebugTouch } from './app';
 export { reduceFlow, screenModelFor, INITIAL_FLOW } from './flow';
 export type { FlowEvent, FlowState } from './flow';
 export { loadBattleSession } from './session';

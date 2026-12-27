@@ -4,28 +4,32 @@
  */
 
 import { createCombatSimulation, createMatchConfig } from '../core/index';
-import { createInputProvider } from '../input/index';
+import { createInputProvider, createTouchController } from '../input/index';
 import type { InputEnv } from '../input/index';
 import { createPveController } from '../ai/index';
 import { loadCharacterRig, preloadCharacterAssets, releaseCharacterCache } from '../assets/characters/index';
 import { createStageScene } from '../stages/index';
 import { createBattleView, createGameRenderer, createShowroomView } from '../render/index';
-import { shadowMapSizeForQuality } from '../render/renderer';
-import { createAudioSystem } from '../audio/index';
+import { WEBGL_UNAVAILABLE_MESSAGE, shadowMapSizeForQuality } from '../render/renderer';
+import { AUDIO_UNLOCK_EVENTS, createAudioSystem } from '../audio/index';
 import { createGameUi } from '../ui/index';
 import { FIGHTER_IDS, type DeepReadonly, type FighterId, type FighterState, type StageId } from '../types/combat';
+import { INPUT_BUTTONS, type InputButton } from '../types/input';
 import type {
   CreateAudioSystem,
   CreateBattleView,
   CreateGameRenderer,
   CreateGameUi,
   CreateShowroomView,
+  DeviceProfile,
   FighterPreview,
   GameRenderer,
   GameSettings,
+  NormalizedRect,
   ShowroomView,
   UiIntent,
 } from './contracts';
+import { detectDeviceProfile, isTouchLive, readDeviceProbe, resolveTouchActive, shouldAutoPause } from './device';
 import {
   INITIAL_FLOW,
   isBattleScreen,
@@ -42,12 +46,13 @@ import {
   describeInputStatus,
   listConnectedGamepads,
   planInputs,
+  planSources,
   type SlotInput,
   type SlotInputPlan,
 } from './input';
 import { clampFrameSeconds } from './loop';
 import { isAbortError, loadBattleSession, variantsFor, type BattleSession, type BattleSessionDeps } from './session';
-import { loadSettings, sanitizeSettings, saveSettings, type SettingsStorage } from './settings';
+import { defaultSettingsFor, loadSettings, sanitizeSettings, saveSettings, type SettingsStorage } from './settings';
 import { announcementsFor, buildMatchSummary, createMatchStats, recordStats } from './summary';
 
 // 編譯期確認各模組實作符合 contracts.ts。
@@ -85,6 +90,24 @@ export interface GameDebugSnapshot {
   fighterDetail: readonly [GameDebugFighter, GameDebugFighter] | null;
   /** 最近一次 renderer.render() 的 three.js 統計（renderer.info）。 */
   render: GameDebugRenderInfo | null;
+  /** 以下為行動版驗收用欄位。 */
+  quality: GameSettings['quality'];
+  device: DeviceProfile;
+  touch: GameDebugTouch;
+  /** WebGL context 遺失中。 */
+  contextLost: boolean;
+  /** AudioContext.state；沒有 Web Audio 時為 'unavailable'。 */
+  audioState: string;
+}
+
+export interface GameDebugTouch {
+  /** 觸控介面啟用（設定 on，或 auto 且為觸控裝置）。 */
+  active: boolean;
+  /** 控制器此刻接受輸入（對戰中、未暫停、非直向引導、WebGL 正常）。 */
+  live: boolean;
+  stick: { active: boolean; x: number; y: number };
+  /** 目前按住的戰鬥鍵。 */
+  held: InputButton[];
 }
 
 export interface GameDebugFighter {
@@ -157,7 +180,7 @@ function debugRenderInfo(gameRenderer: GameRenderer, quality: GameSettings['qual
     textures: info.memory.textures,
     programs: info.programs?.length ?? 0,
     pixelRatio: gameRenderer.renderer.getPixelRatio(),
-    shadowMapSize: shadowMapSizeForQuality(quality),
+    shadowMapSize: shadowMapSizeForQuality(quality, gameRenderer.mobile),
   };
 }
 
@@ -165,9 +188,20 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** 觸控裝置直向時顯示橫屏引導；沒有 matchMedia 的環境一律視為橫向。 */
+function portraitQuery(): MediaQueryList | null {
+  try {
+    return typeof window.matchMedia === 'function' ? window.matchMedia('(orientation: portrait)') : null;
+  } catch {
+    return null;
+  }
+}
+
 export function startGameApp(hosts: GameAppHosts): GameApp {
   const storage = safeStorage();
-  let settings: GameSettings = loadSettings(storage);
+  const device: DeviceProfile = detectDeviceProfile(readDeviceProbe());
+  const settingDefaults = defaultSettingsFor(device);
+  let settings: GameSettings = loadSettings(storage, settingDefaults);
   let flow: FlowState = INITIAL_FLOW;
   let gameRenderer: GameRenderer | null = null;
   let showroom: ShowroomView | null = null;
@@ -177,6 +211,7 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
   let matchEndSeconds = 0;
   let audioTimeScale = 1;
   let pendingPreview: readonly [FighterPreview | null, FighterPreview | null] | null = null;
+  let pendingViewport: NormalizedRect | null = null;
   let releasePreload: (() => void) | null = null;
   let preloadToken = 0;
   let padSignature = '';
@@ -186,15 +221,16 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
   let disposed = false;
 
   const inputConfig = defaultInputConfig();
-  const inputEnv: InputEnv = { target: window, getGamepads: readGamepads, document };
-  const createSlotInput = (plan: SlotInputPlan): SlotInput => {
-    const providers = [];
-    if (plan.keyboard) providers.push(createInputProvider({ kind: 'keyboard', layoutId: plan.keyboard }, inputConfig, inputEnv));
-    for (const gamepadIndex of plan.gamepads) {
-      providers.push(createInputProvider({ kind: 'gamepad', gamepadIndex }, inputConfig, inputEnv));
-    }
-    return combineProviders(providers);
-  };
+  // 觸控控制器全程一個：UI 覆層寫入、P1 的觸控 provider 讀取。先停用，由 syncTouch() 依畫面狀態開關。
+  const touch = createTouchController({
+    deadzone: inputConfig.touch?.deadzone,
+    enabled: false,
+    env: { target: window, document },
+  });
+  const inputEnv: InputEnv = { target: window, getGamepads: readGamepads, document, touch };
+  const createSlotInput = (plan: SlotInputPlan): SlotInput =>
+    combineProviders(planSources(plan).map((source) => createInputProvider(source, inputConfig, inputEnv)));
+  const portraitMedia = portraitQuery();
   const sessionDeps: BattleSessionDeps = {
     loadCharacterRig,
     createStageScene,
@@ -209,22 +245,59 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
   ui.setSettings(settings);
 
   try {
-    gameRenderer = makeRenderer(hosts.canvasHost, { quality: settings.quality });
+    gameRenderer = makeRenderer(hosts.canvasHost, { quality: settings.quality, mobile: device.mobile });
   } catch (error) {
     ui.showError(errorMessage(error));
   }
 
   // ---------------------------------------------------------------------------
-  // 輸入狀態與手把
+  // 輸入狀態、觸控與手把
   // ---------------------------------------------------------------------------
 
+  /** P1 一律規劃觸控來源：觸控停用時該來源輸出中立，切換設定不需重建 BattleSession。 */
+  const currentPlans = () => planInputs(flow.mode, settings.gamepadOrder, { touch: true });
+  const touchActive = (): boolean => resolveTouchActive(settings.touchControls, device);
+  /** 觸控裝置處於直向：UI 顯示橫屏引導，對戰自動暫停且不接受觸控輸入。 */
+  const portraitBlocked = (): boolean => device.touch && portraitMedia?.matches === true;
+  const touchLive = (): boolean =>
+    isTouchLive({
+      active: touchActive(),
+      screen: flow.screen,
+      paused: flow.paused,
+      portrait: portraitBlocked(),
+      contextLost: gameRenderer?.contextLost ?? true,
+    });
+
   const pushInputStatus = (): void => {
-    const plans = planInputs(flow.mode, settings.gamepadOrder);
-    ui.setInputStatus(describeInputStatus(plans, connectedPads, flow.mode === 'pve' ? flow.aiDifficulty : null));
+    ui.setInputStatus(
+      describeInputStatus(currentPlans(), connectedPads, flow.mode === 'pve' ? flow.aiDifficulty : null, touchActive()),
+    );
+  };
+
+  /**
+   * 每次轉場、暫停、設定、方向或 WebGL context 改變後呼叫。
+   * 離開對戰、暫停、轉成直向或 context 遺失時 setEnabled(false) 會立即清空搖桿與按壓（防卡鍵）。
+   */
+  const syncTouch = (): void => {
+    touch.setEnabled(touchLive());
+  };
+  const pushTouchBinding = (): void => {
+    ui.setTouchControls({ controls: touch, active: touchActive(), touchDevice: device.touch });
   };
 
   const pauseWatcher = createPadPauseWatcher();
   const canTogglePause = (): boolean => flow.screen === 'battle' && !!session && session.state.phase !== 'match_end';
+  /** 直向引導或 context 遺失期間對戰不得繼續：尚未暫停就暫停。 */
+  const enforcePause = (): void => {
+    const hold = shouldAutoPause({
+      screen: flow.screen,
+      paused: flow.paused,
+      portrait: portraitBlocked(),
+      contextLost: gameRenderer?.contextLost === true,
+      canPause: canTogglePause(),
+    });
+    if (hold) dispatch({ type: 'pause' });
+  };
 
   const pollGamepads = (): void => {
     const pads = readGamepads();
@@ -253,7 +326,18 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
   const ensureShowroom = (): void => {
     if (showroom || !gameRenderer) return;
     showroom = makeShowroom({ gameRenderer, quality: settings.quality });
+    showroom.setViewport(pendingViewport);
     showroom.setFighters(pendingPreview ?? previewFromFlow());
+  };
+
+  /** context 恢復後展示台的環境貼圖（PMREM）已失效：保留目前預覽與可見區，整個重建。 */
+  const rebuildShowroom = (): void => {
+    if (!showroom) return;
+    const preview = pendingPreview;
+    showroom.dispose();
+    showroom = null;
+    pendingPreview = preview;
+    ensureShowroom();
   };
 
   const disposeShowroom = (): void => {
@@ -307,9 +391,7 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
     if (!gameRenderer || !a || !b || !stageId) {
       dispatch({ type: 'battle_load_failed' });
       ui.showError(
-        gameRenderer
-          ? '對戰設定不完整，請重新選擇角色與場地。'
-          : '此瀏覽器無法建立 WebGL 環境，無法開始對戰。請改用支援 WebGL 2 的桌機瀏覽器。',
+        gameRenderer ? '對戰設定不完整，請重新選擇角色與場地。' : `無法開始對戰：${WEBGL_UNAVAILABLE_MESSAGE}`,
       );
       return;
     }
@@ -328,7 +410,7 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
       config,
       quality: settings.quality,
       gameRenderer,
-      plans: planInputs(flow.mode, settings.gamepadOrder),
+      plans: currentPlans(),
       deps: sessionDeps,
       signal: controller.signal,
       onProgress: (progress) => {
@@ -402,6 +484,10 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
       stats = createMatchStats();
       matchEndSeconds = 0;
     }
+
+    // 6. 觸控：離開對戰或暫停時立即清空；進入對戰時若仍在直向引導或 context 遺失則維持暫停。
+    syncTouch();
+    enforcePause();
   }
 
   function dispatch(event: FlowEvent): void {
@@ -415,6 +501,12 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
 
   function handleIntent(intent: UiIntent): void {
     if (disposed) return;
+    if (intent.type === 'showroom_viewport') {
+      // 版面量測（ResizeObserver）不是使用者手勢：不觸發音效解鎖。
+      pendingViewport = intent.rect;
+      showroom?.setViewport(intent.rect);
+      return;
+    }
     audio.unlock();
     switch (intent.type) {
       case 'ui_sound':
@@ -426,13 +518,18 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
         return;
       case 'update_settings': {
         const previous = settings;
-        settings = sanitizeSettings({ ...settings, ...intent.settings });
+        settings = sanitizeSettings({ ...settings, ...intent.settings }, settingDefaults);
         saveSettings(storage, settings);
         audio.setSettings({ masterVolume: settings.masterVolume, muted: settings.muted });
         if (settings.quality !== previous.quality) gameRenderer?.setQuality(settings.quality);
         ui.setSettings(settings);
-        // 手把指派只影響輸入狀態；其他設定不重推，避免 UI 無謂重繪。
-        if (settings.gamepadOrder !== previous.gamepadOrder) pushInputStatus();
+        const touchChanged = settings.touchControls !== previous.touchControls;
+        if (touchChanged) {
+          pushTouchBinding();
+          syncTouch();
+        }
+        // 手把指派與觸控介面只影響輸入狀態；其他設定不重推，避免 UI 無謂重繪。
+        if (settings.gamepadOrder !== previous.gamepadOrder || touchChanged) pushInputStatus();
         return;
       }
       case 'pause':
@@ -453,14 +550,45 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
     event.preventDefault();
     if (canTogglePause()) dispatch({ type: 'toggle_pause' });
   };
+  // 音效解鎖：iOS Safari 的 AudioContext 會停在 'suspended' 或 'interrupted'，
+  // 必須在使用者手勢內 resume；回到前景（visibilitychange / pageshow）時也再試一次。
   const onGesture = (): void => audio.unlock();
+  const gestureOptions: AddEventListenerOptions = { capture: true, passive: true };
   const onVisibility = (): void => {
-    if (document.hidden && flow.screen === 'battle' && !flow.paused && canTogglePause()) dispatch({ type: 'pause' });
+    if (document.hidden) {
+      if (flow.screen === 'battle' && !flow.paused && canTogglePause()) dispatch({ type: 'pause' });
+      return;
+    }
+    audio.unlock();
+  };
+  const onPageShow = (): void => audio.unlock();
+  const onOrientation = (): void => {
+    if (disposed) return;
+    enforcePause();
+    syncTouch();
   };
   window.addEventListener('keydown', onKeyDown);
-  window.addEventListener('pointerdown', onGesture, { capture: true });
-  window.addEventListener('keydown', onGesture, { capture: true });
+  for (const type of AUDIO_UNLOCK_EVENTS) window.addEventListener(type, onGesture, gestureOptions);
+  window.addEventListener('pageshow', onPageShow);
   document.addEventListener('visibilitychange', onVisibility);
+  // 舊版 Safari 的 MediaQueryList 沒有 addEventListener：另以 orientationchange / resize 補上。
+  portraitMedia?.addEventListener?.('change', onOrientation);
+  window.addEventListener('orientationchange', onOrientation);
+  window.addEventListener('resize', onOrientation);
+
+  // WebGL context 遺失／恢復（行動瀏覽器切到背景或記憶體吃緊時常見）。
+  const offContextChange = gameRenderer?.onContextChange((status) => {
+    if (disposed) return;
+    if (status === 'lost') {
+      enforcePause();
+      syncTouch();
+      ui.setRenderNotice('context_lost');
+      return;
+    }
+    if (usesShowroom(flow.screen)) rebuildShowroom();
+    syncTouch();
+    ui.setRenderNotice('context_restored');
+  });
 
   // ---------------------------------------------------------------------------
   // 主迴圈
@@ -517,6 +645,16 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
     }
   };
 
+  const debugTouch = (): GameDebugTouch => {
+    const snapshot = touch.snapshot();
+    return {
+      active: touchActive(),
+      live: snapshot.enabled,
+      stick: { active: snapshot.stick.active, x: snapshot.stick.x, y: snapshot.stick.y },
+      held: INPUT_BUTTONS.filter((button) => snapshot.held[button]),
+    };
+  };
+
   let last = performance.now();
   let rafId = 0;
   const loop = (now: number): void => {
@@ -534,6 +672,8 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
     }
   };
 
+  pushTouchBinding();
+  syncTouch();
   ui.show({ id: 'title' });
   pushInputStatus();
   rafId = requestAnimationFrame(loop);
@@ -557,6 +697,11 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
         timerFrames: state?.roundTimerFrames ?? null,
         fighterDetail: state ? [debugFighter(state.fighters[0]), debugFighter(state.fighters[1])] : null,
         render: gameRenderer ? debugRenderInfo(gameRenderer, settings.quality) : null,
+        quality: settings.quality,
+        device: { touch: device.touch, mobile: device.mobile },
+        touch: debugTouch(),
+        contextLost: gameRenderer?.contextLost ?? false,
+        audioState: audio.state,
       };
     },
     dispose() {
@@ -567,9 +712,14 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
       disposed = true;
       cancelAnimationFrame(rafId);
       window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('pointerdown', onGesture, { capture: true });
-      window.removeEventListener('keydown', onGesture, { capture: true });
+      for (const type of AUDIO_UNLOCK_EVENTS) window.removeEventListener(type, onGesture, gestureOptions);
+      window.removeEventListener('pageshow', onPageShow);
       document.removeEventListener('visibilitychange', onVisibility);
+      portraitMedia?.removeEventListener?.('change', onOrientation);
+      window.removeEventListener('orientationchange', onOrientation);
+      window.removeEventListener('resize', onOrientation);
+      offContextChange?.();
+      touch.dispose();
       releaseCharacterCache();
       ui.dispose();
       audio.dispose();
