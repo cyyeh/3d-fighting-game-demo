@@ -13,6 +13,8 @@
 
 手機／平板加入主畫面（2026-12-27，「行動裝置加入主畫面原生體驗與 Android／iOS 動畫教學」工作緒）新增 `public/icons/` 5 個原創 PNG 圖示與 `public/manifest.webmanifest`（條目 `INT-WEBAPP`）：圖示由 `scripts/generate-icons.mjs` 只用 Node 內建 zlib 離線程序化產生，沒有任何第三方素材；圖示刻意不放在 `public/assets/`（該目錄仍只有 `characters/` 與 `stages/`）。不引入 Service Worker、外部 CDN 或網路字型。
 
+同區網雙人對戰介面與 QR 模組（2026-12-28，「區網雙人對戰流程、輸入與大廳 QR 介面整合」工作緒）新增單一純 JS 零相依開源套件 `qr@0.7.2`（條目 `LIB-QR`，雙授權 `MIT OR Apache-2.0` 本專案選用 MIT），提供純前端內嵌 SVG QR Code 產生與無原生 `BarcodeDetector` 時的按需動態解碼回退（零 WASM、零 Worker、零外部 CDN）。`public/assets/` 仍嚴格維持僅含 `characters/` 與 `stages/`。
+
 分項檔案有更新時，請同步更新本檔與其逐字副本 `public/LICENSES.md`（建置後成為 `dist/LICENSES.md`）。`test/game/licenses.test.ts` 會檢查兩份分項清單的每個 ID 都有列入本檔，以及兩份副本內容一致。
 
 ## 1. 總覽
@@ -47,6 +49,7 @@
 | 整合層 | `INT-WEBAPP` | 加入主畫面 Web App 原創 PNG 圖示（apple-touch-icon 180、any 192／512、maskable 192／512）與 manifest.webmanifest | 本專案（原創） | CC0 1.0 | 本專案原始碼（`scripts/generate-icons.mjs` 離線程序化產生） | `public/icons/icon-180.png`<br>`public/icons/icon-192.png`<br>`public/icons/icon-512.png`<br>`public/icons/icon-maskable-192.png`<br>`public/icons/icon-maskable-512.png`<br>`public/manifest.webmanifest`<br>`scripts/generate-icons.mjs` |
 | 程式庫 | `LIB-THREE` | three.js（含 examples/jsm：GLTFLoader、SkeletonUtils、BufferGeometryUtils、RoomEnvironment） | three.js authors | MIT | https://github.com/mrdoob/three.js | `node_modules/three/`（建置時打包進 `dist/`） |
 | 程式庫 | `LIB-MESHOPT` | meshoptimizer（素材管線處理動畫庫時使用） | Arseny Kapoulkine | MIT | https://github.com/zeux/meshoptimizer | 僅素材管線使用；執行期不打包解碼器（網頁預覽 CSP 禁止 WebAssembly） |
+| 程式庫 | `LIB-QR` | qr（`qr@0.7.2`，純 JS QR Code 編解碼器） | Paul Miller | MIT（MIT OR Apache-2.0 選用 MIT） | https://github.com/paulmillr/qr | `node_modules/qr/`（限 `src/ui/qr/` 引用；建置時打包進 `dist/`，`qr/decode.js` 獨立按需 chunk） |
 
 ## 2. 分項明細
 
@@ -400,11 +403,19 @@
 - **授權**: MIT License（Copyright (C) 2016-2026, Arseny Kapoulkine）
 - **使用檔案**: 素材管線曾用於壓縮與解壓 `public/assets/characters/anims/ual_core.glb`；目前所有 GLB 皆為未壓縮的標準 glTF，執行期不打包 `meshopt_decoder.module.js`
 
+### LIB-QR
+- **ID**: LIB-QR
+- **名稱**: qr（`qr@0.7.2`，零相依純 JS QR Code 生成與解碼器）
+- **作者**: Paul Miller（https://paulmillr.com）
+- **來源網址**: https://github.com/paulmillr/qr
+- **授權**: MIT License（原套件為 MIT OR Apache-2.0 雙授權，本專案依授權條款選用 MIT；Copyright (c) 2023 Paul Miller (https://paulmillr.com)；全文見 `node_modules/qr/LICENSE-MIT`）
+- **使用檔案**: 僅於 `src/ui/qr/qrSvg.ts`（`qr`）與 `src/ui/qr/scanner.ts`（動態 `import('qr/decode.js')`）引用，零 WASM、零 Web Worker；建置時由 Vite 打包進 `dist/assets/*.js`（`decode.js` 拆為獨立按需 chunk）
+
 開發用工具（TypeScript、Vite、Vitest、Playwright、@types/*）只在建置與測試時使用，不會隨遊戲散布。
 
 ### 4.1 MIT 授權全文
 
-建置時的壓縮會移除原始碼內的 `@license` 註解，因此 three.js 與 meshoptimizer 的版權與授權聲明以本節全文隨產物散布：`public/LICENSES.md` 是本檔的逐字副本，Vite 建置時會複製成 `dist/LICENSES.md`（`test/game/licenses.test.ts` 會檢查兩份內容一致）。
+建置時的壓縮會移除原始碼內的 `@license` 註解，因此 three.js、meshoptimizer 與 qr 的版權與授權聲明以本節全文隨產物散布：`public/LICENSES.md` 是本檔的逐字副本，Vite 建置時會複製成 `dist/LICENSES.md`（`test/game/licenses.test.ts` 會檢查兩份內容一致）。
 
 #### three.js（LIB-THREE）
 
@@ -450,6 +461,32 @@ The above copyright notice and this permission notice shall be included in
 all copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
+
+#### qr（LIB-QR）
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2023 Paul Miller (https://paulmillr.com)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the “Software”), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
 AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER

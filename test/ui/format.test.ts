@@ -87,6 +87,9 @@ describe('ui/format', () => {
       formatUltimateReadyLabel({ controller: 'ai', keyboardLayoutId: null, gamepadIndex: null }),
     ).toBe('必殺就緒 MAX');
     expect(
+      formatUltimateReadyLabel({ controller: 'remote', keyboardLayoutId: null, gamepadIndex: null }),
+    ).toBe('必殺就緒 MAX');
+    expect(
       formatUltimateReadyLabel({
         controller: 'human',
         keyboardLayoutId: 'solo',

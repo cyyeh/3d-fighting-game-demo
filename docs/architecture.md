@@ -21,6 +21,7 @@
 | 新增 8 職業 3D 角色資產與動畫擴充（承接「3D 寫實角色資產與裝備管線」） | `public/assets/characters/`、`src/assets/characters/`、`licenses/characters.md`、`test/assets/`（另含 `public/assets/decoders/`，見 §6） | 12 角色外殼、PBR 材質變體、骨骼綁定道具、keyframe 片段與 `MOVE_TIMINGS`、`LoadCharacterRig`、資產預算測試 |
 | 新增 8 張寫實 3D 主題場地建置（承接「4 張寫實 3D 主題場地建置」） | `public/assets/stages/`、`src/stages/`、`licenses/stages.md`、`test/stages/` | 12 張場地、envMap、光影與環境動態、`CreateStageScene` 實作、場地預算測試 |
 | 12 職業場地 VFX、音效與選單 UI 整合升級（承接「3D 渲染整合、鏡頭特效與 UI」） | `src/render/`、`src/vfx/`、`src/audio/`、`src/ui/`、`src/styles/`、`src/game/`、`LICENSES.md`、`public/LICENSES.md`、`index.html`、`src/main.ts`；建議另擁有 `public/assets/vfx/`、`public/assets/audio/` | 渲染器、單一動態鎖定鏡頭、VFX／SFX、12 項選單與 HUD、遊戲流程、彙整 `LICENSES.md` |
+| 區網 P2P 共用契約、核心同步與 WebRTC 網路層 | `src/net/`、`test/net/`（並向下相容擴充 `src/types/combat.ts`、`src/core/simulation.ts`、`test/core/playerViewYaws.test.ts`） | 純前端 WebRTC DataChannel（`iceServers: []`）、非 trickle SDP 精簡連線碼、輸入與視角量化、大廳／對局訊息協議、固定輸入延遲 Lockstep 排程、狀態雜湊防 desync、心跳與斷線偵測及單元測試 |
 | 12 職業場地全量回歸驗收、文件更新與 Pages 重部署（承接驗收／發布工作緒） | `e2e/`、`docs/acceptance-report.md`、`README.md`、`.github/workflows/` | 桌機／行動 E2E、驗收報告、README、GitHub Pages 部署（修改他人檔案前先與擁有者協調） |
 
 補充：
@@ -39,12 +40,14 @@ flowchart LR
   types --> core[src/core / src/ai]
   data --> core
   types --> input[src/input]
+  types --> net[src/net 區網 P2P]
   types --> chars[src/assets/characters]
   data --> chars
   types --> stages[src/stages]
   data --> stages
   core --> game[src/game / render / vfx / audio / ui]
   input --> game
+  net --> game
   chars --> game
   stages --> game
   data --> game
@@ -57,8 +60,10 @@ flowchart LR
 | `src/data/` | `src/types/` | `three`、DOM |
 | `src/core/`、`src/ai/` | `src/types/`、`src/data/` | `three`、DOM、`Math.random`、`Date.now`（必須是決定性、可在 Node 直接測試） |
 | `src/input/` | `src/types/`；DOM（`KeyboardEvent`、`navigator.getGamepads`） | `three`、`src/core/` 內部 |
+| `src/net/` | 同目錄檔案、`src/types/`（型別與執行期常數）；可注入之瀏覽器 WebRTC／計時器 API（`globalThis.RTCPeerConnection`、`setTimeout/clearTimeout`、`performance.now`） | `three`、`src/core/`、`src/data/`、`src/ai/`、`src/input/`、`src/game/`、`src/render/`、`src/ui/`、`src/audio/`、`src/vfx/`、`src/stages/`、`src/assets/`；DOM 全域（`window`、`document`、`navigator`、`localStorage`、`HTMLElement`、`requestAnimationFrame`）；`Math.random`、`Date.now`、`new Worker(`、`WebAssembly`、`serviceWorker`；外部 `http(s)://` 與 `stun:`/`turn:`（固定 `iceServers: []`） |
 | `src/assets/characters/`、`src/stages/` | `three`、`three/examples/jsm/*`、`src/types/`、`src/data/` | `src/core/`、`src/game/`；互相引用 |
-| 整合層（`src/game/` 等） | 全部 | — |
+| `src/ui/` | `src/types/`、`src/data/`；對 `src/game/contracts.ts` 與 `src/net/` 只能 `import type` | 直接匯入 `src/net/`、`src/game/`、`src/render/`、`src/audio/`、`src/input/` 執行期實作 |
+| 整合層（`src/game/` 等） | 全部（存取網路層一律經 `src/net/index.ts`） | — |
 
 ## 3. 全專案慣例
 
@@ -91,11 +96,11 @@ flowchart LR
 ### 3.3 輸入
 
 - 真人與 AI 都輸出 `PlayerInputState`，內容為邏輯按鍵加上邊緣觸發。
-- 移動軸是**螢幕相對**的（x+ 右、y+ 上）。核心依 `SimulationInput.viewYaw`，用 `screenMoveToWorld` 轉成世界方向。
+- 移動軸是**螢幕相對**的（x+ 右、y+ 上）。核心依 `SimulationInput.playerViewYaws?.[slot] ?? SimulationInput.viewYaw`，用 `screenMoveToWorld` 轉成世界方向。
 - 鍵盤使用 `KeyboardEvent.code`。預設鍵位見 `DEFAULT_KEYBOARD_LAYOUTS`：
-  - 單人（PvE）：WASD + J K L / U I O / ; + Space / 左 Shift
-  - 雙人 P1：WASD + R T Y / F G H / B + Space / 左 Shift
-  - 雙人 P2：方向鍵 + I O P / K L ; / , . /
+  - 單人（PvE 與 LAN PvP 各端）：`solo`（WASD + J K L / U I O / ; + Space / 左 Shift）；LAN PvP 兩端各自使用單人鍵位（`solo`）＋手把＋行動觸控
+  - 雙人 P1（`split_p1`，僅保留向下相容）：WASD + R T Y / F G H / B + Space / 左 Shift
+  - 雙人 P2（`split_p2`，僅保留向下相容）：方向鍵 + I O P / K L ; / , . /
   - 雙人兩區互不重疊（有測試驗證）。
 - 手把使用 W3C standard mapping（`DEFAULT_GAMEPAD_LAYOUT`）。搖桿上推的原始值為負，轉成 `MoveAxes` 一律乘上 `moveAxisSign`（預設 `{ x: 1, y: -1 }`），輸入實作不要自行決定正負。按鍵配置：X 輕、Y 重、A 跳、B 衝刺、RB 防禦、LB / LT / RT 技能一～三、R3 必殺、Start 暫停。
 
@@ -113,7 +118,7 @@ flowchart LR
 
 | 檔案 | 內容 |
 | --- | --- |
-| `combat.ts` | `FighterId`（12）、`StageId`（12）及 `BASE_*`／`EXPANSION_*` 子集、`FighterMechanicKind`（12）、`StatusEffectKind`（6）、`GroundZoneKind`（6）、`ProjectileKind`（8）、`ActionState`（20 種）、`AttackActionState`、`MoveId`（`chef:skill_1` 格式）、`GameMode`、`AIDifficulty`、`PlayerSlot`；`FighterState`（位置、速度、面向、血量、氣量、防禦值、動作進度、頓幀、硬直、無敵、狀態效果、職業機制、地面區域、投射物、連段）；BO3 `MatchConfig` / `MatchState` / `RoundResult`；28 種 `CombatEvent`（皆附 tick，打擊類附 `ImpactFeedback`：強度、頓幀、鏡頭震動）；`MoveSpec` / `FighterCombatProfile`；建議 facade `CombatSimulation`、`PveController`、`SimulationInput` |
+| `combat.ts` | `FighterId`（12）、`StageId`（12）及 `BASE_*`／`EXPANSION_*` 子集、`FighterMechanicKind`（12）、`StatusEffectKind`（6）、`GroundZoneKind`（6）、`ProjectileKind`（8）、`ActionState`（20 種）、`AttackActionState`、`MoveId`（`chef:skill_1` 格式）、`GameMode`（`pve`／LAN `pvp`）、`AIDifficulty`、`PlayerSlot`；`FighterState`（位置、速度、面向、血量、氣量、防禦值、動作進度、頓幀、硬直、無敵、狀態效果、職業機制、地面區域、投射物、連段）；BO3 `MatchConfig` / `MatchState` / `RoundResult`；28 種 `CombatEvent`（皆附 tick，打擊類附 `ImpactFeedback`：強度、頓幀、鏡頭震動）；`MoveSpec` / `FighterCombatProfile`；建議 facade `CombatSimulation`、`PveController`、`SimulationInput`（含選用 `playerViewYaws?: readonly [number, number]`） |
 | `input.ts` | `InputButton`、`PlayerInputState`、`MoveAxes`、`KeyboardLayout`（solo / split_p1 / split_p2）、`GamepadLayout`、`PlayerInputSource`、`InputConfig`、`PlayerInputProvider`、`neutralInput`、`screenMoveToWorld` |
 | `assets.ts` | `CHARACTER_SCALE`、`RENDER_CONVENTIONS`、`QualityTier`；8 個 `SocketName`；`AnimationClipBinding`（根位移必須 in-place）、`AnimationDrive`（normalized / timestep）、`RigPlayState`、`RigVisualFlags`（含選用 `chill`／`fortify`）、`CharacterRigInstance`、`LoadCharacterRig`、`CharacterAssetContract`、`CHARACTER_PERF_BUDGET`、`CharacterVisualSpec` |
 | `stage.ts` | `ARENA_GEOMETRY`、`CAMERA_CLEARANCE`、`OCCLUDER_USERDATA_KEY`、`StageSceneContract`、`StageSceneInstance`（root / envMap / background / fog / exposure / update / onCombatEvent? / dispose）、`CreateStageScene`、`STAGE_PERF_BUDGET`、`StageVisualSpec` |
@@ -143,7 +148,7 @@ sequenceDiagram
   RAF->>RAF: accumulator += dt × state.timeScale
   loop 每滿 1/60 秒
     RAF->>IN: poll(tick) / decide(state, slot, viewYaw)
-    RAF->>SIM: step({ tick, players, viewYaw })
+    RAF->>SIM: step({ tick, players, viewYaw, playerViewYaws? })
     SIM-->>FX: CombatEvent[]
   end
   RAF->>RIG: root.position / rotation.y ← FighterState（可插值）
@@ -151,6 +156,11 @@ sequenceDiagram
   RAF->>ST: update(dt)
   RAF->>RAF: 更新鎖定鏡頭 → renderer.render
 ```
+
+LAN PvP（Lockstep）資料流補充：
+
+- 每滿 1/60 秒且 `lockstep.canSubmitLocal()` 為真時，整合層才 `poll` 本機輸入並呼叫 `lockstep.submitLocal(localInput, localViewYaw)`，將量化後的 `input_frame` 透過 `LanPeer` 送往遠端；遠端封包由 `lockstep.receive(msg)` 入列。
+- 呼叫 `lockstep.advance()`：雙端皆備齊該幀輸入時回傳 `{ status: 'ready', input: { tick, players, viewYaw, playerViewYaws }, hashDue }`（`viewYaw` 固定取 slot 0 量化還原值，`playerViewYaws` 分別為兩端量化還原值），整合層再呼叫 `sim.step(input)`；遠端遲到時回傳 `waitingRemote` 不強行跳幀；`hashDue` 為真時以 `hashMatchState(sim.state)` 呼叫 `lockstep.commitLocalHash` 交換比對，一旦不符即觸發 `desync` 停止對戰。
 
 `FighterState` 轉成 `RigPlayState` 的規則：
 
@@ -204,3 +214,7 @@ sequenceDiagram
   - 選到新職業或新場地時畫面是首版外觀，屬預期；
   - 下游各自的測試若逐一走訪 `FIGHTER_IDS`／`STAGE_IDS`，在替換完成前可能出現與暫借相關的失敗，由該目錄擁有者負責轉綠。
 - **12 項 UI**：選角列、選場地網格與出招表的 12 項版面由「12 職業場地 VFX、音效與選單 UI 整合升級」負責；契約工作緒只補 `STATUS_META` 的最小顯示條目。
+- **LAN PvP 跨引擎浮點差異**：V8（fdlibm）與 JavaScriptCore（系統 libm）的 `Math.sin/cos/atan2` 可能存在最末位誤差；`hashMatchState` 量化（×4096）可避免末位誤差誤報，但長時間對戰仍可能累積成真實分歧並以 `desync` 結束對局。桌機 Chrome ↔ iPhone 實機表現需由 E2E 與實機測試持續觀察。
+- **LAN PvP mDNS 候選與區網環境**：瀏覽器預設以 `*.local` mDNS 隱藏內網 IP；若區網路由器封鎖 multicast，雙方皆無法解析 mDNS 時將無法連線。已授權相機的頁面（掃碼方）於 Chromium 會改提供真實區域 IP 候選，可提高直連成功率。
+- **LAN PvP 手動信令時效**：加入方（guest）產生 Answer 後，房主（host）應盡快套用；若拖延過久（約 30 秒以上），ICE／DTLS 可能逾時，大廳 UI 需提供「重新產生連線碼」操作。
+- **LAN PvP 預覽 CSP 與雙頁 E2E**：CSP `connect-src` 不限制 WebRTC ICE／DataChannel，預覽 CSP 不受影響；同機雙頁自動化 E2E 若因 mDNS 隱藏影響本機對連，需由 E2E 工作緒評估是否啟用對應 Chromium 旗標。

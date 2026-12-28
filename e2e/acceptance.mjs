@@ -3,13 +3,15 @@
  * 端對端整合驗收（Playwright + Chromium WebGL，對 `vite preview` 的生產建置執行）。
  *
  * 用法：
- *   npm run build && npm run e2e                 完整驗收（12 職業 × 12 場地：標題／選角／選場地遍歷、PvE 基礎／進階、PvP BO3、KO、
- *                                                再戰／換角、12 職業出招表、60 FPS 與 GPU 零洩漏迴圈）；加入主畫面（e2e/installAudit.mjs）：
+ *   npm run build && npm run e2e                 完整驗收（12 職業 × 12 場地：標題／選角／選場地遍歷、PvE 基礎／進階、
+ *                                                區網雙頁 WebRTC PvP L1–L8 含 12 職業鏡像異色／BO3 Lockstep／暫停／投票／斷線零洩漏、
+ *                                                12 職業出招表、60 FPS 與 24 場 GPU 零洩漏迴圈）；加入主畫面（e2e/installAudit.mjs）：
  *                                                manifest／icons HTTP 200、Web App meta、預覽 CSP 下 skipped_csp 與 Pages 情境 linked、
  *                                                桌機提示隱藏、教學常駐分頁 iOS／Android 3 步驟、R2、reduced-motion、零 Worker／Service Worker
- *   npm run e2e -- --quick                       快速冒煙（不打滿 BO3）
+ *   npm run e2e -- --quick                       快速冒煙（跳過 BO3 與 L8 重連循環）
  *   npm run e2e -- --headed                      開啟可視瀏覽器
  *   npm run e2e -- --swiftshader                 強制軟體算繪（沒有 GPU 的 CI）
+ *   npm run e2e -- --lan-raw-ip                  停用 mDNS 隱藏本機 IP（預設啟用真實 mDNS）
  *   npm run e2e -- --no-csp                      不套用網頁預覽代理的 Content-Security-Policy（預設對所有同源 text/html 回應套用，含 HEAD／fetch）
  *   npm run e2e -- --no-proxy                    不模擬預覽代理的併發上限（預設：同時 ≥ 12 個請求回 429，素材延遲 120 ms）
  *   E2E_PORT=4319 E2E_GPU=auto|swiftshader       環境變數覆寫
@@ -40,16 +42,29 @@ import {
   openGuideFromMenu,
   workerSnapshot,
 } from './installAudit.mjs';
+import {
+  LAN_CHROMIUM_ARGS,
+  LAN_RAW_IP_ARG,
+  PREVIEW_CSP,
+  auditLanDisconnect,
+  auditLanLobby,
+  createLanKeyboardBot,
+  createPeer,
+  finalizePeer,
+  lanConnect,
+  lanFight,
+  lanGuardsInit,
+  lanPauseResume,
+  lanResultVote,
+  lanSelect,
+  peerFromPage,
+} from './lanAudit.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ARGS = new Set(process.argv.slice(2));
 const QUICK = ARGS.has('--quick');
-// 與 Harness Relay 網頁預覽代理相同的 Content-Security-Policy（無 wasm-unsafe-eval、connect-src 僅 self、禁止 worker）。
-// 預設套用，讓 E2E 直接抓出預覽環境才會出現的違規；--no-csp 可關閉。
-const PREVIEW_CSP =
-  "sandbox allow-scripts allow-forms allow-same-origin; default-src 'none'; script-src 'self' 'unsafe-inline'; " +
-  "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; " +
-  "connect-src 'self'; form-action 'self'; base-uri 'self'; worker-src 'none'";
+const LAN_RAW_IP = ARGS.has('--lan-raw-ip');
+// PREVIEW_CSP 唯一定義於 e2e/lanAudit.mjs，--no-csp 可關閉。
 const APPLY_CSP = !ARGS.has('--no-csp');
 // 模擬預覽代理的併發上限：同時進行中的請求 ≥ 12 時直接回 429；素材請求另加延遲模擬遠端網路。
 // --no-proxy 可關閉（同時也不套用 CSP）。
@@ -173,7 +188,12 @@ async function startPreview() {
 // ---------------------------------------------------------------------------
 
 const GPU_ARGS = ['--use-angle=gl-egl', '--ignore-gpu-blocklist', '--enable-gpu-rasterization'];
-const COMMON_ARGS = ['--autoplay-policy=no-user-gesture-required', '--js-flags=--expose-gc'];
+const COMMON_ARGS = [
+  '--autoplay-policy=no-user-gesture-required',
+  '--js-flags=--expose-gc',
+  ...LAN_CHROMIUM_ARGS,
+  ...(LAN_RAW_IP ? [LAN_RAW_IP_ARG] : []),
+];
 
 async function probeRenderer(browser) {
   const page = await browser.newPage();
@@ -294,7 +314,7 @@ function pageInstrumentation() {
 
 let page;
 let cdp;
-const issues = { consoleErrors: [], consoleWarnings: [], pageErrors: [], requestFailed: [], badStatus: [], external: [], workers: [], serviceWorkers: [] };
+const issues = { consoleErrors: [], consoleWarnings: [], pageErrors: [], requestFailed: [], badStatus: [], status429: [], external: [], wasmRequests: [], workers: [], serviceWorkers: [] };
 const requestedPaths = new Set();
 /** 加入主畫面：Node 端讀到的 manifest 與全部引用圖示（供頁內經代理再驗一次）。 */
 let webApp = { manifest: null, iconRefs: [] };
@@ -410,14 +430,6 @@ function lumDiff(a, b) {
   return Math.round((sum / Math.max(1, n)) * 10) / 10;
 }
 
-/** 逐像素 RGB 平均絕對差（0–255）：材質換色時色相改變，亮度差可能很小。 */
-function rgbDiff(a, b) {
-  const n = Math.min(a.rgb.length, b.rgb.length);
-  let sum = 0;
-  for (let i = 0; i < n; i += 1) sum += Math.abs(a.rgb[i] - b.rgb[i]);
-  return Math.round((sum / Math.max(1, n)) * 100) / 100;
-}
-
 /** 操作教學「N 職業出招表與機制」分頁：逐一切換 12 職業分頁，檢查名稱、機制與 8 招（含 1 招必殺）。 */
 async function auditMoveGuide(scope, highlighted = []) {
   const modal = page.locator('.ui-modal-backdrop:not(.is-hidden)');
@@ -452,38 +464,6 @@ async function auditMoveGuide(scope, highlighted = []) {
   if (highlighted.length) {
     check(`${scope}：對戰中的職業分頁標記 ★（${highlighted.join('／')}）`, highlighted.every((id) => starred.includes(id)) && starred.length === new Set(highlighted).size, starred);
   }
-}
-
-/** 選角畫面：雙方同職業時 P2 標示「異色塗裝」且展示台 P2 換用異色材質（與主色塗裝的畫面差異顯著大於對照組）。 */
-async function scenarioMirrorAlt() {
-  log(`情境：${FIGHTER_IDS.length} 職業鏡像對戰異色塗裝（PvP 選角）`);
-  const pick = (slot, id) => rosterCard(id).getByRole('button', { name: slot === 0 ? 'P1' : 'P2', exact: true }).click();
-  const results = [];
-  for (const [i, id] of FIGHTER_IDS.entries()) {
-    const otherA = FIGHTER_IDS[(i + 1) % FIGHTER_IDS.length];
-    const otherB = FIGHTER_IDS[(i + 2) % FIGHTER_IDS.length];
-    await pick(0, id);
-    await pick(1, id);
-    await sleep(1300);
-    const win = await rectOf('.ui-showroom-window');
-    const p2Half = { left: win.left + win.width * 0.56, top: win.top, width: win.width * 0.44, height: win.height };
-    const altBadge = await page.locator('.ui-dossier-right .ui-alt-badge').isVisible().catch(() => false);
-    const plate = await page.locator('.ui-stage-plate.is-p2 .ui-plate-tag').innerText().catch(() => '');
-    const alt = await regionStats(p2Half);
-    await pick(0, otherA);
-    await sleep(1300);
-    const primary = await regionStats(p2Half);
-    const badgeAfter = await page.locator('.ui-dossier-right .ui-alt-badge').isVisible().catch(() => false);
-    await pick(0, otherB);
-    await sleep(1300);
-    const control = await regionStats(p2Half);
-    const altVsPrimary = rgbDiff(alt, primary);
-    const controlDiff = rgbDiff(primary, control);
-    const ok = altBadge && /異色/.test(plate) && !badgeAfter && alt.std > 8 && altVsPrimary > Math.max(2, controlDiff * 1.5);
-    results.push({ id, altVsPrimary, controlDiff, ok });
-    check(`鏡像異色「${FIGHTERS[id]}」：雙方同職業時 P2 標示異色塗裝且展示台換用異色材質（差異 > 對照組 ×1.5）`, ok, { altBadge, plate, badgeAfter, altVsPrimary, controlDiff, std: alt.std });
-  }
-  perf.mirrorAlt = results;
 }
 
 // ---------------------------------------------------------------------------
@@ -736,7 +716,10 @@ async function scenarioTitleAndGuides() {
 
   await clickButton('開始對戰');
   await waitScreen('mode_select');
-  check('模式選擇：PvE 基礎／PvE 進階／Local PvP 三張卡', (await page.locator('.ui-mode-card').count()) === 3);
+  check(
+    '模式選擇：PvE 基礎／PvE 進階／同區網雙人對戰 三張卡',
+    (await page.locator('.ui-mode-card').count()) === 3 && (await page.locator('.ui-mode-card', { hasText: '同區網雙人對戰' }).count()) === 1,
+  );
   await screenshot('03-mode-select');
 }
 
@@ -1108,55 +1091,430 @@ async function pauseAnd(action) {
   await page.locator('.ui-pause-overlay').getByRole('button', { name: action, exact: true }).click();
 }
 
-async function scenarioGamepad() {
-  log('情境：Gamepad API（虛擬標準手把）');
-  // PvP：手把 0 → P1。接上後 P1 由鍵盤＋手把合併輸入。
-  const before = await snap();
-  await page.evaluate(() => window.__e2ePads.connect(0));
-  await sleep(500);
-  const pill = await page.locator('.hud-input-pill').innerText().catch(() => '');
-  check('手把連線後 HUD 輸入狀態更新', /手把/.test(pill), pill.replace(/\s+/g, ' ').slice(0, 80));
-  // 左搖桿推 1 秒 → P1 應移動。先等 P1 可操作（非受擊／倒地），依序試右、左、上，
-  // 避免剛好貼邊界或處於硬直時誤判（亂鬥後狀態不固定）。
-  let moved = 0;
-  for (const [axis, value] of [[0, 1], [0, -1], [1, -1]]) {
-    await waitFor((x) => x.phase === 'fighting' && /^(idle|move|guard)$/.test(x.fighterDetail[0].action), 'P1 可操作', 5000).catch(() => {});
-    const p0 = (await snap()).fighterDetail[0];
-    await page.evaluate(([a, v]) => window.__e2ePads.axis(0, a, v), [axis, value]);
-    await sleep(1000);
-    await page.evaluate((a) => window.__e2ePads.axis(0, a, 0), axis);
-    const p1 = (await snap()).fighterDetail[0];
-    moved = Math.max(moved, Math.hypot(p1.x - p0.x, p1.z - p0.z));
-    if (moved > 0.5) break;
-  }
-  check('手把左搖桿可移動 P1', moved > 0.5, `${moved.toFixed(2)} m`);
-  // X = 輕攻擊
-  let sawAttack = false;
-  for (let i = 0; i < 6 && !sawAttack; i += 1) {
-    await page.evaluate(() => window.__e2ePads.button(0, 2, true));
-    await sleep(70);
-    await page.evaluate(() => window.__e2ePads.button(0, 2, false));
-    for (let j = 0; j < 4; j += 1) {
-      const a = (await snap()).fighterDetail[0].action;
-      if (/light|attack|heavy|skill/.test(a)) sawAttack = true;
-      await sleep(40);
+/**
+ * 情境 8（L1–L8）：桌機 1366×768 × 2 雙頁本地 WebRTC 區網對連完整驗收。
+ * 涵蓋：大廳四面板與錯碼恢復、雙頁同步選角與 12 職業鏡像異色、房主選場地唯讀同步、
+ * 單人鍵盤與加入方虛擬手把實戰、輸入可見延遲、同步暫停探針、BO3 Lockstep 零 desync、
+ * 結算雙端投票再戰／重新選角、3 次離房循環＋對端關頁斷線與 GPU／RTCPeerConnection 零洩漏。
+ */
+async function scenarioLanDualPage(browser, context, lanBaseline) {
+  log('情境 8（L1–L8）：桌機 1366×768 × 2 雙頁本地 WebRTC 區網對連');
+  const host = peerFromPage(page, {
+    label: '桌機房主 P1',
+    ctx: context,
+    cdp,
+    issues,
+    proxyStats: EMULATE_PROXY ? proxyStats : null,
+    isMobile: false,
+    hasTouch: false,
+    origin: ORIGIN,
+  });
+  const guest = await createPeer(browser, {
+    label: '桌機加入方 P2',
+    origin: ORIGIN,
+    viewport: VIEWPORT,
+    dpr: 1,
+    isMobile: false,
+    hasTouch: false,
+    applyCsp: APPLY_CSP,
+    emulateProxy: EMULATE_PROXY,
+    proxyMaxInflight: PROXY_MAX_INFLIGHT,
+    latencyMs: PROXY_ASSET_LATENCY_MS,
+  });
+
+  try {
+    // L1：雙頁進大廳、稽核大廳與連線（含錯碼恢復、QR SVG、N1–N5）
+    await guest.page.goto(`${ORIGIN}/`, { waitUntil: 'load' });
+    await guest.waitFor((s) => s.screen === 'title', 'guest title', 30000);
+    await auditLanLobby(host, check, { label: '桌機房主大廳', mobile: false });
+    const conn = await lanConnect(host, guest, { check, label: '桌機雙頁 L1', testWrongRole: true });
+    await screenshot('08-lan-select-open');
+
+    // L2 & L3：雙端同步選角（solo 鍵、試演招式、12 職業鏡像異色）→ 房主選場地（加入方唯讀）→ 同步開戰
+    await checkRosterDock('選角列（LAN PvP）');
+    const sel = await lanSelect(host, guest, check, {
+      hostFighter: 'boxer',
+      guestFighter: 'barista',
+      stageId: 'coffee_roastery',
+      mirrorIds: QUICK ? FIGHTER_IDS.slice(0, 4) : FIGHTER_IDS,
+      label: '桌機雙頁 L2/L3',
+      testKeyboardAndPreview: true,
+      testStageReadonly: true,
+      onMirrorShot: () => screenshot('08-pvp-mirror'),
+      onSelectShot: () => screenshot('08-pvp-select'),
+    });
+    perf.mirrorAlt = sel.mirrorResults;
+
+    // L4：雙頁各自 solo 鍵操作、遠端輸入可見延遲、加入方虛擬手把（pad 0 → slot 1）
+    const [hHudTags, gHudTags] = await Promise.all([
+      host.page.evaluate(() => ({
+        tags: [...document.querySelectorAll('.hud-controller-tag')].map((n) => n.textContent?.trim() ?? ''),
+        badge: document.querySelector('[data-lan-badge]')?.textContent?.trim() ?? '',
+      })),
+      guest.page.evaluate(() => ({
+        tags: [...document.querySelectorAll('.hud-controller-tag')].map((n) => n.textContent?.trim() ?? ''),
+        badge: document.querySelector('[data-lan-badge]')?.textContent?.trim() ?? '',
+      })),
+    ]);
+    check(
+      'L4 HUD 身分與區網徽章：房主標「你 (P1)／對手 (P2)」，加入方標「對手 (P1)／你 (P2)」，雙端顯示 [data-lan-badge]',
+      /你\s*\(P1\)/.test(hHudTags.tags[0] ?? '') &&
+        /對手\s*\(P2\)/.test(hHudTags.tags[1] ?? '') &&
+        /對手\s*\(P1\)/.test(gHudTags.tags[0] ?? '') &&
+        /你\s*\(P2\)/.test(gHudTags.tags[1] ?? '') &&
+        /區網/.test(hHudTags.badge) &&
+        /區網/.test(gHudTags.badge),
+      { host: hHudTags, guest: gHudTags },
+    );
+
+    // 房主按 D 移動並量測遠端輸入可見延遲（從 keydown 到加入方快照 P1 位移 > 0.05 m）
+    const p1StartH = (await host.snap()).fighterDetail[0];
+    const p1StartG = (await guest.snap()).fighterDetail[0];
+    const tKey = Date.now();
+    await host.page.keyboard.down('KeyD');
+    let inputLatencyMs = null;
+    const latDeadline = Date.now() + 3000;
+    while (Date.now() < latDeadline) {
+      const curG = (await guest.snap()).fighterDetail[0];
+      if (Math.hypot(curG.x - p1StartG.x, curG.z - p1StartG.z) > 0.05) {
+        inputLatencyMs = Date.now() - tKey;
+        break;
+      }
+      await sleep(16);
     }
+    const remainHold = Math.max(0, 650 - (Date.now() - tKey));
+    if (remainHold > 0) await sleep(remainHold);
+    await host.page.keyboard.up('KeyD');
+    await sleep(120);
+    const p1EndH = (await host.snap()).fighterDetail[0];
+    const p1EndG = (await guest.snap()).fighterDetail[0];
+    const d1H = Math.hypot(p1EndH.x - p1StartH.x, p1EndH.z - p1StartH.z);
+    const d1G = Math.hypot(p1EndG.x - p1StartG.x, p1EndG.z - p1StartG.z);
+    check(
+      'L4 房主 solo 移動（D）：雙端皆觀測到 P1 位移 > 0.4 m 且遠端輸入可見延遲 ≤ 400 ms',
+      d1H > 0.4 && d1G > 0.4 && inputLatencyMs !== null && inputLatencyMs <= 400,
+      { d1H: +d1H.toFixed(2), d1G: +d1G.toFixed(2), inputLatencyMs },
+    );
+
+    // 加入方 solo 移動（A）
+    const p2StartH = (await host.snap()).fighterDetail[1];
+    const p2StartG = (await guest.snap()).fighterDetail[1];
+    await guest.page.keyboard.down('KeyA');
+    await sleep(650);
+    await guest.page.keyboard.up('KeyA');
+    await sleep(120);
+    const p2EndH = (await host.snap()).fighterDetail[1];
+    const p2EndG = (await guest.snap()).fighterDetail[1];
+    const d2H = Math.hypot(p2EndH.x - p2StartH.x, p2EndH.z - p2StartH.z);
+    const d2G = Math.hypot(p2EndG.x - p2StartG.x, p2EndG.z - p2StartG.z);
+    check(
+      'L4 加入方 solo 移動（A）：雙端皆觀測到 P2 位移 > 0.4 m',
+      d2H > 0.4 && d2G > 0.4,
+      { d2H: +d2H.toFixed(2), d2G: +d2G.toFixed(2) },
+    );
+
+    // 雙端 solo 出招（J 輕攻、U 技能一）且雙方皆觀測到動作
+    const verifyDualAction = async (actorPeer, slot, keyCode, pattern) => {
+      let seenLocal = false;
+      let seenRemote = false;
+      const otherPeer = actorPeer === host ? guest : host;
+      for (let attempt = 0; attempt < 5 && !(seenLocal && seenRemote); attempt += 1) {
+        await actorPeer.page.keyboard.down(keyCode);
+        await sleep(60);
+        await actorPeer.page.keyboard.up(keyCode);
+        for (let k = 0; k < 8; k += 1) {
+          const [a, b] = await Promise.all([actorPeer.snap(), otherPeer.snap()]);
+          if (pattern.test(a.fighterDetail[slot].action)) seenLocal = true;
+          if (pattern.test(b.fighterDetail[slot].action)) seenRemote = true;
+          if (seenLocal && seenRemote) break;
+          await sleep(40);
+        }
+        await sleep(250);
+      }
+      return { seenLocal, seenRemote };
+    };
+    const hLight = await verifyDualAction(host, 0, 'KeyJ', /^light/);
+    const hSkill1 = await verifyDualAction(host, 0, 'KeyU', /^skill_1$/);
+    const gLight = await verifyDualAction(guest, 1, 'KeyJ', /^light/);
+    const gSkill1 = await verifyDualAction(guest, 1, 'KeyU', /^skill_1$/);
+    check(
+      'L4 雙端 solo 出招同步：房主／加入方各自按 J（輕攻）與 U（技能一）雙頁皆見對應動作',
+      hLight.seenLocal && hLight.seenRemote && hSkill1.seenLocal && hSkill1.seenRemote && gLight.seenLocal && gLight.seenRemote && gSkill1.seenLocal && gSkill1.seenRemote,
+      { hLight, hSkill1, gLight, gSkill1 },
+    );
+
+    // 加入方虛擬手把（pad 0 → slot 1）操控 P2
+    await guest.page.evaluate(() => window.__e2ePads.connect(0));
+    await sleep(450);
+    const gPill = await guest.page.locator('.hud-input-pill').innerText().catch(() => '');
+    let padMovedG = 0;
+    let padMovedH = 0;
+    for (const [axis, val] of [[0, -1], [0, 1], [1, -1]]) {
+      const bG = (await guest.snap()).fighterDetail[1];
+      const bH = (await host.snap()).fighterDetail[1];
+      await guest.page.evaluate(([a, v]) => window.__e2ePads.axis(0, a, v), [axis, val]);
+      await sleep(850);
+      await guest.page.evaluate((a) => window.__e2ePads.axis(0, a, 0), axis);
+      await sleep(100);
+      const aG = (await guest.snap()).fighterDetail[1];
+      const aH = (await host.snap()).fighterDetail[1];
+      padMovedG = Math.max(padMovedG, Math.hypot(aG.x - bG.x, aG.z - bG.z));
+      padMovedH = Math.max(padMovedH, Math.hypot(aH.x - bH.x, aH.z - bH.z));
+      if (padMovedG > 0.5 && padMovedH > 0.5) break;
+    }
+    let padAttack = false;
+    for (let i = 0; i < 5 && !padAttack; i += 1) {
+      await guest.page.evaluate(() => window.__e2ePads.button(0, 2, true));
+      await sleep(70);
+      await guest.page.evaluate(() => window.__e2ePads.button(0, 2, false));
+      for (let j = 0; j < 5; j += 1) {
+        if (/^light/.test((await guest.snap()).fighterDetail[1].action)) padAttack = true;
+        await sleep(40);
+      }
+    }
+    await guest.page.evaluate(() => window.__e2ePads.disconnect(0));
+    check(
+      'L4 加入方虛擬手把（pad 0 → slot 1）：HUD 顯示手把、左搖桿雙端移動 P2 > 0.5 m、X 鍵觸發輕攻',
+      /手把/.test(gPill) && padMovedG > 0.5 && padMovedH > 0.5 && padAttack,
+      { pill: gPill.slice(0, 60), padMovedG: +padMovedG.toFixed(2), padMovedH: +padMovedH.toFixed(2), padAttack },
+    );
+    await screenshot('09-pvp-battle');
+
+    // L6：房主 Esc 暫停 → 同步探針一致、加入方恢復鈕停用 → 房主恢復
+    await lanPauseResume(host, guest, check, { pauser: 'host', label: '桌機雙頁 L6 暫停' });
+
+    // L5：Lockstep 實戰（完整模式打完 BO3 驗結算同步；--quick 跑 8 秒同步驗證）
+    let fightStats;
+    let resultSync = null;
+    if (!QUICK) {
+      log('L5：桌機雙頁 BO3 Lockstep 實戰');
+      fightStats = await lanFight(host, guest, check, {
+        durationMs: 6 * 60 * 1000,
+        hostBot: createLanKeyboardBot(host, 0, 21),
+        guestBot: createLanKeyboardBot(guest, 1, 37),
+        stopWhen: (h, g) => h.screen === 'result' || g.screen === 'result' || h.phase === 'match_end' || g.phase === 'match_end',
+      });
+      // 等雙端播完 match_end 進入結算，同時紀錄 KO 慢動作
+      let minTs = fightStats.minTimeScale;
+      const endDeadline = Date.now() + 25000;
+      let [hRes, gRes] = await Promise.all([host.snap(), guest.snap()]);
+      while (Date.now() < endDeadline && (hRes.screen !== 'result' || gRes.screen !== 'result')) {
+        if (hRes.timeScale !== null) minTs = Math.min(minTs, hRes.timeScale);
+        if (gRes.timeScale !== null) minTs = Math.min(minTs, gRes.timeScale);
+        await sleep(80);
+        [hRes, gRes] = await Promise.all([host.snap(), guest.snap()]);
+      }
+      const hWinner = (hRes.roundWins?.[0] ?? 0) > (hRes.roundWins?.[1] ?? 0) ? 0 : (hRes.roundWins?.[1] ?? 0) > (hRes.roundWins?.[0] ?? 0) ? 1 : null;
+      const gWinner = (gRes.roundWins?.[0] ?? 0) > (gRes.roundWins?.[1] ?? 0) ? 0 : (gRes.roundWins?.[1] ?? 0) > (gRes.roundWins?.[0] ?? 0) ? 1 : null;
+      const delayBound = (hRes.lan?.inputDelayFrames ?? gRes.lan?.inputDelayFrames ?? 3) + 2;
+      const tickDiff =
+        typeof hRes.tick === 'number' && typeof gRes.tick === 'number' ? Math.abs(hRes.tick - gRes.tick) : Infinity;
+      resultSync = {
+        roundWins: hRes.roundWins,
+        hp: hRes.hp,
+        winner: hWinner,
+        hostTick: hRes.tick,
+        guestTick: gRes.tick,
+        tickDiff,
+        delayBound,
+        hostDesynced: Boolean(hRes.lan?.desynced),
+        guestDesynced: Boolean(gRes.lan?.desynced),
+      };
+      const exactResult =
+        hRes.screen === 'result' &&
+        gRes.screen === 'result' &&
+        !hRes.lan?.desynced &&
+        !gRes.lan?.desynced &&
+        JSON.stringify(hRes.roundWins) === JSON.stringify(gRes.roundWins) &&
+        JSON.stringify(hRes.hp) === JSON.stringify(gRes.hp) &&
+        hWinner !== null &&
+        hWinner === gWinner &&
+        tickDiff <= delayBound;
+      check(
+        'L5 BO3 Lockstep：全程零 desync、lastSyncedTick 單調遞增（無回退）、tick 速率 ≥ 50/s、waitingRemote < 10%',
+        fightStats.desyncCount === 0 &&
+          fightStats.syncedTickRange.monotonic &&
+          (fightStats.tickRate ?? 0) >= 50 &&
+          fightStats.waitingRatio < 0.1,
+        {
+          desyncCount: fightStats.desyncCount,
+          syncedTickRange: fightStats.syncedTickRange,
+          tickRate: fightStats.tickRate,
+          waitingRatio: fightStats.waitingRatio,
+          rtt: fightStats.rtt,
+          syncSamples: fightStats.syncSamples,
+        },
+      );
+      check(
+        `L5 BO3 結算雙端一致（roundWins、hp、勝者逐位相等，tick 差 ≤ D+2=${delayBound}；≥ 2 回合；KO 慢動作）`,
+        exactResult && fightStats.rounds.length >= 2 && Math.max(...(hRes.roundWins ?? [0, 0])) >= 2 && minTs < 1,
+        {
+          host: { screen: hRes.screen, roundWins: hRes.roundWins, hp: hRes.hp, winner: hWinner, tick: hRes.tick },
+          guest: { screen: gRes.screen, roundWins: gRes.roundWins, hp: gRes.hp, winner: gWinner, tick: gRes.tick },
+          tickDiff,
+          delayBound,
+          rounds: fightStats.rounds,
+          minTimeScale: minTs,
+        },
+      );
+      await screenshot('result-LAN_PvP');
+
+      // L7：結算投票（先單方再戰不推進 → 雙方同意重開第 1 回合 → 速戰進結算 → 房主點「重新選角」雙頁同回選角）
+      await lanResultVote(host, guest, check, { vote: 'rematch', label: '桌機雙頁 L7 再戰投票' });
+      await Promise.all([
+        host.waitFor((s) => s.phase === 'fighting', 'host rematch fighting', 20000),
+        guest.waitFor((s) => s.phase === 'fighting', 'guest rematch fighting', 20000),
+      ]);
+      const rematchQuick = await lanFight(host, guest, check, {
+        durationMs: 3 * 60 * 1000,
+        hostBot: createLanKeyboardBot(host, 0, 99, { aggressive: true }),
+        guestBot: null,
+        stopWhen: (h, g) => h.screen === 'result' && g.screen === 'result',
+      });
+      check(
+        'L7 再戰對局全程零 desync、lastSyncedTick 單調遞增並進入結算',
+        rematchQuick.desyncCount === 0 &&
+          rematchQuick.syncedTickRange.monotonic &&
+          rematchQuick.hostSnap.screen === 'result' &&
+          rematchQuick.guestSnap.screen === 'result',
+        {
+          desyncCount: rematchQuick.desyncCount,
+          syncedTickRange: rematchQuick.syncedTickRange,
+          hostScreen: rematchQuick.hostSnap.screen,
+          guestScreen: rematchQuick.guestSnap.screen,
+        },
+      );
+      await lanResultVote(host, guest, check, { vote: 'character_select', label: '桌機雙頁 L7 重新選角' });
+    } else {
+      fightStats = await lanFight(host, guest, check, {
+        durationMs: 8000,
+        hostBot: createLanKeyboardBot(host, 0, 21),
+        guestBot: createLanKeyboardBot(guest, 1, 37),
+      });
+      check(
+        'L5（quick）8 秒 Lockstep：零 desync、lastSyncedTick 單調遞增（無回退）、tick 速率 ≥ 50/s、waitingRemote < 10%',
+        fightStats.desyncCount === 0 &&
+          fightStats.syncedTickRange.monotonic &&
+          (fightStats.tickRate ?? 0) >= 50 &&
+          fightStats.waitingRatio < 0.1,
+        {
+          desyncCount: fightStats.desyncCount,
+          syncedTickRange: fightStats.syncedTickRange,
+          tickRate: fightStats.tickRate,
+          waitingRatio: fightStats.waitingRatio,
+          rtt: fightStats.rtt,
+        },
+      );
+    }
+
+    // L8：斷線與資源釋放（完整模式先跑 3 次連線→開戰 3 s→加入方離開循環，再執行最終關頁斷線）
+    const leakCycles = [];
+    if (!QUICK) {
+      for (let cycle = 1; cycle <= 3; cycle += 1) {
+        log(`L8 重連／離房循環 #${cycle}/3`);
+        if (cycle > 1) {
+          await lanConnect(host, guest, { check, label: `L8 循環 #${cycle}`, testWrongRole: false });
+        }
+        await lanSelect(host, guest, check, {
+          hostFighter: 'boxer',
+          guestFighter: 'barista',
+          stageId: 'coffee_roastery',
+          label: `L8 循環 #${cycle}`,
+        });
+        await sleep(3000);
+        const disc = await auditLanDisconnect(host, guest, check, { label: `L8 循環 #${cycle} 離房`, mode: 'leave' });
+        await host.tap('[data-lan-action="reset"]');
+        await host.waitFor((s) => s.screen === 'lan_lobby' && s.lan?.lobbyStep === 'choose', `L8 cycle ${cycle} reset`, 5000);
+        await sleep(400);
+        const hs = await host.snap();
+        const gl = await glLive();
+        const pc = await host.page.evaluate(() => window.__e2eLan?.snapshot?.() ?? null);
+        leakCycles.push({
+          cycle,
+          elapsedMs: disc.elapsedMs,
+          geometries: hs.render.geometries,
+          textures: hs.render.textures,
+          gl,
+          pc: pc && { created: pc.created, closed: pc.closed },
+        });
+      }
+      const firstC = leakCycles[0];
+      const lastC = leakCycles[leakCycles.length - 1];
+      check(
+        'L8 3 次離房循環：GPU（GL textures／buffers、three geometries）與 RTCPeerConnection 皆零成長',
+        lastC.gl.textures <= firstC.gl.textures &&
+          lastC.gl.buffers <= firstC.gl.buffers &&
+          lastC.geometries <= firstC.geometries &&
+          lastC.pc.created === lastC.pc.closed,
+        { first: firstC, last: lastC },
+      );
+
+      // 最後一輪開戰，供直接關閉加入方分頁驗證
+      await lanConnect(host, guest, { check, label: 'L8 關頁測試前連線', testWrongRole: false });
+      await lanSelect(host, guest, check, {
+        hostFighter: 'boxer',
+        guestFighter: 'barista',
+        stageId: 'coffee_roastery',
+        label: 'L8 關頁測試前開戰',
+      });
+      await sleep(2000);
+    }
+
+    // 最後一輪直接 guest.page.close() → 房主 ≤ 10 s 內進入 failed 面板
+    const closeDisc = await auditLanDisconnect(host, guest, check, { label: 'L8 關閉加入方分頁', mode: 'close' });
+    await finalizePeer(guest, check, { label: '桌機加入方 P2', checkN9: false, checkProxy: EMULATE_PROXY });
+    await guest.close();
+
+    // 房主點「返回大廳」→「← 返回模式」→「← 返回標題」，確認資源回歸基準與 N9
+    await host.tap('[data-lan-action="reset"]');
+    await host.waitFor((s) => s.screen === 'lan_lobby' && s.lan?.lobbyStep === 'choose', 'host back to choose', 5000);
+    await host.tap('[data-lan-action="back"]');
+    await waitScreen('mode_select');
+    await page.getByRole('button', { name: '← 返回標題', exact: true }).click();
+    await waitScreen('title');
+    await sleep(800);
+
+    const endSnap = await snap();
+    const endGl = await glLive();
+    const endPc = await page.evaluate(() => window.__e2eLan?.snapshot?.() ?? null);
+    check(
+      'L8 返回標題後資源釋放：three geometries／textures ≤ 5、GL live 回歸 LAN 前基準、N9 零殘留連線',
+      endSnap.render.geometries <= 5 &&
+        endSnap.render.textures <= 5 &&
+        endGl.textures <= lanBaseline.gl.textures &&
+        endGl.buffers <= lanBaseline.gl.buffers &&
+        Boolean(endPc && endPc.created === endPc.closed),
+      { render: endSnap.render, endGl, baselineGl: lanBaseline.gl, pc: endPc && { created: endPc.created, closed: endPc.closed } },
+    );
+
+    perf.lan = {
+      handshakeMs: conn.handshakeMs,
+      offerLen: conn.offerLen,
+      answerLen: conn.answerLen,
+      rtt: {
+        p50: fightStats.rtt.p50 ?? conn.rttMs,
+        max: fightStats.rtt.max ?? conn.rttMs,
+      },
+      inputLatencyMs,
+      tickRate: fightStats.tickRate,
+      waitingRatio: fightStats.waitingRatio,
+      syncSamples: fightStats.syncSamples,
+      syncedTickRange: fightStats.syncedTickRange,
+      resultSync,
+      candidates: host._lanNetStats,
+      leak: {
+        baselineGl: lanBaseline.gl,
+        cycles: leakCycles,
+        afterTitleGl: endGl,
+        afterTitleRender: { geometries: endSnap.render.geometries, textures: endSnap.render.textures },
+        pc: endPc && { created: endPc.created, closed: endPc.closed },
+        closeDisconnect: closeDisc,
+      },
+    };
+    log(`perf.lan: ${JSON.stringify(perf.lan)}`);
+  } finally {
+    await guest.close().catch(() => {});
   }
-  check('手把 X 鍵觸發輕攻擊', sawAttack);
-  // Start = 暫停 / 恢復
-  await page.evaluate(() => window.__e2ePads.button(0, 9, true));
-  await sleep(120);
-  await page.evaluate(() => window.__e2ePads.button(0, 9, false));
-  const paused = await waitFor((s) => s.paused, 'gamepad pause', 3000).then(() => true, () => false);
-  check('手把 Start 暫停', paused);
-  await sleep(400); // 放開後至少隔數幀再按（真人不可能 1 幀內連按兩次）
-  await page.evaluate(() => window.__e2ePads.button(0, 9, true));
-  await sleep(120);
-  await page.evaluate(() => window.__e2ePads.button(0, 9, false));
-  const resumed = await waitFor((s) => !s.paused, 'gamepad resume', 3000).then(() => true, () => false);
-  check('手把 Start 恢復', resumed);
-  await page.evaluate(() => window.__e2ePads.disconnect(0));
-  void before;
 }
 
 async function scenarioLeakLoop(stageCycle) {
@@ -1249,6 +1607,7 @@ async function main() {
     const context = await browser.newContext({ viewport: VIEWPORT, deviceScaleFactor: 1 });
     await context.addInitScript(pageInstrumentation);
     await context.addInitScript(e2eGuardsInit, { logCsp: false });
+    await context.addInitScript(lanGuardsInit);
     context.on('serviceworker', (w) => issues.serviceWorkers.push(w.url()));
     await context.addInitScript(() => {
       document.addEventListener('securitypolicyviolation', (e) => {
@@ -1296,10 +1655,12 @@ async function main() {
     page.on('requestfailed', (r) => issues.requestFailed.push(`${r.url()} ${r.failure()?.errorText ?? ''}`));
     page.on('response', (r) => {
       if (r.status() >= 400) issues.badStatus.push(`${r.status()} ${r.url()}`);
+      if (r.status() === 429) issues.status429.push(`429 ${r.url()}`);
     });
     page.on('request', (r) => {
       const url = new URL(r.url());
       if (url.protocol === 'data:' || url.protocol === 'blob:') return;
+      if (/\.wasm(\?|$)/i.test(url.pathname)) issues.wasmRequests.push(r.url());
       if (url.origin !== ORIGIN) issues.external.push(r.url());
       else requestedPaths.add(url.pathname);
     });
@@ -1402,80 +1763,15 @@ async function main() {
       aiStats['PvE進階'] = ai.result();
     }
 
-    // 8. Local PvP（新職業）：12 職業鏡像異色 → 職業拳擊手 vs 精品咖啡師 @ 工業風咖啡烘焙館
+    // 8. 區網雙頁 WebRTC PvP（L1–L8）：1366×768 × 2（含 12 職業鏡像異色、BO3 Lockstep、暫停、投票與斷線零洩漏）
     if (!QUICK) await clickButton('返回標題');
     else await pauseAnd('返回標題');
     await waitScreen('title');
-    await clickButton('開始對戰');
-    await waitScreen('mode_select');
-    await page.locator('.ui-mode-card', { hasText: '同機雙人對戰' }).click();
-    await waitScreen('character_select');
-    await checkRosterDock('選角列（PvP）');
-    await scenarioMirrorAlt();
-    await screenshot('08-pvp-mirror');
-    await rosterCard('boxer').getByRole('button', { name: 'P1', exact: true }).click();
-    await rosterCard('barista').getByRole('button', { name: 'P2', exact: true }).click();
-    await sleep(600);
-    await screenshot('08-pvp-select');
-    await clickButton('確認雙方並選場地 →');
-    let s = await waitScreen('stage_select');
-    check('PvP 選角：P1 職業拳擊手、P2 精品咖啡師', s.mode === 'pvp' && s.fighters[0] === 'boxer' && s.fighters[1] === 'barista', s.fighters);
-    await scenarioStageSelect('coffee_roastery', false);
-    await waitFor((x) => x.phase === 'fighting', 'pvp fighting', 15000);
-    // 單鍵盤雙人分區：先隔離測試移動與出招，再雙方同時亂鬥
-    const pos0 = (await snap()).fighterDetail;
-    await page.keyboard.down('KeyD');
-    await page.keyboard.down('ArrowLeft');
-    await sleep(1000);
-    await page.keyboard.up('KeyD');
-    await page.keyboard.up('ArrowLeft');
-    const pos1 = (await snap()).fighterDetail;
-    const d0 = Math.hypot(pos1[0].x - pos0[0].x, pos1[0].z - pos0[0].z);
-    const d1 = Math.hypot(pos1[1].x - pos0[1].x, pos1[1].z - pos0[1].z);
-    check('PvP 單鍵盤分區：P1（D）與 P2（←）同時按住皆可移動', d0 > 0.5 && d1 > 0.5, `P1 ${d0.toFixed(2)} m、P2 ${d1.toFixed(2)} m`);
-    const sawAction = async (slot, key, pattern) => {
-      for (let i = 0; i < 6; i += 1) {
-        await page.keyboard.down(key);
-        await sleep(60);
-        await page.keyboard.up(key);
-        for (let j = 0; j < 5; j += 1) {
-          if (pattern.test((await snap()).fighterDetail[slot].action)) return true;
-          await sleep(40);
-        }
-        await sleep(250);
-      }
-      return false;
-    };
-    check('PvP 分區出招：P1 F = 輕攻擊', await sawAction(0, 'KeyF', /^light/));
-    check('PvP 分區出招：P2 K = 輕攻擊', await sawAction(1, 'KeyK', /^light/));
-    const hpStart = (await snap()).hp;
-    const pvpBots = () => [
-      { bot: createBot('split_p1', 21), slot: 0 },
-      { bot: createBot('split_p2', 37), slot: 1 },
-    ];
-    // 近戰職業（拳擊手）需先貼近：最多 25 秒，雙方都受到傷害即停止
-    const pvpStart = Date.now();
-    s = await fight(pvpBots(), { durationMs: 25000, stopWhen: (x) => x?.hp && x.hp[0] < hpStart[0] && x.hp[1] < hpStart[1] });
-    check('PvP 雙方同時操作皆造成傷害', s.hp[0] < hpStart[0] && s.hp[1] < hpStart[1], `${hpStart} → ${s.hp}（${((Date.now() - pvpStart) / 1000).toFixed(1)} s）`);
-    await screenshot('09-pvp-battle');
-    await scenarioGamepad();
-    if (!QUICK) {
-      await playBo3(pvpBots(), 'PvP');
-      await clickButton('重新選角');
-      s = await waitScreen('character_select');
-      check('結算「重新選角」回到選角（PvP）', s.mode === 'pvp');
-    } else {
-      await pauseAnd('重新選角');
-      s = await waitScreen('character_select');
-      check('暫停「重新選角」回到選角（PvP）', s.mode === 'pvp');
-    }
-
-    // 9. 回標題後資源釋放
-    await page.getByRole('button', { name: /返回模式/ }).first().click();
-    await waitScreen('mode_select');
-    await page.getByRole('button', { name: '← 返回標題', exact: true }).click();
-    await waitScreen('title');
     await sleep(800);
+    const lanBaseline = { gl: await glLive(), render: (await snap()).render };
+    await scenarioLanDualPage(browser, context, lanBaseline);
+
+    // 9. 回標題後最終資源快照
     const endTitle = await snap();
     perf.titleAfterAll = { geometries: endTitle.render.geometries, textures: endTitle.render.textures, gl: await glLive(), heapMB: await heapMB(), heapAtModeSelectBeforeAdvanced: titleHeap };
     log(`回標題資源：${JSON.stringify(perf.titleAfterAll)}`);
@@ -1501,6 +1797,30 @@ async function main() {
     check('全程零 404／HTTP ≥ 400', issues.badStatus.length === 0, issues.badStatus.slice(0, 5).join(' | '));
     check('全程零失敗請求', issues.requestFailed.length === 0, issues.requestFailed.slice(0, 5).join(' | '));
     check('全程零外部網路請求（僅同源）', issues.external.length === 0, issues.external.slice(0, 5).join(' | '));
+    let lanGuardError = null;
+    const lanGuardState = page
+      ? await page.evaluate(() => window.__e2eLan?.snapshot?.() ?? null).catch((e) => {
+          lanGuardError = String(e?.message ?? e);
+          return null;
+        })
+      : null;
+    check(
+      '全程零 WebAssembly 呼叫與 .wasm 請求（N4）',
+      Boolean(lanGuardState) && lanGuardState.wasmCount === 0 && issues.wasmRequests.length === 0 && !issues.consoleErrors.some((m) => /\[E2E-WASM\]/.test(m)),
+      lanGuardState
+        ? { wasmCount: lanGuardState.wasmCount, wasmRequests: issues.wasmRequests }
+        : { error: lanGuardError ?? 'missing __e2eLan snapshot', wasmRequests: issues.wasmRequests },
+    );
+    check(
+      '全程 RTCPeerConnection 皆 iceServers: [] 且零殘留（N1／N9）',
+      Boolean(lanGuardState) &&
+        lanGuardState.iceServerViolations.length === 0 &&
+        lanGuardState.configs.every((c) => c.iceServersLen === 0 && !c.hasStunTurn) &&
+        lanGuardState.created === lanGuardState.closed,
+      lanGuardState
+        ? { created: lanGuardState.created, closed: lanGuardState.closed, violations: lanGuardState.iceServerViolations }
+        : { error: lanGuardError ?? 'missing __e2eLan snapshot' },
+    );
     if (EMULATE_PROXY) {
       check(`同時進行中的請求不超過預覽代理上限（< ${PROXY_MAX_INFLIGHT}），零 429`, proxyStats.rejected429 === 0, proxyStats);
     }

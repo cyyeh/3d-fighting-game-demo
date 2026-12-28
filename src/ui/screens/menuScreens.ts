@@ -4,9 +4,9 @@
 
 import { ROSTER, ROSTER_ORDER } from '../../data/roster';
 import { STAGES, STAGE_ORDER } from '../../data/stages';
-import type { InputStatus, InstallUiState, MatchSummary, UiIntent } from '../../game/contracts';
+import type { InputStatus, InstallUiState, LanStatus, MatchSummary, UiIntent } from '../../game/contracts';
 import { ARENA_GEOMETRY } from '../../types/stage';
-import type { FighterId, GameMode, StageId } from '../../types/combat';
+import type { FighterId, GameMode, PlayerSlot, StageId } from '../../types/combat';
 import {
   button,
   clearElement,
@@ -21,6 +21,7 @@ import {
   shouldShowTitleInstallHint,
 } from '../installGuideModel';
 import { createInstallMiniIcon } from '../installGuideView';
+import { formatLanBadge, formatLanVoteSummary } from '../lanModel';
 import type { GuideTabId } from '../modals';
 import { pickRandomStage, stepStageSelection, type GridNavDirection } from '../selectState';
 
@@ -30,6 +31,7 @@ export interface MenuScreenContext {
   openGuide(tab?: GuideTabId, fighter?: FighterId): void;
   getInputStatus(): InputStatus;
   getInstallState(): InstallUiState;
+  getLanStatus(): LanStatus | null;
 }
 
 export interface InputAwareScreenHandle {
@@ -44,6 +46,12 @@ export interface TitleScreenHandle extends InputAwareScreenHandle {
 export interface StageSelectHandle {
   readonly element: HTMLElement;
   handleKeyDown(event: KeyboardEvent): boolean;
+  syncLanStatus(status: LanStatus | null): void;
+}
+
+export interface ResultScreenHandle {
+  readonly element: HTMLElement;
+  syncLanStatus(status: LanStatus | null): void;
 }
 
 export interface LoadingScreenHandle {
@@ -317,6 +325,7 @@ export function renderModeSelectScreen(ctx: MenuScreenContext): InputAwareScreen
     readonly title: string;
     readonly desc: string;
     readonly bullets: readonly string[];
+    readonly cta?: string;
     readonly tone: 'pve-basic' | 'pve-adv' | 'pvp';
     readonly onSelect: () => void;
   }): HTMLButtonElement =>
@@ -337,7 +346,7 @@ export function renderModeSelectScreen(ctx: MenuScreenContext): InputAwareScreen
             className: 'ui-mode-bullets',
             children: opts.bullets.map((b) => el('li', { text: b })),
           }),
-          el('span', { className: 'ui-mode-cta', text: '進入選角 →' }),
+          el('span', { className: 'ui-mode-cta', text: opts.cta ?? '進入選角 →' }),
         ],
       },
     );
@@ -362,14 +371,15 @@ export function renderModeSelectScreen(ctx: MenuScreenContext): InputAwareScreen
         onSelect: () => ctx.emit({ type: 'select_mode', mode: 'pve', aiDifficulty: 'advanced' }),
       }),
       makeModeCard({
-        tag: 'LOCAL MULTIPLAYER · PvP',
-        title: '同機雙人對戰',
-        desc: '雙人同螢幕熱血對決！單一動態鎖定鏡頭完整框住雙方，不做分割畫面。',
+        tag: 'LAN P2P MULTIPLAYER · PvP',
+        title: '同區網雙人對戰',
+        desc: '兩台裝置連同一 Wi-Fi／區網直連對決！純前端 WebRTC P2P 免伺服器，各機單一動態鎖定鏡頭不做分割畫面。',
         bullets: [
-          '支援單鍵盤左右分區（P1 左區 / P2 右區）',
-          '自動合併偵測瀏覽器 Gamepad 遊戲手把（行動裝置亦可外接）',
-          '選角畫面支援雙人即時同步選擇與鏡像變色',
+          '內嵌 QR Code 掃碼與精簡連線碼複製貼上即可直連',
+          '房主 P1 與加入方 P2 各機獨立使用單人鍵盤、手把或行動觸控',
+          '雙端即時同步選角、選場地、暫停與 BO3 鎖步對戰',
         ],
+        cta: '進入區網大廳 →',
         tone: 'pvp',
         onSelect: () => ctx.emit({ type: 'select_mode', mode: 'pvp', aiDifficulty: null }),
       }),
@@ -380,7 +390,7 @@ export function renderModeSelectScreen(ctx: MenuScreenContext): InputAwareScreen
     `目前裝置：P1 ${status.players[0].label}｜P2 ${status.players[1].label}`;
   const formatModeGpText = (status: InputStatus): string => {
     if (status.gamepads.length > 0) {
-      return `已連線手把 ${status.gamepads.length} 支（可於設定切換 P1/P2 優先順序）`;
+      return `已連線手把 ${status.gamepads.length} 支（自動對應本機玩家）`;
     }
     return status.players[0].touch
       ? '提示：支援橫向多點觸控，亦可外接手把或鍵盤'
@@ -415,14 +425,33 @@ export function renderStageSelectScreen(
     readonly mode: GameMode;
     readonly fighters: readonly [FighterId, FighterId];
     readonly selected: StageId | null;
+    readonly localSlot: PlayerSlot;
   },
 ): StageSelectHandle {
   const hover = (): void => ctx.emit({ type: 'ui_sound', cue: 'hover' });
-  let selectedId: StageId = data.selected ?? ROSTER[data.fighters[0]].homeStage;
+  const isLan = data.mode === 'pvp';
+  const isGuest = isLan && data.localSlot === 1;
+  const initialLan = isLan ? ctx.getLanStatus() : null;
+  let selectedId: StageId =
+    (isGuest ? initialLan?.stageCursor : null) ?? data.selected ?? ROSTER[data.fighters[0]].homeStage;
 
-  const root = el('section', { className: 'ui-screen ui-screen-stage' });
+  const root = el('section', { className: `ui-screen ui-screen-stage${isGuest ? ' is-lan-guest' : ''}` });
   const cardsContainer = el('div', { className: 'ui-stage-grid' });
   const detailPanel = el('aside', { className: 'ui-stage-detail' });
+
+  const lanPill = isLan
+    ? el('span', {
+        className: 'ui-lan-header-pill ui-mono-value',
+        text: initialLan ? formatLanBadge(initialLan) : '區網連線中',
+      })
+    : null;
+
+  const p1MatchupLabel = isLan
+    ? `${data.localSlot === 0 ? '你' : '對手'} (P1) ${ROSTER[data.fighters[0]].name}`
+    : `P1 ${ROSTER[data.fighters[0]].name}`;
+  const p2MatchupLabel = isLan
+    ? `${data.localSlot === 1 ? '你' : '對手'} (P2) ${ROSTER[data.fighters[1]].name}`
+    : `CPU ${ROSTER[data.fighters[1]].name}`;
 
   const header = el('header', {
     className: 'ui-topbar',
@@ -430,14 +459,27 @@ export function renderStageSelectScreen(
       el('div', {
         className: 'ui-topbar-left',
         children: [
-          button('← 返回選角', 'ui-btn ui-btn-ghost ui-btn-sm', () => {
-            ctx.emit({ type: 'ui_sound', cue: 'back' });
-            ctx.emit({ type: 'back' });
-          }, { onHover: hover }),
+          button(
+            isGuest ? '← 請求返回選角' : '← 返回選角',
+            'ui-btn ui-btn-ghost ui-btn-sm',
+            () => {
+              ctx.emit({ type: 'ui_sound', cue: 'back' });
+              ctx.emit({ type: 'back' });
+            },
+            { onHover: hover },
+          ),
           el('div', {
             children: [
-              el('div', { className: 'ui-kicker', text: `SELECT ARENA · ${STAGE_ORDER.length}` }),
-              el('h2', { className: 'ui-page-title', text: '選擇對戰場地' }),
+              el('div', {
+                className: 'ui-kicker',
+                text: isGuest
+                  ? `LAN GUEST · 跟隨房主即時預覽（${STAGE_ORDER.length} 張場地）`
+                  : `SELECT ARENA · ${STAGE_ORDER.length}`,
+              }),
+              el('h2', {
+                className: 'ui-page-title',
+                text: isGuest ? '檢視房主選擇場地' : '選擇對戰場地',
+              }),
             ],
           }),
         ],
@@ -445,17 +487,26 @@ export function renderStageSelectScreen(
       el('div', {
         className: 'ui-matchup-pill',
         children: [
-          el('span', { className: 'is-p1', text: `P1 ${ROSTER[data.fighters[0]].name}` }),
+          el('span', { className: 'is-p1', text: p1MatchupLabel }),
           el('span', { className: 'ui-vs', text: 'VS' }),
-          el('span', {
-            className: 'is-p2',
-            text: `${data.mode === 'pve' ? 'CPU' : 'P2'} ${ROSTER[data.fighters[1]].name}`,
-          }),
+          el('span', { className: 'is-p2', text: p2MatchupLabel }),
         ],
       }),
       el('div', {
         className: 'ui-topbar-right',
         children: [
+          lanPill,
+          isLan
+            ? button(
+                '離開房間',
+                'ui-btn ui-btn-ghost ui-btn-sm',
+                () => {
+                  ctx.emit({ type: 'ui_sound', cue: 'back' });
+                  ctx.emit({ type: 'lan_leave' });
+                },
+                { onHover: hover, attrs: { 'data-lan-action': 'leave' } },
+              )
+            : null,
           button('操作教學', 'ui-btn ui-btn-secondary ui-btn-sm', () => {
             ctx.emit({ type: 'ui_sound', cue: 'confirm' });
             ctx.openGuide('controls');
@@ -477,6 +528,12 @@ export function renderStageSelectScreen(
       inline: 'nearest',
       instant,
     });
+  };
+
+  const emitHostStageCursor = (): void => {
+    if (isLan && !isGuest) {
+      ctx.emit({ type: 'lan_stage_cursor', stageId: selectedId });
+    }
   };
 
   const renderDetail = (): void => {
@@ -535,17 +592,20 @@ export function renderStageSelectScreen(
         }),
       ],
     });
-    detailPanel.append(
-      detailBody,
-      el('div', {
-        className: 'ui-stage-actions',
-        children: [
+
+    const actionChildren: HTMLElement[] = isGuest
+      ? [
+          el('span', { className: 'ui-lan-guest-wait-note', text: '由房主（P1）決定場地並開戰' }),
+          button('等待房主開戰…', 'ui-btn ui-btn-secondary', () => {}, { disabled: true }),
+        ]
+      : [
           button(
             '隨機場地',
             'ui-btn ui-btn-secondary',
             () => {
               selectedId = pickRandomStage(selectedId, Math.random());
               ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+              emitHostStageCursor();
               syncSelection(true);
             },
             { onHover: hover },
@@ -559,7 +619,13 @@ export function renderStageSelectScreen(
             },
             { onHover: hover },
           ),
-        ],
+        ];
+
+    detailPanel.append(
+      detailBody,
+      el('div', {
+        className: 'ui-stage-actions',
+        children: actionChildren,
       }),
     );
     detailBody.scrollTop = 0;
@@ -584,17 +650,22 @@ export function renderStageSelectScreen(
     const isSelected = id === selectedId;
     const card = button(
       stage.name,
-      `ui-stage-card ${isSelected ? 'is-selected' : ''}`,
+      `ui-stage-card ${isSelected ? 'is-selected' : ''}${isGuest ? ' is-readonly' : ''}`,
       () => {
+        if (isGuest) return;
         if (selectedId !== id) {
           selectedId = id;
           ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+          emitHostStageCursor();
           syncSelection(true);
         }
       },
       {
-        onHover: hover,
-        attrs: { 'aria-pressed': String(isSelected) },
+        onHover: isGuest ? undefined : hover,
+        attrs: {
+          'aria-pressed': String(isSelected),
+          ...(isGuest ? { 'aria-disabled': 'true' } : {}),
+        },
         children: [
           el('div', {
             className: `ui-stage-banner is-${id}`,
@@ -625,6 +696,7 @@ export function renderStageSelectScreen(
   }
 
   renderDetail();
+  emitHostStageCursor();
 
   const layout = el('div', {
     className: 'ui-stage-layout',
@@ -637,18 +709,31 @@ export function renderStageSelectScreen(
   }
 
   const navigateStage = (direction: GridNavDirection): void => {
+    if (isGuest) return;
     const cols = measureGridColumns(cardsContainer);
     const next = stepStageSelection(selectedId, direction, cols);
     if (next !== selectedId) {
       selectedId = next;
       ctx.emit({ type: 'ui_sound', cue: 'hover' });
+      emitHostStageCursor();
       syncSelection(true);
     }
   };
 
   return {
     element: root,
+    syncLanStatus(status) {
+      if (!isLan) return;
+      if (lanPill) {
+        setTextIfChanged(lanPill, status ? formatLanBadge(status) : '區網連線中');
+      }
+      if (isGuest && status?.stageCursor && status.stageCursor !== selectedId) {
+        selectedId = status.stageCursor;
+        syncSelection(true);
+      }
+    },
     handleKeyDown(event) {
+      if (isGuest) return false;
       if (event.code === 'ArrowRight' || event.code === 'KeyD') {
         navigateStage('right');
         return true;
@@ -669,6 +754,7 @@ export function renderStageSelectScreen(
         if (event.repeat) return true;
         selectedId = pickRandomStage(selectedId, Math.random());
         ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+        emitHostStageCursor();
         syncSelection(true);
         return true;
       }
@@ -720,26 +806,41 @@ export function renderLoadingScreen(initialLabel: string): LoadingScreenHandle {
   };
 }
 
-export function renderResultScreen(ctx: MenuScreenContext, summary: MatchSummary): HTMLElement {
+export function renderResultScreen(
+  ctx: MenuScreenContext,
+  summary: MatchSummary,
+  localSlot: PlayerSlot = 0,
+): ResultScreenHandle {
   const hover = (): void => ctx.emit({ type: 'ui_sound', cue: 'hover' });
   const p1 = summary.players[0];
   const p2 = summary.players[1];
   const p1Spec = ROSTER[p1.fighterId];
   const p2Spec = ROSTER[p2.fighterId];
   const stage = STAGES[summary.stageId];
+  const isLan = summary.mode === 'pvp';
 
-  const p2Tag = p2.controller === 'ai' ? 'CPU' : 'P2';
-  const modeLabel =
-    summary.mode === 'pvp'
-      ? 'Local PvP 雙人對戰'
-      : `PvE 單人對戰・${summary.aiDifficulty === 'advanced' ? '進階 AI' : '基礎 AI'}`;
+  const p1Tag = isLan ? (localSlot === 0 ? '你 (P1)' : '對手 (P1)') : 'P1';
+  const p2Tag = isLan
+    ? localSlot === 1
+      ? '你 (P2)'
+      : '對手 (P2)'
+    : p2.controller === 'ai'
+      ? 'CPU'
+      : 'P2';
+  const modeLabel = isLan
+    ? '區網對戰'
+    : `PvE 單人對戰・${summary.aiDifficulty === 'advanced' ? '進階 AI' : '基礎 AI'}`;
 
   const headline =
     summary.winner === null
       ? '平手・勢均力敵'
-      : summary.winner === 0
-        ? `P1 ${p1Spec.name} 獲得勝利`
-        : `${p2Tag} ${p2Spec.name} 獲得勝利`;
+      : isLan
+        ? summary.winner === localSlot
+          ? `你（P${localSlot + 1} ${ROSTER[summary.players[localSlot].fighterId].name}）獲得勝利`
+          : `對手（P${summary.winner + 1} ${ROSTER[summary.players[summary.winner].fighterId].name}）獲得勝利`
+        : summary.winner === 0
+          ? `P1 ${p1Spec.name} 獲得勝利`
+          : `${p2Tag} ${p2Spec.name} 獲得勝利`;
 
   const makePlayerCard = (
     slot: 0 | 1,
@@ -797,7 +898,7 @@ export function renderResultScreen(ctx: MenuScreenContext, summary: MatchSummary
         r.winner === null
           ? '平手'
           : r.winner === 0
-            ? `P1 ${p1Spec.name}`
+            ? `${p1Tag} ${p1Spec.name}`
             : `${p2Tag} ${p2Spec.name}`;
       return el('div', {
         className: 'ui-round-row',
@@ -814,49 +915,83 @@ export function renderResultScreen(ctx: MenuScreenContext, summary: MatchSummary
     }),
   });
 
-  const actions = el('div', {
-    className: 'ui-result-actions',
-    children: [
+  const voteBanner = el('div', {
+    className: `ui-lan-vote-banner${isLan ? '' : ' is-hidden'}`,
+    attrs: { role: 'status', 'aria-live': 'polite' },
+  });
+
+  const rematchBtn = button(
+    '再戰一場',
+    'ui-btn ui-btn-primary ui-btn-lg',
+    () => {
+      ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+      ctx.emit({ type: 'rematch' });
+    },
+    { onHover: hover },
+  );
+  const reselectFightersBtn = button(
+    '重新選角',
+    'ui-btn ui-btn-secondary ui-btn-lg',
+    () => {
+      ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+      ctx.emit({ type: 'reselect_fighters' });
+    },
+    { onHover: hover },
+  );
+  const reselectStageBtn = button(
+    '更換場地',
+    'ui-btn ui-btn-secondary ui-btn-lg',
+    () => {
+      ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+      ctx.emit({ type: 'reselect_stage' });
+    },
+    { onHover: hover },
+  );
+
+  const actionChildren: HTMLElement[] = [rematchBtn, reselectFightersBtn, reselectStageBtn];
+  if (isLan) {
+    actionChildren.push(
       button(
-        '再戰一場',
-        'ui-btn ui-btn-primary ui-btn-lg',
-        () => {
-          ctx.emit({ type: 'ui_sound', cue: 'confirm' });
-          ctx.emit({ type: 'rematch' });
-        },
-        { onHover: hover },
-      ),
-      button(
-        '重新選角',
-        'ui-btn ui-btn-secondary ui-btn-lg',
-        () => {
-          ctx.emit({ type: 'ui_sound', cue: 'confirm' });
-          ctx.emit({ type: 'reselect_fighters' });
-        },
-        { onHover: hover },
-      ),
-      button(
-        '更換場地',
-        'ui-btn ui-btn-secondary ui-btn-lg',
-        () => {
-          ctx.emit({ type: 'ui_sound', cue: 'confirm' });
-          ctx.emit({ type: 'reselect_stage' });
-        },
-        { onHover: hover },
-      ),
-      button(
-        '返回標題',
+        '離開房間',
         'ui-btn ui-btn-ghost ui-btn-lg',
         () => {
           ctx.emit({ type: 'ui_sound', cue: 'back' });
-          ctx.emit({ type: 'to_title' });
+          ctx.emit({ type: 'lan_leave' });
         },
-        { onHover: hover },
+        { onHover: hover, attrs: { 'data-lan-action': 'leave' } },
       ),
-    ],
+    );
+  }
+  actionChildren.push(
+    button(
+      '返回標題',
+      'ui-btn ui-btn-ghost ui-btn-lg',
+      () => {
+        ctx.emit({ type: 'ui_sound', cue: 'back' });
+        ctx.emit({ type: 'to_title' });
+      },
+      { onHover: hover },
+    ),
+  );
+
+  const actions = el('div', {
+    className: 'ui-result-actions',
+    children: actionChildren,
   });
 
-  return el('section', {
+  const applyLanStatus = (status: LanStatus | null): void => {
+    if (!isLan) return;
+    const votes = status?.votes ?? [null, null];
+    setTextIfChanged(voteBanner, formatLanVoteSummary(votes, localSlot));
+    const myVote = votes[localSlot];
+    rematchBtn.classList.toggle('is-voted', myVote === 'rematch');
+    reselectFightersBtn.classList.toggle('is-voted', myVote === 'character_select');
+    reselectStageBtn.classList.toggle('is-voted', myVote === 'stage_select');
+  };
+
+  applyLanStatus(ctx.getLanStatus());
+
+  const element = el('section', {
     className: 'ui-screen ui-screen-result',
     children: [
       el('div', {
@@ -876,14 +1011,20 @@ export function renderResultScreen(ctx: MenuScreenContext, summary: MatchSummary
           el('div', {
             className: 'ui-result-grid',
             children: [
-              makePlayerCard(0, p1, p1Spec, 'P1'),
+              makePlayerCard(0, p1, p1Spec, p1Tag),
               makePlayerCard(1, p2, p2Spec, p2Tag),
             ],
           }),
           roundsList,
+          voteBanner,
           actions,
         ],
       }),
     ],
   });
+
+  return {
+    element,
+    syncLanStatus: applyLanStatus,
+  };
 }

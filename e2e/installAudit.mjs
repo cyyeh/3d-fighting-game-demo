@@ -562,22 +562,36 @@ async function waitGuide(page, predicate, timeout = 3000) {
   return st;
 }
 
+/** 開啟教學彈窗當下立刻擷取的初始狀態（避免開窗與 auditInstallGuide 之間的其他檢核耗時超過 4.2 s 自動換步造成競態）。 */
+const INITIAL_GUIDE_STATE = new WeakMap();
+
+async function captureInitialGuideState(page) {
+  const st = await waitGuide(page, (x) => x.platform !== undefined);
+  if (st) INITIAL_GUIDE_STATE.set(page, st);
+  else INITIAL_GUIDE_STATE.delete(page);
+}
+
 export async function openGuideFromBanner(page, tap) {
+  INITIAL_GUIDE_STATE.delete(page);
   await press(page, `${BANNER} [data-install-action="open-guide"]`, tap);
   await page.locator(GUIDE_ROOT).first().waitFor({ state: 'visible', timeout: 5000 });
+  await captureInitialGuideState(page);
 }
 
 /** 從標題「操作教學與出招表」開啟，再點「加入主畫面」常駐分頁。 */
 export async function openGuideFromMenu(page, tap, scope = '.ui-screen-title') {
+  INITIAL_GUIDE_STATE.delete(page);
   const btn = page.locator(scope).getByRole('button', { name: '操作教學與出招表', exact: true }).first();
   if (tap) await btn.tap();
   else await btn.click();
   await page.locator(`${MODAL} [data-guide-tab]`).first().waitFor({ state: 'visible', timeout: 5000 });
   await press(page, `${MODAL} [data-guide-tab="install"]`, tap);
   await page.locator(GUIDE_ROOT).first().waitFor({ state: 'visible', timeout: 5000 });
+  await captureInitialGuideState(page);
 }
 
 export async function closeGuide(page, tap) {
+  INITIAL_GUIDE_STATE.delete(page);
   const btn = page.locator(`${MODAL} button.ui-btn-ghost`, { hasText: /^關閉$/ }).first();
   if (tap) await btn.tap();
   else await btn.click();
@@ -590,7 +604,9 @@ export async function closeGuide(page, tap) {
  */
 export async function auditInstallGuide(page, check, { label, tap, expect, autoAdvance = false, reducedMotion = false }) {
   const other = expect.platform === 'ios' ? 'android' : 'ios';
-  let st = await waitGuide(page, (x) => x.platform !== undefined);
+  const captured = INITIAL_GUIDE_STATE.get(page) ?? null;
+  INITIAL_GUIDE_STATE.delete(page);
+  let st = captured ?? (await waitGuide(page, (x) => x.platform !== undefined));
   check(`${label}：操作教學「加入主畫面」常駐分頁開啟（aria-selected、tabpanel 內含教學）`, Boolean(st && st.tabSelected === 'true' && st.inPanel), st && { tab: st.tabSelected, inPanel: st.inPanel });
   check(
     `${label}：預設顯示 ${PLATFORM_NAME[expect.platform]} 3 步驟動畫教學（步驟 1、場景 ${expect.scene1}）`,
@@ -616,6 +632,12 @@ export async function auditInstallGuide(page, check, { label, tap, expect, autoA
     await press(page, `${GUIDE_ROOT} [data-install-action="toggle-play"]`, tap);
     st = await waitGuide(page, (x) => x.playing === 'false');
     check(`${label}：暫停鈕停住步驟與 SVG 動畫（data-playing=false、animation-play-state paused）`, st?.playing === 'false' && st.paused && st.playPressed === 'false' && st.dotPlayState === 'paused', st && { playing: st.playing, playState: st.dotPlayState });
+    // 若於開窗後、暫停前的外部檢核（如全頁 backdrop-filter 掃描）耗時逾 4.2 s 而自動切至後續步驟，
+    // 暫停後切回步驟 1 再逐一走查 1→2→3（開窗預設步驟 1 已由上方 captured 初始快照嚴格驗證）。
+    if (!reducedMotion && st?.step !== '1') {
+      await press(page, `${GUIDE_ROOT} [data-install-dot="1"]`, tap);
+      st = await waitGuide(page, (x) => x.step === '1');
+    }
   }
 
   const layoutIssues = [];

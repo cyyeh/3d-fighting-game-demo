@@ -15,6 +15,7 @@ import { WEBGL_UNAVAILABLE_MESSAGE, shadowMapSizeForQuality } from '../render/re
 import { createViewportWatcher, viewportCssVars } from '../render/viewport';
 import { AUDIO_UNLOCK_EVENTS, createAudioSystem } from '../audio/index';
 import { createGameUi } from '../ui/index';
+import { createLanHost, joinLanHost } from '../net/index';
 import { FIGHTER_IDS, type DeepReadonly, type FighterId, type FighterState, type StageId } from '../types/combat';
 import { INPUT_BUTTONS, type InputButton } from '../types/input';
 import type {
@@ -30,6 +31,7 @@ import type {
   InstallDebugSnapshot,
   InstallEnvironment,
   InstallUiState,
+  LanDebugSnapshot,
   NormalizedRect,
   ShowroomView,
   UiIntent,
@@ -60,6 +62,7 @@ import {
 import {
   INITIAL_FLOW,
   isBattleScreen,
+  isLanRoom,
   reduceFlow,
   screenModelFor,
   usesShowroom,
@@ -77,6 +80,7 @@ import {
   type SlotInput,
   type SlotInputPlan,
 } from './input';
+import { createLanController, type LanController } from './lan';
 import { clampFrameSeconds } from './loop';
 import { isAbortError, loadBattleSession, variantsFor, type BattleSession, type BattleSessionDeps } from './session';
 import { defaultSettingsFor, loadSettings, sanitizeSettings, saveSettings, type SettingsStorage } from './settings';
@@ -127,6 +131,8 @@ export interface GameDebugSnapshot {
   audioState: string;
   /** 加入主畫面：OS／形態／瀏覽器情境／standalone、標題提示與一鍵安裝狀態（唯讀複本）。 */
   install: InstallDebugSnapshot;
+  /** 區網對戰：連線、Lockstep 與暫停狀態（唯讀複本；非區網時 role 為 null、connectionState 為 'idle'）。 */
+  lan: LanDebugSnapshot;
 }
 
 export interface GameDebugTouch {
@@ -187,6 +193,24 @@ function readGamepads(): (Gamepad | null)[] {
 
 function randomSeed(): number {
   return Math.floor(Math.random() * 0x7fffffff);
+}
+
+/** 區網房主分發的對局種子（uint32）。 */
+function randomUint32(): number {
+  return Math.floor(Math.random() * 0x100000000);
+}
+
+/**
+ * 區網握手用的版本識別：本模組所在 chunk 的檔名（正式建置含內容雜湊；開發伺服器為原始檔名）。
+ * 雙方載入的建置不同時 src/net 會回報 build_mismatch，避免不同版本的模擬互連後才 desync。
+ */
+function lanBuildId(): string {
+  try {
+    const name = new URL(import.meta.url).pathname.split('/').pop() ?? '';
+    return name.slice(0, 64);
+  } catch {
+    return '';
+  }
 }
 
 const DEBUG_CHEST_HEIGHT = 1.15;
@@ -271,6 +295,8 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
   let frameFailed = false;
   let disposed = false;
   let viewportBox: ViewportBox | null = null;
+  /** 最近一次 ui.show() 的畫面（updateLanLobby 只能在大廳畫面顯示中呼叫）。 */
+  let shownScreen: FlowState['screen'] | null = null;
 
   const inputConfig = defaultInputConfig();
   // 觸控控制器全程一個：UI 覆層寫入、P1 的觸控 provider 讀取。先停用，由 syncTouch() 依畫面狀態開關。
@@ -295,6 +321,39 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
   const audio = makeAudio({ masterVolume: settings.masterVolume, muted: settings.muted });
   const ui = makeUi(hosts.uiHost, { onIntent: (intent) => handleIntent(intent) });
   ui.setSettings(settings);
+
+  // ---------------------------------------------------------------------------
+  // 區網對戰：LanPeer 與 Lockstep 只由 lan 控制器持有；本檔依它發出的流程事件載入／釋放資源
+  // ---------------------------------------------------------------------------
+
+  const lan: LanController = createLanController(
+    {
+      createHost: createLanHost,
+      joinHost: joinLanHost,
+      random: randomUint32,
+      build: lanBuildId(),
+      timers: {
+        setTimeout: (callback, ms) => window.setTimeout(callback, ms),
+        clearTimeout: (handle) => window.clearTimeout(handle as number),
+      },
+    },
+    {
+      getFlow: () => flow,
+      dispatch: (event) => dispatch(event),
+      onLobby: (lobby) => {
+        if (!disposed && shownScreen === 'lan_lobby' && flow.screen === 'lan_lobby') ui.updateLanLobby(lobby);
+      },
+      onStatus: (status) => {
+        if (disposed) return;
+        ui.setLanStatus(status);
+        // 本機已載入完成、還在等對手：沿用載入畫面顯示等待文字。
+        if (status?.wait === 'loading' && flow.screen === 'loading') ui.setLoading(1, '等待對手載入完成…');
+      },
+      canPause: () => canTogglePause(),
+    },
+  );
+  /** 區網房間內（已連線）：暫停、再戰與換頁都走 lan 控制器。 */
+  const lanRoom = (): boolean => lan.connected && isLanRoom(flow);
 
   // ---------------------------------------------------------------------------
   // 加入主畫面：安裝環境、標題提示持久化關閉、beforeinstallprompt／appinstalled、display-mode 變化
@@ -346,8 +405,12 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
   // 輸入狀態、觸控與手把
   // ---------------------------------------------------------------------------
 
-  /** P1 一律規劃觸控來源：觸控停用時該來源輸出中立，切換設定不需重建 BattleSession。 */
-  const currentPlans = () => planInputs(flow.mode, settings.gamepadOrder, { touch: true });
+  /**
+   * 本機欄位一律規劃觸控來源（PvE 與房主為 P1、加入方為 P2）：觸控停用時該來源輸出中立，
+   * 切換設定不需重建 BattleSession。區網對手欄位沒有本機來源。
+   */
+  const currentPlans = () =>
+    planInputs(flow.mode, settings.gamepadOrder, { touch: true, localSlot: flow.localSlot });
   const touchActive = (): boolean => resolveTouchActive(settings.touchControls, device);
   /** 觸控裝置處於直向：UI 顯示橫屏引導，對戰自動暫停且不接受觸控輸入。 */
   const portraitBlocked = (): boolean =>
@@ -381,16 +444,31 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
 
   const pauseWatcher = createPadPauseWatcher();
   const canTogglePause = (): boolean => flow.screen === 'battle' && !!session && session.state.phase !== 'match_end';
-  /** 直向引導或 context 遺失期間對戰不得繼續：尚未暫停就暫停。 */
+  /** Esc／手把 Start。區網：只切換本機的暫停旗標（對手暫停時本機不能代為恢復）。 */
+  const togglePause = (): void => {
+    if (!lanRoom()) {
+      dispatch({ type: 'toggle_pause' });
+      return;
+    }
+    const before = lan.localPaused;
+    lan.togglePause();
+    if (lan.localPaused !== before) audio.playUi(lan.localPaused ? 'pause' : 'resume');
+  };
+  /** 直向引導或 context 遺失期間對戰不得繼續：尚未暫停就暫停（區網：本機尚未暫停就送出暫停）。 */
   const enforcePause = (): void => {
+    const portrait = portraitBlocked();
+    const contextLost = gameRenderer?.contextLost === true;
+    const inRoom = lanRoom();
     const hold = shouldAutoPause({
       screen: flow.screen,
-      paused: flow.paused,
-      portrait: portraitBlocked(),
-      contextLost: gameRenderer?.contextLost === true,
+      paused: inRoom ? lan.localPaused : flow.paused,
+      portrait,
+      contextLost,
       canPause: canTogglePause(),
     });
-    if (hold) dispatch({ type: 'pause' });
+    if (!hold) return;
+    if (inRoom) lan.requestPause(contextLost ? 'context_lost' : 'orientation');
+    else dispatch({ type: 'pause' });
   };
 
   const pollGamepads = (): void => {
@@ -401,7 +479,7 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
       padSignature = signature;
       pushInputStatus();
     }
-    if (pauseWatcher.poll(pads) && canTogglePause()) dispatch({ type: 'toggle_pause' });
+    if (pauseWatcher.poll(pads) && canTogglePause()) togglePause();
   };
 
   // ---------------------------------------------------------------------------
@@ -482,7 +560,16 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
     disposeSession();
     const [a, b] = flow.fighters;
     const stageId = flow.stageId;
-    if (!gameRenderer || !a || !b || !stageId) {
+    // 區網：種子由房主在 match_start 分發，雙端以同一份設定建立模擬；輸入由 Lockstep driver 供給。
+    const inRoom = lanRoom();
+    const lockstep = inRoom ? lan.driver : null;
+    const lanUnready = inRoom && (!lockstep || flow.matchSeed === null);
+    if (!gameRenderer || !a || !b || !stageId || lanUnready) {
+      if (inRoom) {
+        // 區網無法單方面退回選場地：釋放連線並回大廳顯示原因（對手收到 leave）。
+        lan.notifyLoadFailed();
+        return;
+      }
       dispatch({ type: 'battle_load_failed' });
       ui.showError(
         gameRenderer ? '對戰設定不完整，請重新選擇角色與場地。' : `無法開始對戰：${WEBGL_UNAVAILABLE_MESSAGE}`,
@@ -497,7 +584,7 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
       aiDifficulty: flow.mode === 'pve' ? flow.aiDifficulty : null,
       fighters,
       stageId,
-      seed: randomSeed(),
+      seed: inRoom && flow.matchSeed !== null ? flow.matchSeed : randomSeed(),
     });
     ui.setLoading(0, '載入場地與角色中…');
     loadBattleSession({
@@ -510,6 +597,7 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
       onProgress: (progress) => {
         if (loadAbort === controller) ui.setLoading(progress);
       },
+      ...(lockstep ? { lockstep } : {}),
     })
       .then((loaded) => {
         if (loadAbort !== controller || controller.signal.aborted || disposed) {
@@ -521,12 +609,18 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
         stats = createMatchStats();
         matchEndSeconds = 0;
         audio.setAmbience(config.stageId);
-        dispatch({ type: 'battle_loaded' });
+        // 區網：送出 match_ready，等雙方都就緒後由 lan 控制器發 battle_loaded 同步開打。
+        if (inRoom) lan.notifyLocalReady();
+        else dispatch({ type: 'battle_loaded' });
       })
       .catch((error: unknown) => {
         if (isAbortError(error) || loadAbort !== controller) return;
         loadAbort = null;
         console.warn('[game] 對戰素材載入失敗', error);
+        if (inRoom) {
+          lan.notifyLoadFailed();
+          return;
+        }
         dispatch({ type: 'battle_load_failed' });
         ui.showError('場地或角色素材載入失敗，請重新選擇場地再試一次。');
       });
@@ -538,18 +632,28 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
 
   const showScreen = (state: FlowState): void => {
     if (state.screen === 'result') {
-      if (session) ui.show({ id: 'result', summary: buildMatchSummary(session.state, stats) });
+      if (!session) return;
+      shownScreen = 'result';
+      ui.show({ id: 'result', summary: buildMatchSummary(session.state, stats), localSlot: state.localSlot });
+      return;
+    }
+    if (state.screen === 'lan_lobby') {
+      shownScreen = 'lan_lobby';
+      ui.show({ id: 'lan_lobby', lobby: lan.lobby });
       return;
     }
     const model = screenModelFor(state);
-    if (model) ui.show(model);
+    if (!model) return;
+    shownScreen = model.id;
+    ui.show(model);
   };
 
   function applyTransition(prev: FlowState, next: FlowState, event: FlowEvent): void {
-    // 1. 釋放不再需要的資源
+    // 1. 釋放不再需要的資源（區網：離開區網流程時釋放 peer；回大廳時對戰資源與預載一併釋放）
+    lan.onFlowChanged(prev, next);
     if (!isBattleScreen(next.screen)) disposeSession();
     if (!usesShowroom(next.screen)) disposeShowroom();
-    if (next.screen === 'title') stopPreload();
+    if (next.screen === 'title' || next.screen === 'lan_lobby') stopPreload();
 
     // 2. 暫停狀態
     if (next.paused !== prev.paused) {
@@ -568,19 +672,35 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
     // 4. 畫面
     const rematched = next.rematchId !== prev.rematchId;
     if (next.screen !== prev.screen || rematched) showScreen(next);
-    if (next.mode !== prev.mode || next.aiDifficulty !== prev.aiDifficulty || next.screen === 'battle') pushInputStatus();
+    if (
+      next.mode !== prev.mode ||
+      next.aiDifficulty !== prev.aiDifficulty ||
+      next.localSlot !== prev.localSlot ||
+      next.screen === 'battle'
+    ) {
+      pushInputStatus();
+    }
 
     // 5. 建立新資源
     if (next.screen === 'character_select') startPreload();
     if (next.battleId !== prev.battleId) startLoading();
     if (rematched && session) {
-      session.rematch(randomSeed());
+      const lockstep = lanRoom() ? lan.driver : null;
+      if (lockstep) {
+        // 區網再戰：房主的新種子＋新對局 driver；重置完成即送 match_ready，雙方就緒前 driver 不推進。
+        session.rematch(next.matchSeed ?? randomSeed(), lockstep);
+        lan.notifyLocalReady();
+      } else {
+        session.rematch(randomSeed());
+      }
       stats = createMatchStats();
       matchEndSeconds = 0;
     }
 
     // 6. 觸控：離開對戰或暫停時立即清空；進入對戰時若仍在直向引導或 context 遺失則維持暫停。
+    //    區網：對手在本機載入期間先暫停的旗標於進入對戰時套用。
     syncTouch();
+    if (next.screen === 'battle' && prev.screen !== 'battle') lan.syncPause();
     enforcePause();
   }
 
@@ -602,6 +722,8 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
       return;
     }
     audio.unlock();
+    // 區網流程中的換頁、選角同步、暫停、投票與離開由 lan 控制器處理（送訊息並改發 lan_* 流程事件）。
+    if (lan.handleIntent(intent)) return;
     switch (intent.type) {
       case 'ui_sound':
         audio.playUi(intent.cue);
@@ -653,7 +775,7 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
   const onKeyDown = (event: KeyboardEvent): void => {
     if (event.code !== 'Escape' || event.repeat || flow.screen !== 'battle') return;
     event.preventDefault();
-    if (canTogglePause()) dispatch({ type: 'toggle_pause' });
+    if (canTogglePause()) togglePause();
   };
   // 音效解鎖：iOS Safari 的 AudioContext 會停在 'suspended' 或 'interrupted'，
   // 必須在使用者手勢內 resume；回到前景（visibilitychange / pageshow）時也再試一次。
@@ -661,7 +783,10 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
   const gestureOptions: AddEventListenerOptions = { capture: true, passive: true };
   const onVisibility = (): void => {
     if (document.hidden) {
-      if (flow.screen === 'battle' && !flow.paused && canTogglePause()) dispatch({ type: 'pause' });
+      if (flow.screen !== 'battle' || !canTogglePause()) return;
+      // 區網：切到背景時 rAF 停擺，先告知對手本機暫停，對手才不會只看到「等待對手」。
+      if (lanRoom()) lan.requestPause('hidden');
+      else if (!flow.paused) dispatch({ type: 'pause' });
       return;
     }
     audio.unlock();
@@ -774,6 +899,8 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
         }
         const paused = flow.paused;
         const events = active.frame(dt, paused);
+        // 區網：推進途中偵測到 desync 或斷線會同步回大廳並釋放這個 session。
+        if (session !== active) return;
         if (events.length > 0) {
           audio.handleEvents(events, active.state);
           recordStats(stats, events);
@@ -829,6 +956,7 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
   applyViewport(viewportWatcher.box);
   pushTouchBinding();
   syncTouch();
+  shownScreen = 'title';
   ui.show({ id: 'title' });
   pushInputStatus();
   rafId = requestAnimationFrame(loop);
@@ -863,10 +991,13 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
         contextLost: gameRenderer?.contextLost ?? false,
         audioState: audio.state,
         install: installDebugSnapshot(installUiState(), manifestLink()),
+        lan: lan.snapshot(),
       };
     },
     dispose() {
       if (disposed) return;
+      // 先釋放連線（對手收到 leave）與 Lockstep，再釋放對戰資源。
+      lan.dispose();
       disposeSession();
       disposeShowroom();
       stopPreload();

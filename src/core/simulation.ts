@@ -208,7 +208,7 @@ export function createCombatSimulation(initialConfig: MatchConfig): CombatSimula
         self,
         opp,
         input.players[slot as 0 | 1],
-        input.viewYaw,
+        input.playerViewYaws?.[slot as 0 | 1] ?? input.viewYaw,
         allowInput,
         tick,
         events,

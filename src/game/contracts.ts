@@ -31,6 +31,7 @@ import type { CharacterVariant, QualityTier } from '../types/assets';
 import type { KeyboardLayoutId, TouchControlsSink } from '../types/input';
 import type { StageSceneInstance } from '../types/stage';
 import type { CharacterRigInstanceExt } from '../assets/characters';
+import type { NetErrorCategory, NetErrorCode, RematchChoice } from '../net/index';
 
 // ---------------------------------------------------------------------------
 // 設定（game 持有並存 localStorage；UI 修改經 UiIntent 回報）
@@ -423,18 +424,118 @@ export interface AudioSystem {
 export type CreateAudioSystem = (initial: AudioSettings) => AudioSystem;
 
 // ---------------------------------------------------------------------------
+// 區網雙人對戰（LAN PvP）— src/game/lan.ts 擁有 LanPeer 與 LockstepSession；UI 只經以下型別互動
+//（src/ui/ 對本檔與 src/net 一律 import type；規格見 docs/lan-integration-plan.md）
+// ---------------------------------------------------------------------------
+
+export type LanRole = 'host' | 'guest';
+
+/**
+ * 大廳步驟（game 推導）：
+ * choose → host_gathering → host_offer（顯示 Offer QR＋複製，收 Answer）→ host_connecting → connected；
+ * choose → guest_scan（收 Offer）→ guest_gathering → guest_answer（顯示 Answer QR＋複製，等 open）→ connected；
+ * 任何步驟不可恢復錯誤 → failed（error 非 null）；connected 後 game 隨即切 character_select。
+ */
+export type LanLobbyStep =
+  | 'choose'
+  | 'host_gathering'
+  | 'host_offer'
+  | 'host_connecting'
+  | 'guest_scan'
+  | 'guest_gathering'
+  | 'guest_answer'
+  | 'connected'
+  | 'failed';
+
+/** idle = 沒有 peer；awaiting_answer = 房主已出 Offer 等 Answer；connecting = 已交換碼等 DataChannel open＋hello。 */
+export type LanConnectionState = 'idle' | 'gathering' | 'awaiting_answer' | 'connecting' | 'open' | 'closed';
+/** 由 LanPeer.state 推得：無 peer = none、connecting、open、closed。 */
+export type LanDataChannelState = 'none' | 'connecting' | 'open' | 'closed';
+
+export interface LanErrorInfo {
+  readonly code: NetErrorCode;
+  readonly category: NetErrorCategory;
+  /** 中文文案（NetError 預設文案，game 可補充情境）。 */
+  readonly message: string;
+  /** true = 連線碼貼錯／掃錯（code_* 類），房間保留、可直接重貼；false = 需重設或返回。 */
+  readonly recoverable: boolean;
+  /** lobby = 連線建立前；match = 連線後中斷（UI 標題用「連線已中斷」；code 'desync' 用「對戰不同步」）。 */
+  readonly phase: 'lobby' | 'match';
+}
+
+export interface LanLobbyModel {
+  readonly step: LanLobbyStep;
+  readonly role: LanRole | null;
+  /** host_offer = Offer（AR1O.…）、guest_answer = Answer（AR1A.…），其餘 null；UI 生成 SVG QR 與複製鈕。 */
+  readonly localCode: string | null;
+  /** 需要掃描／貼上的對方連線碼：host_offer → 'answer'、guest_scan → 'offer'，其餘 null。 */
+  readonly expects: 'offer' | 'answer' | null;
+  readonly error: LanErrorInfo | null;
+}
+
+/** 對戰等待：loading = 等對手 match_ready；input = Lockstep 連續 waitingRemote ≥ LAN_WAIT_HINT_STEPS。 */
+export type LanWaitReason = 'none' | 'loading' | 'input';
+/** 暫停者：只有暫停方能恢復；雙方都暫停為 'both'。 */
+export type LanPausedBy = PlayerSlot | 'both' | null;
+
+export interface LanRemoteSelection {
+  /** 對手選角游標；尚未收到為 null。 */
+  readonly cursor: FighterId | null;
+  readonly locked: boolean;
+}
+
+/** game → UI（GameUi.setLanStatus）：連線後任何 LAN 畫面；只在內容改變時推送（rttMs 取整數）。 */
+export interface LanStatus {
+  readonly role: LanRole;
+  readonly localSlot: PlayerSlot;
+  readonly connection: LanConnectionState;
+  readonly rttMs: number | null;
+  readonly inputDelayFrames: number;
+  readonly remoteSelect: LanRemoteSelection;
+  /** 房主場地游標（加入方即時預覽）；未選為 null。 */
+  readonly stageCursor: StageId | null;
+  readonly wait: LanWaitReason;
+  readonly pausedBy: LanPausedBy;
+  /** 結算投票（依 PlayerSlot）；每次 match_start／return_to 後清空。 */
+  readonly votes: readonly [RematchChoice | null, RematchChoice | null];
+}
+
+/** window.__ARENA__.snapshot().lan（恆存在；非 LAN 時 role null、connectionState 'idle'）。 */
+export interface LanDebugSnapshot {
+  readonly role: LanRole | null;
+  readonly localSlot: PlayerSlot;
+  readonly connectionState: LanConnectionState;
+  readonly dataChannelState: LanDataChannelState;
+  readonly rttMs: number | null;
+  /** 目前對局的值；尚未開局為 DEFAULT_INPUT_DELAY_FRAMES。 */
+  readonly inputDelayFrames: number;
+  /** 最近一次推進結果為 waitingRemote，或已載入完成在等對手 match_ready（未去抖動的原始值）。 */
+  readonly waitingRemote: boolean;
+  readonly desynced: boolean;
+  readonly pausedBy: LanPausedBy;
+  /** 最近一次雙方雜湊皆已比對且一致的幀（= sim tick）；尚未比對為 null。 */
+  readonly lastSyncedTick: number | null;
+  readonly lobbyStep: LanLobbyStep;
+  /** 供雙頁 E2E 交換連線碼（連線碼僅含區網候選，非機密）。 */
+  readonly localCode: string | null;
+  readonly matchId: number | null;
+  readonly lastError: NetErrorCode | null;
+}
+
+// ---------------------------------------------------------------------------
 // UI（src/ui/、src/styles/）— DOM 疊在 canvas 上；不 import render / audio / game 實作
 // ---------------------------------------------------------------------------
 
 export interface PlayerBindingInfo {
-  controller: 'human' | 'ai';
+  /** remote = LAN PvP 對手欄位（輸入由 src/net Lockstep 供給，本機不建立任何輸入來源）。 */
+  controller: 'human' | 'ai' | 'remote';
   /** 鍵盤分區；AI 為 null。 */
   keyboardLayoutId: KeyboardLayoutId | null;
   /** 合併使用的手把 index；沒有接手把時為 null。 */
   gamepadIndex: number | null;
   /** 例：「觸控＋單人鍵盤」「鍵盤左區＋手把 1」「CPU（進階）」。 */
   label: string;
-  /** 本欄合併觸控且觸控介面啟用中（只會出現在 P1）。 */
+  /** 本欄合併觸控且觸控介面啟用中（只會出現在本機欄位：PvE 與房主為 P1、加入方為 P2）。 */
   touch?: boolean;
 }
 
@@ -463,22 +564,31 @@ export interface MatchSummary {
   results: readonly RoundResult[];
 }
 
-/** game 指示 UI 顯示的畫面（帶入畫面需要的資料）。 */
+/**
+ * game 指示 UI 顯示的畫面（帶入畫面需要的資料）。
+ * localSlot：本機玩家欄位（PvE 與 LAN 房主 = 0、LAN 加入方 = 1）；mode 'pvp' 一律為 LAN（同機雙人已非目標）。
+ */
 export type ScreenModel =
   | { readonly id: 'title' }
   | { readonly id: 'mode_select' }
+  /** LAN 大廳：初值；之後以 GameUi.updateLanLobby() 就地更新（不重建 DOM、不清空輸入框）。 */
+  | { readonly id: 'lan_lobby'; readonly lobby: LanLobbyModel }
   | {
       readonly id: 'character_select';
       readonly mode: GameMode;
       readonly aiDifficulty: AIDifficulty | null;
       /** 初始選擇（重新選角時帶回上一場）；PvE 的 [1] 是 CPU 對手。 */
       readonly selection: readonly [FighterId | null, FighterId | null];
+      /** LAN：只可移動／鎖定此欄；另一欄由 LanStatus.remoteSelect 驅動。 */
+      readonly localSlot: PlayerSlot;
     }
   | {
       readonly id: 'stage_select';
       readonly mode: GameMode;
       readonly fighters: readonly [FighterId, FighterId];
       readonly selected: StageId | null;
+      /** LAN 加入方（1）唯讀：游標跟隨 LanStatus.stageCursor，確認鈕停用並顯示「等待房主開戰」。 */
+      readonly localSlot: PlayerSlot;
     }
   | { readonly id: 'loading'; readonly label: string }
   | {
@@ -487,8 +597,10 @@ export type ScreenModel =
       readonly aiDifficulty: AIDifficulty | null;
       readonly fighters: readonly [FighterId, FighterId];
       readonly stageId: StageId;
+      /** HUD「你／對手」標示與 update() 回傳 fighters[localSlot].meterFull（觸控必殺鍵發光）。 */
+      readonly localSlot: PlayerSlot;
     }
-  | { readonly id: 'result'; readonly summary: MatchSummary };
+  | { readonly id: 'result'; readonly summary: MatchSummary; readonly localSlot: PlayerSlot };
 
 export type ScreenId = ScreenModel['id'];
 
@@ -534,7 +646,27 @@ export type UiIntent =
   /** 標題頁加入主畫面提示「不再顯示」：game 寫入 localStorage 並推送 titleHint = false。 */
   | { readonly type: 'dismiss_install_hint' }
   /** Android 一鍵安裝：promptAvailable 為 true 時呼叫暫存的 beforeinstallprompt.prompt()；否則忽略。 */
-  | { readonly type: 'request_install' };
+  | { readonly type: 'request_install' }
+  // --- LAN PvP（docs/lan-integration-plan.md §3）。暫停／恢復沿用 pause／resume；房主開戰沿用 confirm_stage；
+  // 結算的 rematch／reselect_fighters／reselect_stage 在 LAN 下由 game 轉成 rematch_vote。
+  /** 大廳：建立房間（房主 P1）。 */
+  | { readonly type: 'lan_create' }
+  /** 大廳：加入房間（加入方 P2，進入 guest_scan）。 */
+  | { readonly type: 'lan_join' }
+  /** 掃描或貼上的原始文字（可含網址／空白）；game 以 extractConnectionCode() 擷取並驗證。 */
+  | { readonly type: 'lan_submit_code'; readonly text: string }
+  /** 重新產生本機連線碼（房主：新 Offer；加入方：以同一 Offer 重新產生 Answer）。 */
+  | { readonly type: 'lan_regenerate' }
+  /** 回到 choose 並釋放 peer。 */
+  | { readonly type: 'lan_reset' }
+  /** 連線後離開房間（送 leave、釋放 peer 與對戰資源）→ lan_lobby（choose）。 */
+  | { readonly type: 'lan_leave' }
+  /** 選角：本機游標移動（只送本機欄位）。 */
+  | { readonly type: 'lan_select_cursor'; readonly fighterId: FighterId }
+  /** 選角：本機鎖定／解除（雙方皆鎖定後由房主推進到 stage_select）。 */
+  | { readonly type: 'lan_select_lock'; readonly fighterId: FighterId; readonly locked: boolean }
+  /** 選場地：房主游標移動（加入方送出會被忽略）。 */
+  | { readonly type: 'lan_stage_cursor'; readonly stageId: StageId };
 
 /** game → UI 的觸控綁定。 */
 export interface TouchUiBinding {
@@ -583,6 +715,14 @@ export interface GameUi {
    * environment.guidePlatform 預設平台、guide 決定第 1 步引導、promptAvailable 決定一鍵安裝按鈕。
    */
   setInstallState(state: InstallUiState): void;
+  /**
+   * LAN 狀態：連線後（含選角、選場地、載入、對戰、結算）內容改變時呼叫；離開 LAN 或 PvE 時傳 null。
+   * 選角：remoteSelect 驅動對手游標／鎖定（並重送 preview_fighters 讓展示台雙人預覽）；
+   * 選場地：加入方跟隨 stageCursor；對戰：延遲／狀態徽章、wait 提示、pausedBy 決定恢復鈕可否按；結算：votes。
+   */
+  setLanStatus(status: LanStatus | null): void;
+  /** 只在 lan_lobby 畫面呼叫：就地更新步驟、QR、錯誤（掃碼覆層與輸入框內容保留）。 */
+  updateLanLobby(lobby: LanLobbyModel): void;
   /** 顯示無法恢復的錯誤（WebGL 失敗、素材載入失敗），提供返回標題。 */
   showError(message: string): void;
   dispose(): void;

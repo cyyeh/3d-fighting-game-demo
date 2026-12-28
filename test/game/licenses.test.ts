@@ -17,15 +17,17 @@ describe('根目錄 LICENSES.md 彙整', () => {
   });
 
   it('整合層新增資產與隨建置打包的程式庫都有記錄', () => {
-    for (const id of ['INT-PROC-VFX', 'INT-PROC-SFX', 'INT-UI', 'LIB-THREE', 'LIB-MESHOPT']) {
+    for (const id of ['INT-PROC-VFX', 'INT-PROC-SFX', 'INT-UI', 'LIB-THREE', 'LIB-MESHOPT', 'LIB-QR']) {
       expect(root).toContain(`- **ID**: ${id}`);
+      expect(root).toContain(`| \`${id}\` |`);
     }
   });
 
   it('MIT 全文收錄，且 public/LICENSES.md 與根目錄逐字一致（建置後成為 dist/LICENSES.md）', () => {
     expect(root).toContain('Copyright © 2010-2026 three.js authors');
     expect(root).toContain('Copyright (C) 2016-2026, by Arseny Kapoulkine');
-    expect(root.match(/Permission is hereby granted, free of charge/g)?.length).toBe(2);
+    expect(root).toContain('Copyright (c) 2023 Paul Miller (https://paulmillr.com)');
+    expect(root.match(/Permission is hereby granted, free of charge/g)?.length).toBe(3);
     expect(read('public/LICENSES.md')).toBe(root);
   });
 

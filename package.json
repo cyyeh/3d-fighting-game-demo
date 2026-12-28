@@ -21,6 +21,7 @@
     "e2e:all": "node e2e/acceptance.mjs && node e2e/mobile.mjs"
   },
   "dependencies": {
+    "qr": "0.7.2",
     "three": "^0.188.0"
   },
   "devDependencies": {

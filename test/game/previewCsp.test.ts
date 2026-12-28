@@ -70,11 +70,18 @@ describe('網頁預覽 CSP 相容性', () => {
 // ---------------------------------------------------------------------------
 
 
-/** 從下游擁有的 e2e 腳本「唯讀」取出 PREVIEW_CSP（不修改 e2e/）。 */
+/** 從 e2e 腳本「唯讀」取出 PREVIEW_CSP（若為自 ./lanAudit.mjs 匯入則解析至該單一定義來源）。 */
 function previewCspFrom(file: string): string {
-  const text = readFileSync(path.join(ROOT, file), 'utf8');
-  const block = text.match(/const PREVIEW_CSP =([\s\S]*?);\n/)?.[1] ?? '';
-  return [...block.matchAll(/"([^"]*)"/g)].map((m) => m[1]).join('');
+  const full = path.join(ROOT, file);
+  const text = readFileSync(full, 'utf8');
+  const block = text.match(/(?:export\s+)?const PREVIEW_CSP =([\s\S]*?);\n/)?.[1];
+  if (block) return [...block.matchAll(/"([^"]*)"/g)].map((m) => m[1]).join('');
+  const imported = text.match(/import\s*\{[^}]*\bPREVIEW_CSP\b[^}]*\}\s*from\s*['"]([^'"]+)['"]/);
+  if (imported?.[1]) {
+    const resolved = path.relative(ROOT, path.resolve(path.dirname(full), imported[1]));
+    return previewCspFrom(resolved);
+  }
+  return '';
 }
 
 describe('加入主畫面與預覽 CSP（worker-src none、無 manifest-src）', () => {
@@ -90,7 +97,7 @@ describe('加入主畫面與預覽 CSP（worker-src none、無 manifest-src）',
   });
 
   it('e2e 的 PREVIEW_CSP 仍為 worker-src none 且不允許 manifest（因此 manifest 不可寫成直接生效的 <link>）', () => {
-    for (const file of ['e2e/acceptance.mjs', 'e2e/mobile.mjs']) {
+    for (const file of ['e2e/lanAudit.mjs', 'e2e/acceptance.mjs', 'e2e/mobile.mjs']) {
       const csp = previewCspFrom(file);
       expect(csp, file).toContain("default-src 'none'");
       expect(csp, file).toContain("worker-src 'none'");
@@ -200,5 +207,55 @@ describe('加入主畫面與預覽 CSP（worker-src none、無 manifest-src）',
     const noTemplate = fakeDocument({ template: false });
     await expect(linkManifestWhenAllowed({ document: noTemplate.doc, fetch: respond(null), origin })).resolves.toBe('linked');
     expect(noTemplate.appended[0]).toMatchObject({ rel: 'manifest', attrs: { href: MANIFEST_HREF } });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// QR 套件（qr@0.7.2）：零 Worker／零 WASM、邊界限縮於 src/ui/qr/ 且 decode.js 動態載入
+// ---------------------------------------------------------------------------
+
+describe('QR 編解碼套件 CSP 與模組邊界（docs/lan-integration-plan.md §7）', () => {
+  const stripComments = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+
+  it('node_modules/qr/{index,decode}.js 去註解後不含 new Worker( 與 WebAssembly.', () => {
+    for (const rel of ['node_modules/qr/index.js', 'node_modules/qr/decode.js']) {
+      const code = stripComments(readFileSync(path.join(ROOT, rel), 'utf8'));
+      expect(code, `${rel}: new Worker(`).not.toMatch(/new\s+Worker\s*\(/);
+      expect(code, `${rel}: WebAssembly.`).not.toMatch(/WebAssembly\./);
+    }
+  });
+
+  it('qr 只在 src/ui/qr/ 被匯入，且 qr/decode.js 只以動態 import() 載入', () => {
+    const allSrc = walk(path.join(ROOT, 'src'), (f) => f.endsWith('.ts'));
+    const qrDir = path.join(ROOT, 'src', 'ui', 'qr') + path.sep;
+    const staticQrImportRe = /^\s*(?:import|export)\s+[^;]*?\s+from\s+['"](qr(?:\/[^'"]*)?)['"]/gm;
+    const dynamicQrImportRe = /import\(\s*['"](qr(?:\/[^'"]*)?)['"]\s*\)/g;
+
+    const outsideViolations: string[] = [];
+    const staticDecodeViolations: string[] = [];
+    let dynamicDecodeCount = 0;
+
+    for (const file of allSrc) {
+      const rel = path.relative(ROOT, file);
+      const inQrDir = file.startsWith(qrDir);
+      const code = stripComments(readFileSync(file, 'utf8'));
+
+      for (const match of code.matchAll(staticQrImportRe)) {
+        const spec = match[1] ?? '';
+        if (!inQrDir) outsideViolations.push(`${rel}: static import "${spec}"`);
+        if (spec === 'qr/decode.js' || spec === 'qr/decode') {
+          staticDecodeViolations.push(`${rel}: static import "${spec}"`);
+        }
+      }
+      for (const match of code.matchAll(dynamicQrImportRe)) {
+        const spec = match[1] ?? '';
+        if (!inQrDir) outsideViolations.push(`${rel}: dynamic import "${spec}"`);
+        if (spec === 'qr/decode.js') dynamicDecodeCount += 1;
+      }
+    }
+
+    expect(outsideViolations).toEqual([]);
+    expect(staticDecodeViolations).toEqual([]);
+    expect(dynamicDecodeCount).toBeGreaterThanOrEqual(1);
   });
 });

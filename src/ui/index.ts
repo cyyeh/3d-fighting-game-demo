@@ -16,6 +16,8 @@ import type {
   HudModel,
   InputStatus,
   InstallUiState,
+  LanLobbyModel,
+  LanStatus,
   NormalizedRect,
   RenderNotice,
   ScreenModel,
@@ -23,12 +25,13 @@ import type {
   UiIntent,
   ViewportBox,
 } from '../game/contracts';
-import type { FighterId } from '../types/combat';
+import type { FighterId, PlayerSlot } from '../types/combat';
 import { button, clearElement, el } from './dom';
 import { INITIAL_INSTALL_UI_STATE } from './installGuideModel';
 import { createModalController, type GuideTabId } from './modals';
 import { renderBattleHud, type BattleHudHandle } from './screens/battleHud';
 import { renderCharacterSelectScreen, type CharacterSelectHandle } from './screens/characterSelect';
+import { renderLanLobbyScreen, type LanLobbyHandle } from './screens/lanLobby';
 import {
   renderLoadingScreen,
   renderModeSelectScreen,
@@ -37,6 +40,7 @@ import {
   renderTitleScreen,
   type InputAwareScreenHandle,
   type LoadingScreenHandle,
+  type ResultScreenHandle,
   type StageSelectHandle,
   type TitleScreenHandle,
 } from './screens/menuScreens';
@@ -98,14 +102,17 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
   let settings: GameSettings = { ...INITIAL_SETTINGS };
   let inputStatus: InputStatus = INITIAL_INPUT_STATUS;
   let installState: InstallUiState = INITIAL_INSTALL_UI_STATE;
+  let lanStatus: LanStatus | null = null;
   let knownGamepadCount = 0;
   let currentScreen: ScreenModel | null = null;
   let inputAwareHandle: InputAwareScreenHandle | null = null;
   let titleHandle: TitleScreenHandle | null = null;
+  let lanLobbyHandle: LanLobbyHandle | null = null;
   let battleHandle: BattleHudHandle | null = null;
   let selectHandle: CharacterSelectHandle | null = null;
   let stageHandle: StageSelectHandle | null = null;
   let loadingHandle: LoadingScreenHandle | null = null;
+  let resultHandle: ResultScreenHandle | null = null;
   let touchBinding: TouchUiBinding | null = null;
   let battlePaused = false;
   let renderContextLost = false;
@@ -136,6 +143,13 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
     return [];
   };
 
+  const getLocalSlot = (): PlayerSlot => {
+    if (currentScreen && 'localSlot' in currentScreen) {
+      return currentScreen.localSlot;
+    }
+    return lanStatus?.localSlot ?? 0;
+  };
+
   const modals = createModalController({
     emit,
     getSettings: () => settings,
@@ -143,6 +157,7 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
     getHighlightedFighters,
     isTouchActive: () => touchBinding?.active === true,
     getInstallState: () => installState,
+    getLocalSlot,
   });
 
   const touchOverlay = createTouchControlsOverlay();
@@ -323,12 +338,17 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
         event.preventDefault();
         return;
       }
+      if (currentScreen.id === 'lan_lobby' && lanLobbyHandle?.handleEscape()) {
+        event.preventDefault();
+        return;
+      }
       if (currentScreen.id === 'character_select' && selectHandle?.handleEscape()) {
         event.preventDefault();
         return;
       }
       if (
         currentScreen.id === 'mode_select' ||
+        currentScreen.id === 'lan_lobby' ||
         currentScreen.id === 'character_select' ||
         currentScreen.id === 'stage_select'
       ) {
@@ -365,18 +385,22 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
     openGuide: (tab?: GuideTabId, fighter?: FighterId) => modals.openGuide(tab, fighter),
     getInputStatus: () => inputStatus,
     getInstallState: () => installState,
+    getLanStatus: () => lanStatus,
     onLayoutChange: () => scheduleShowroomMeasure(),
   };
 
   const renderCurrentScreen = (screen: ScreenModel): void => {
     detachShowroomObserver();
+    lanLobbyHandle?.dispose();
     clearElement(screenLayer);
     inputAwareHandle = null;
     titleHandle = null;
+    lanLobbyHandle = null;
     battleHandle = null;
     selectHandle = null;
     stageHandle = null;
     loadingHandle = null;
+    resultHandle = null;
     battlePaused = false;
     modals.close();
     root.dataset.screen = screen.id;
@@ -390,6 +414,10 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
       case 'mode_select':
         inputAwareHandle = renderModeSelectScreen(menuCtx);
         screenLayer.appendChild(inputAwareHandle.element);
+        break;
+      case 'lan_lobby':
+        lanLobbyHandle = renderLanLobbyScreen(menuCtx, screen.lobby);
+        screenLayer.appendChild(lanLobbyHandle.element);
         break;
       case 'character_select':
         selectHandle = renderCharacterSelectScreen(menuCtx, screen);
@@ -408,7 +436,8 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
         screenLayer.appendChild(battleHandle.element);
         break;
       case 'result':
-        screenLayer.appendChild(renderResultScreen(menuCtx, screen.summary));
+        resultHandle = renderResultScreen(menuCtx, screen.summary, screen.localSlot);
+        screenLayer.appendChild(resultHandle.element);
         break;
     }
 
@@ -431,8 +460,8 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
     },
     updateHud(hud: HudModel) {
       if (disposed || !battleHandle) return;
-      const p1MeterFull = battleHandle.update(hud);
-      touchOverlay.sync(p1MeterFull);
+      const localMeterFull = battleHandle.update(hud);
+      touchOverlay.sync(localMeterFull);
     },
     announce(announcement: Announcement) {
       if (disposed || !battleHandle) return;
@@ -525,6 +554,18 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
       }
       modals.syncInstallState(next);
     },
+    setLanStatus(next: LanStatus | null) {
+      if (disposed) return;
+      lanStatus = next;
+      selectHandle?.syncLanStatus(next);
+      stageHandle?.syncLanStatus(next);
+      battleHandle?.syncLanStatus(next);
+      resultHandle?.syncLanStatus(next);
+    },
+    updateLanLobby(lobby: LanLobbyModel) {
+      if (disposed) return;
+      lanLobbyHandle?.update(lobby);
+    },
     showError(message: string) {
       if (disposed) return;
       modals.close();
@@ -564,13 +605,16 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
         renderNoticeTimer = null;
       }
       modals.close();
+      lanLobbyHandle?.dispose();
       touchOverlay.dispose();
       inputAwareHandle = null;
       titleHandle = null;
+      lanLobbyHandle = null;
       battleHandle = null;
       selectHandle = null;
       stageHandle = null;
       loadingHandle = null;
+      resultHandle = null;
       root.remove();
     },
   };
@@ -653,3 +697,15 @@ export {
   syncInstallGuidePlatform,
   toggleInstallGuidePlaying,
 } from './installGuideModel';
+export {
+  formatBattleSlotTag,
+  formatLanBadge,
+  formatLanPausedBy,
+  formatLanVoteSummary,
+  formatLanWaitText,
+  formatQrScanState,
+  formatRematchChoice,
+  LAN_TROUBLESHOOT_TIPS,
+  resolveLanFailureTitle,
+  resolveLanLobbyView,
+} from './lanModel';

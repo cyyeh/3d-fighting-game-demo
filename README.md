@@ -15,12 +15,12 @@
 
 - **全 3D 競技場與單一動態鎖定鏡頭**：半徑 12 m 圓形競技場支援 360° 自由移動與自動鎖定對手；採用單一動態鎖定鏡頭（不做分割畫面），隨雙方距離自動縮放取景、場邊平順繞行、8 扇區遮擋結構按需淡出，並附必殺技與 K.O. 特寫演出。
 - **12 位職業角色 × 96 招決定性 60 Hz 格鬥系統**：60 Hz 核心戰鬥引擎涵蓋 12 位差異化職業與各自 8 招（共 96 招）、12 種專屬職業機制、多元異常狀態（灼傷緩速、麻痺、腎上腺素、霸體、低溫／油漬緩速、減傷強化）、投射物與地面區域技、輕重連段、衝刺閃避、跳躍、正面防禦與破防、命中頓幀（Hitstop）、反擊加成、浮空／倒地起身無敵保護、彈牆衝擊、物件池打擊粒子特效與 Web Audio 程序化合成音效（12 職業主題音色＋12 張場地環境底噪，無過度血腥斷肢表現）。
-- **完整三戰兩勝（BO3）對戰閉環**：標題（12 職業徽章展示）與系統設定 → 模式選擇（PvE 基礎 AI／PvE 進階 AI／Local PvP）→ 12 職業 3D 展示台即時預覽與試演招式（含鏡像對戰異色塗裝、桌機 6×2 選角列與行動單排橫滑選角列）→ 12 張寫實主題場地網格選擇（桌機 3 欄／行動 2 欄）→ BO3 回合對戰、KO 慢動作（0.3×）結算 → 再戰一場／重新選角／更換場地／返回標題。
-- **PvE AI 與 Local PvP 同機雙人**：支援基礎／進階 PvE AI（涵蓋全部 12 職業距離控管、格擋、閃避、職業技與資源意識），以及 Local PvP 單鍵盤雙人左右分區與瀏覽器標準 Gamepad API；主選單、選角與暫停選單皆可隨時檢視內建操作教學（涵蓋鍵盤、手把與行動觸控）與 12 職業完整出招表。
+- **完整三戰兩勝（BO3）對戰閉環**：標題（12 職業徽章展示）與系統設定 → 模式選擇（PvE 基礎 AI／PvE 進階 AI／同區網雙人對戰）→ 12 職業 3D 展示台即時預覽與試演招式（含鏡像對戰異色塗裝、桌機 6×2 選角列與行動單排橫滑選角列）→ 12 張寫實主題場地網格選擇（桌機 3 欄／行動 2 欄）→ BO3 回合對戰、KO 慢動作（0.3×）結算 → 再戰一場／重新選角／更換場地／返回標題。
+- **PvE AI 與純前端同區網雙人對戰（LAN PvP）**：支援基礎／進階 PvE AI（涵蓋全部 12 職業距離控管、格擋、閃避、職業技與資源意識），以及純前端瀏覽器原生 WebRTC DataChannel（`iceServers: []`，零後端、零外部 STUN／TURN）同區網不同機雙人直連；內建純前端 SVG QR Code 生成、HTTPS 後置鏡頭掃碼與複製貼碼降級、固定輸入延遲 Lockstep 同步、各端獨立量化視角偏航角 `playerViewYaws`（桌機↔手機跨螢幕比例零不同步）、定期狀態雜湊防 desync 與斷線偵測，房主 P1 與加入方 P2 於各自裝置皆以獨立單人鍵盤、手把或行動多點觸控同步選角、選場地、暫停與再戰；主選單、選角與暫停選單皆可隨時檢視內建操作教學與 12 職業完整出招表。
 - **行動裝置（手機／平板）多點觸控、防縮放與介面適配**：提供橫向多點觸控 360° 虛擬類比搖桿與 9 個戰鬥按鍵（獨立 `pointerId` 多指追蹤與中斷防卡鍵）、直向橫屏引導、`viewport-fit=cover` 安全區留白、防雙指捏合／雙擊縮放（`zoomGuard`＋`visualViewport` 同步與旋轉復原對齊）、超矮橫屏（`780×320`，模擬 iOS Chrome／Safari 網址列與工具列高度）緊湊版面與開局觸控安全構圖（右側對手不被 9 鍵遮擋）、行動版 3D 選角展示台與依 snap 點捲動對齊之 12 職業單排橫滑列、12 場地響應式網格與不透明固定操作列、精簡實戰 HUD、行動預設低負載 3D 畫質（DPR 上限 `1.0`、陰影貼圖 `512`），以及 iOS Safari Web Audio 解鎖與 WebGL context 遺失／恢復後場地環境貼圖重建及舊世代 GL handle 防護。
 - **手機／平板加入主畫面原生 App 體驗與 Android／iOS 動畫教學**：內建完整 Web App meta、相對路徑 [`public/manifest.webmanifest`](public/manifest.webmanifest)（`display: "standalone"`、`orientation: "landscape"`）與 [`public/icons/`](public/icons/) 5 張離線原創 PNG 圖示（不引入 Service Worker，執行期依文件 CSP 動態連結 manifest 以相容網頁預覽 CSP）；自動偵測作業系統、瀏覽器（含 iPadOS 桌面版 UA、非 Safari 瀏覽器與 LINE／Facebook 等站內瀏覽器）與 standalone 獨立啟動狀態，提供標題頁非阻塞可關閉入口、操作教學彈窗常駐分頁與 Android／iOS 個別 3 步驟純 CSS＋SVG 動畫教學（支援 `prefers-reduced-motion: reduce`）。
 - **跨模組行動與筆電效能最佳化**：場地遮擋物採 8 扇區常態不透明＋按需透明與開戰前全場景／透明變體 shader 預熱（消除對戰途中編譯卡頓與常駐 overdraw）及包圍球／包圍盒粗篩；移除每幀全場景 `updateMatrixWorld(true)`；行動 `low` 畫質封頂 DPR `1.0`、停載 normal 貼圖並精簡次要動態光與粒子；行動端停用疊在 WebGL 上方的 `backdrop-filter`；HUD／觸控 DOM 變更快取與角色骨架熱路徑零配置；Vite 拆出獨立 `three` chunk 改善快取與主套件載入。
-- **完全離線與合法 CC0／開源授權**：所有 3D 人形 GLB 骨架、動畫庫與 1K PBR 貼圖皆採 CC0 1.0 並離線打包於 `public/assets/`（62 檔，12×12 擴充零新增第三方二進位素材），另於 `public/icons/` 附 5 張離線程序化生成之原創 Web App 圖示（條目 `INT-WEBAPP`）；GLB 皆為未壓縮標準 glTF、執行期不需 WebAssembly 解碼器且零 Service Worker（相容網頁預覽 Content-Security-Policy），詳見 [`LICENSES.md`](LICENSES.md)。
+- **完全離線與合法 CC0／開源授權**：所有 3D 人形 GLB 骨架、動畫庫與 1K PBR 貼圖皆採 CC0 1.0 並離線打包於 `public/assets/`（62 檔，12×12 擴充零新增第三方二進位素材），另於 `public/icons/` 附 5 張離線程序化生成之原創 Web App 圖示（條目 `INT-WEBAPP`），並隨建置打包零相依純 JS 套件 `qr@0.7.2`（條目 `LIB-QR`，MIT 授權；`qr/decode.js` 拆為獨立按需 chunk，僅相機掃碼且無原生 `BarcodeDetector` 時載入）；GLB 皆為未壓縮標準 glTF、執行期零 WebAssembly 且零 Worker／Service Worker（相容網頁預覽 Content-Security-Policy），詳見 [`LICENSES.md`](LICENSES.md)。
 
 ### 12 位職業角色與 12 張寫實主題場地
 
@@ -97,7 +97,7 @@ Fork 後要自行部署：到儲存庫 **Settings → Pages**，把 **Source** �
 
 ### 行動裝置（手機／平板）遊玩與觸控操作
 
-- **建議橫向握持**：手機與平板建議採**橫向雙手握持**遊玩單人對戰（PvE）。若要在觸控裝置進行同機雙人對戰（Local PvP），因不做單螢幕雙人分割虛擬搖桿，建議外接標準遊戲手把或鍵盤（觸控覆層操作 P1）。
+- **建議橫向握持**：手機與平板建議採**橫向雙手握持**遊玩單人對戰（PvE）或**同區網雙人對戰（LAN PvP）**。同區網雙人對戰時，房主 P1 與加入方 P2 各自在自己的裝置上操控（支援手機↔手機、桌機↔手機／平板或桌機↔桌機直連），維持各機單一動態鎖定鏡頭不做分割畫面，加入方 P2 的 HUD 與滿氣必殺鍵會自動依 `localSlot = 1` 標示本機身分與發光提示。
 - **直向橫屏引導**：於觸控裝置直向開啟時會顯示橫屏引導提示：
   - 在標題、模式、選角、選場地等選單畫面可點擊「**仍以直向繼續**」關閉提示繼續操作（選角 3D 展示台與 12 職業橫滑列仍維持可見）。
   - 對戰中處於或轉為直向時，系統會**自動暫停並清空觸控輸入**以防卡鍵；旋轉回橫向後引導提示自動關閉，點擊「**繼續對戰**」即可接續戰鬥。
@@ -145,28 +145,49 @@ Fork 後要自行部署：到儲存庫 **Settings → Pages**，把 **Source** �
 | **Android（手機／平板）** | 若瀏覽器觸發 `beforeinstallprompt`，標題頁與教學內直接提供「**一鍵安裝**」按鈕；站內瀏覽器則提示先點選單「在瀏覽器開啟（Chrome）」。 | **1.** 點擊瀏覽器右上角 `⋮` 選單 → **2.** 點選「**安裝應用程式**」或「**加到主畫面**」→ **3.** 確認「**安裝**」／「**新增**」，自桌面圖示以橫向獨立視窗啟動。 |
 | **iOS／iPadOS（iPhone／iPad）** | 自動區分 iPhone（底部工具列）與 iPad（右上網址列旁）分享鍵位置；非 Safari 瀏覽器提示網址列分享鈕或改用 Safari；站內瀏覽器提示先點右上「⋯」→「在 Safari 開啟」。 | **1.** 點擊 Safari「**分享**」圖示（方框＋向上箭頭）→ **2.** 上滑分享面板點選「**加入主畫面**」→ **3.** 點選右上角「**新增**」，自桌面圖示以獨立全螢幕啟動。 |
 
-### 鍵盤與手把按鍵對照表
+### 同區網雙人對戰（LAN PvP・純前端 WebRTC 直連）
 
-| 指令動作 | 單人鍵盤（PvE） | 雙人鍵盤 P1（左區） | 雙人鍵盤 P2（右區） | 手把（W3C Standard） |
-| --- | --- | --- | --- | --- |
-| **360° 移動**（依鏡頭方向） | `W` `A` `S` `D` | `W` `A` `S` `D` | `↑` `←` `↓` `→` | 左搖桿／十字鍵 |
-| **輕攻擊**（連按三段連擊） | `J` | `F` | `K` | `X` / `□` |
-| **重攻擊** | `K` | `G` | `L` | `Y` / `△` |
-| **防禦**（按住） | `L` | `H` | `;` | `RB` / `R1` |
-| **跳躍** | `空白鍵` | `空白鍵` | `/` | `A` / `✕` |
-| **衝刺／閃避** | `左 Shift` | `左 Shift` | `.` | `B` / `○` |
-| **技能一** | `U` | `R` | `I` | `LB` / `L1` |
-| **技能二** | `I` | `T` | `O` | `LT` / `L2` |
-| **技能三** | `O` | `Y` | `P` | `RT` / `R2` |
-| **必殺技**（氣量 100%） | `;` | `B` | `,` | `R3`（按下右搖桿） |
-| **暫停／恢復** | `Esc` | `Esc` | `Esc` | `Start` |
+本遊戲雙人對戰採**瀏覽器原生 WebRTC DataChannel（`iceServers: []`）純前端區網直連**，完全不需後端信令／配對伺服器，也不發送任何外部 STUN／TURN 或 CDN 請求。兩台連上**同一個 Wi-Fi 或有線區網**的裝置（桌機、筆電、手機、平板任意組合）交換一次精簡連線碼即可即時鎖步對戰：
 
-### 雙人操作、手把與 12 職業出招表說明
+1. **房主（P1）建立房間**：於模式選擇點擊「**同區網雙人對戰**」→「**建立房間（房主 P1）**」，畫面會產生本機 Offer 精簡連線碼（`AR1O.…`，≤ 240 字）與純前端內嵌 SVG QR Code。
+2. **加入方（P2）讀取 Offer 並產生回覆碼**：點擊「**加入房間（加入方 P2）**」，以 HTTPS 後置鏡頭點擊「**相機掃碼**」掃描房主 QR Code，或直接點擊「**貼上連線碼**」／手動貼入 `AR1O.…` 後送出，畫面即產生 Answer 回覆碼（`AR1A.…`）與 QR Code。
+3. **房主套用回覆碼並連通**：房主掃描或貼上加入方的 `AR1A.…` 回覆碼（建議於產生後 **30 秒內**套用），雙端 DataChannel 開通後自動進入雙端同步 12 職業 3D 選角展示台。
+4. **同步選角、選場地、BO3 對戰與結算**：
+   - 選角畫面中雙方各自以單人鍵盤（`W A S D`／方向鍵移動游標、`F` 鎖定、`G` 解除）、手把或觸控操作自身欄位，對方游標、鎖定與鏡像異色塗裝即時同步；雙方鎖定後由房主挑選 12 張場地並開戰（加入方即時跟隨預覽、唯讀）。
+   - 對戰採 60 Hz 固定輸入延遲 Lockstep 同步（預設延遲 3 幀），各端以獨立量化視角偏航角（`playerViewYaws`）運算移動方向，即使桌機 `16:9` 與手機橫向觸控構圖螢幕比例不同也維持位元級一致；每 30 幀比對 `MatchState` 雜湊防 desync。
+   - 暫停規則為**僅暫停方可恢復**（切頁、轉直向或 WebGL context 遺失會自動暫停並通知對手）；結算畫面「再戰一場」需雙方同意（由房主分發新 `seed`），任一方點選「重新選角」或「更換場地」則由房主同步切換；對手離房或斷線會安全停戰、釋放所有 WebRTC 與 GPU 資源並返回大廳顯示原因。
 
-- **單鍵盤雙人分區**：P1 左區與 P2 右區之間保留 `U / J / M` 欄位緩衝、完全不重疊，無數字鍵盤的筆電也能直接遊玩。若部分筆電鍵盤同時按下多鍵出現鬼鍵，建議 Local PvP 時至少一方使用標準手把。
-- **瀏覽器 Gamepad API**：支援符合 W3C `standard` mapping 的有線／藍牙手把（插入後按任意鍵即可自動識別，支援熱插拔）。
-  - **PvE 模式**：P1 可同時使用單人鍵盤與手把。
-  - **Local PvP 模式**：可在標題畫面或暫停選單的「**系統設定**」切換手把指派順序（「第 1 支手把 → P1」或「第 1 支手把 → P2」）。
+#### 相機掃碼降級與區網排錯
+
+- **相機掃碼與複製貼碼降級**：瀏覽器僅在安全連線（HTTPS 或 `localhost`）開放相機存取，掃碼優先採用原生 `BarcodeDetector`，缺乏時才按需動態載入純 JS `qr/decode.js`（零 WASM／零 Worker）。在非 HTTPS（`insecure`）、無相機 API（`unsupported`）、拒絕權限（`denied`）、無可用鏡頭（`no_camera`）或裝置忙碌（`error`）時，大廳會自動降級顯示引導文案，改用「**一鍵複製連線碼**」與「**貼上連線碼**」即可完成連線。
+- **常見區網無法連通排錯**：
+  - **確認同一 Wi-Fi／區域網路**：兩台裝置須連至同一個路由器 Wi-Fi、有線網段或同一手機熱點（不支援跨網際網路遠端對戰）。
+  - **避開訪客網路與 AP 隔離（Client Isolation）**：公共 Wi-Fi、公司／學校網路或路由器訪客網路常啟用用戶端隔離阻擋同網段互連，請改用一般家用 Wi-Fi 或同一手機熱點。
+  - **允許瀏覽器區網與 mDNS 權限**：系統提示「尋找並連線至區域網路裝置」時請點選允許；部分環境封鎖 mDNS（`*.local`）時，授權相機掃碼可協助瀏覽器釋出區域 IP 候選。
+  - **檢查電腦 UDP 防火牆**：Windows Defender、macOS 防火牆或防毒軟體若封鎖瀏覽器區網 UDP 封包會造成連線逾時，請放行私人網路權限。
+  - **Answer 時效**：加入方產生回覆碼後若逾約 30 秒尚未連通，請點擊「**重新產生連線碼**」重新交換。
+
+### 鍵盤與手把按鍵對照表（PvE 與區網 PvP 各機共用）
+
+無論單人 PvE 或同區網雙人對戰，房主 P1 與加入方 P2 於各自裝置皆使用同一套**單人鍵盤**、**標準手把**與**行動多點觸控**（不需單鍵盤左右分區或手把指派切換；`src/types/input.ts` 之分區鍵位常數僅保留型別向下相容）：
+
+| 指令動作 | 單人鍵盤（PvE／區網各機） | 手把（W3C Standard） |
+| --- | --- | --- |
+| **360° 移動**（依鏡頭方向） | `W` `A` `S` `D` | 左搖桿／十字鍵 |
+| **輕攻擊**（連按三段連擊） | `J` | `X` / `□` |
+| **重攻擊** | `K` | `Y` / `△` |
+| **防禦**（按住） | `L` | `RB` / `R1` |
+| **跳躍** | `空白鍵` | `A` / `✕` |
+| **衝刺／閃避** | `左 Shift` | `B` / `○` |
+| **技能一** | `U` | `LB` / `L1` |
+| **技能二** | `I` | `LT` / `L2` |
+| **技能三** | `O` | `RT` / `R2` |
+| **必殺技**（氣量 100%） | `;` | `R3`（按下右搖桿） |
+| **暫停／恢復** | `Esc` | `Start` |
+
+### 手把支援與 12 職業出招表說明
+
+- **瀏覽器 Gamepad API**：支援符合 W3C `standard` mapping 的有線／藍牙手把（插入後按任意鍵即可自動識別，支援熱插拔）。不論 PvE 或同區網雙人對戰，本機連線的手把皆自動對應本機玩家欄位（房主 P1 或加入方 P2）並與本機鍵盤／觸控合併輸入；「系統設定」內以唯讀方式顯示目前手把自動對應說明。
 - **內建 12 職業出招表與系統設定**：標題畫面、選角畫面與戰鬥中按 `Esc`（手把 `Start` 或行動端點擊頂部「暫停」鈕）開啟的暫停選單，皆可隨時切換「**12 職業出招表與機制**」分頁，查閱全部 12 位角色共 96 招（每位 8 招：輕攻三段、重攻、技能一～三與滿氣必殺技）的完整說明、專屬職業機制與幀數據；戰鬥中於暫停選單開啟出招表時，會自動以 `★` 標記目前場上對戰雙方的職業分頁方便快速查閱。另可於「系統設定」調整主音量／靜音、3D 畫質等級（低／中／高）與「行動觸控介面」（自動／開啟／關閉）。
 
 ## 自動化測試與驗收指令
@@ -176,14 +197,15 @@ Fork 後要自行部署：到儲存庫 **Settings → Pages**，把 **Source** �
 | 指令 | 說明 |
 | --- | --- |
 | `npm run typecheck` | 執行 TypeScript 嚴格型別檢查（`tsc --noEmit -p tsconfig.json`） |
-| `npm test` | 執行全套 Vitest 單元與回歸測試（`vitest run`，涵蓋 12×12 契約、96 招核心戰鬥與機制、12 職業 PvE AI、輸入、12 職業角色資產與動畫、12 張場地與資源釋放、渲染鏡頭與 shader 預熱、VFX、音效、UI、加入主畫面偵測／CSP 連結／動畫教學狀態機與授權檢核） |
+| `npm test` | 執行全套 Vitest 單元與回歸測試（`vitest run`，涵蓋 12×12 契約、96 招核心戰鬥與 `playerViewYaws`、12 職業 PvE AI、輸入、12 職業角色資產與動畫、12 張場地與資源釋放、渲染鏡頭與 shader 預熱、VFX、音效、UI、加入主畫面偵測／CSP 連結／動畫教學、`src/net/` 非 trickle SDP／Lockstep／雜湊／Peer、`src/game/lan.ts` 流程整合、`qr` 編解碼邊界與授權檢核） |
 | `npm run test:watch` | 以監視模式執行 Vitest |
-| `npm run build` | 型別檢查並輸出正式離線建置產物至 `dist/` |
-| `npm run e2e:quick` | 對 `dist/` 執行桌機 Playwright 無頭 Chromium 快速端對端冒煙驗收（需先執行 `npm run build`） |
-| `npm run e2e` | 對 `dist/` 執行桌機完整端對端瀏覽器驗收（`e2e/acceptance.mjs`，`1366×768`）：檢核 `dist/assets/three-*.js` 獨立 chunk 與實際載入、零 Worker／Service Worker、Web App meta／`manifest.webmanifest`／5 張 `icons/*.png` HTTP 200、預覽 CSP（同源 HTML／HEAD）與 GitHub Pages 無 CSP 雙情境 manifest 連結行為、常駐「加入主畫面」分頁與 R2／`reduced-motion`、標題 12 職業徽章展示不溢位、全部 12 職業 3D 展示台預覽／招式試演／鏡像異色塗裝、全部 12 張場地卡片詳情與逐一切換開戰實測、新增職業 PvE 基礎／進階與 Local PvP BO3＋KO 慢動作（0.3×）＋結算、12 職業出招表與對戰標記、雙人分區鍵盤與虛擬手把、預設零觸控覆層、12 場地 60 FPS 與 CPU 4× 降速、涵蓋全部 12 職業與 12 場地的 24 場重複開戰 GPU 零洩漏迴圈（textures／buffers／geometries 成長皆 0），以及代理 12 併發 429 模擬，產出 `e2e/artifacts/report.json` 與截圖 |
+| `npm run build` | 型別檢查並輸出正式離線建置產物至 `dist/`（含獨立 `three` 與按需 `decode` chunk） |
+| `npm run e2e:quick` | 對 `dist/` 執行桌機 Playwright 無頭 Chromium 快速端對端冒煙驗收（跳過 BO3 與 L8 重連循環，需先執行 `npm run build`） |
+| `npm run e2e` | 對 `dist/` 執行桌機完整端對端瀏覽器驗收（`e2e/acceptance.mjs`，`1366×768` × 2）：檢核獨立 `three` chunk、零 Worker／Service Worker／WASM、加入主畫面與 R1 預覽 CSP（同源 HTML／HEAD）、標題 12 徽章、12 職業 3D 展示台與招式試演、12 張場地 60 FPS 與 CPU 4× 降速、PvE 基礎／進階 BO3、24 場重複開戰 GPU 零洩漏，以及 **L1–L8 桌機雙頁真實 WebRTC 區網對連**（大廳四面板與錯碼恢復、雙頁同步選角與 12 職業鏡像異色、房主選場地加入方唯讀、單人鍵盤與加入方虛擬手把實戰、輸入可見延遲、同步暫停探針、BO3 Lockstep 零 desync、結算雙端投票再戰／重新選角、3 次離房循環＋對端關頁斷線、GPU 與 `RTCPeerConnection` 零洩漏及 N1–N9 零外部請求／零 STUN·TURN 斷言），產出 `e2e/artifacts/report.json` 與截圖 |
 | `npm run e2e:mobile:quick` | 對 `dist/` 執行行動裝置快速端對端驗收（略過完整 BO3 對戰，需先執行 `npm run build`） |
-| `npm run e2e:mobile` | 對 `dist/` 執行完整行動裝置端對端驗收（`e2e/mobile.mjs`）：以 CDP 真實多點觸控驗證 iPhone 13 橫向 `844×390`（含新職業／新場地 BO3 完整對戰、12 張場地巡檢與結算 D2 回歸）、超矮橫屏 `780×320`、iPhone 直向 `390×844`、iPad Air `1180×820` 與 Android 平板 `1024×768`，並附 12 組加入主畫面情境矩陣（iPadOS 桌面版 UA Safari／Chrome、Mac Safari、Android Chrome 含 `beforeinstallprompt` 一鍵安裝、LINE／Facebook 站內瀏覽器、iOS／Android standalone 隱藏與常駐重看、關閉提示持久化、直向 `reduced-motion` 與 GitHub Pages 無 CSP 情境）；涵蓋 R1 同源 HTML／HEAD 預覽 CSP、R2 圓點不遮字（9 場景）、R3 `390×844` 標題零溢位、12 職業橫滑／雙排選角列不遮擋 3D 展示台、12 場地網格與底部不透明操作列不裁切不透字、開局 12 張場地右側對手不被 9 鍵遮擋、多點觸控與防卡鍵、防捏合／雙擊縮放、旋轉與網址列伸縮對齊、行動 `low` 預算（DPR `1.0`／陰影 `512`／零 normal 貼圖／零 `backdrop-filter`）、WebGL context 恢復零 `INVALID_OPERATION` 與代理 429 模擬；另支援 `--engine=webkit` 選配引擎全量執行（限 WPE headless，未涵蓋實體 iOS／Android 裝置硬體實測），產出 `e2e/artifacts/mobile/report.json` 與截圖 |
+| `npm run e2e:mobile` | 對 `dist/` 執行完整行動裝置端對端驗收（`e2e/mobile.mjs`）：驗證 5 個行動／平板視口（`844×390`、`780×320`、`390×844`、`1180×820`、`1024×768`）既有 12×12 回歸、12 組加入主畫面情境矩陣、**5 視口區網大廳四面板與 5 種相機掃碼降級模式**（`insecure`／`unsupported`／`denied`／`no_camera`／`error`，全程零 `backdrop-filter`），以及 **桌機 `1366×768` 房主 P1 ↔ 手機橫向 `844×390` 加入方 P2（`localSlot = 1`）跨比例雙頁 WebRTC 實戰**（多點觸控 360° 搖桿、9 鍵、多指防卡鍵、滿氣必殺發光、`playerViewYaws` 跨比例零 desync、暫停與斷線零洩漏及 N1–N9）；另支援 `--engine=webkit` 選配引擎執行並如實記錄 WebKit 邊界，產出 `e2e/artifacts/mobile/report.json` 與截圖 |
 | `npm run e2e:all` | 依序執行桌機完整驗收（`npm run e2e`）與行動裝置完整驗收（`npm run e2e:mobile`） |
+| `node e2e/lanAudit.mjs --base=<URL>` | 以獨立 CLI 對線上 GitHub Pages 執行桌機、行動與雙頁 WebRTC 區網對連（桌機↔桌機、桌機↔行動跨比例）、HTTPS 掃碼降級與線上 `LICENSES.md` SHA-256 比對實測（不套預覽 CSP、不模擬代理） |
 
 ### E2E 進階參數與環境變數
 
@@ -199,6 +221,13 @@ npm run e2e:mobile -- --only=install
 # 以選配 WebKit 引擎執行行動裝置全量端對端驗收（主機需安裝 WebKit 系統依賴）
 npm run e2e:mobile -- --engine=webkit
 npm run e2e:mobile -- --engine=webkit --only=landscape,short,portrait
+
+# 若無頭環境 mDNS 受限，選配停用 mDNS 隱藏本機 IP（預設啟用真實 mDNS）
+npm run e2e -- --lan-raw-ip
+npm run e2e:mobile -- --lan-raw-ip
+
+# 對線上 GitHub Pages 執行雙頁 WebRTC、多視口與 LICENSES.md SHA-256 線上實測
+node e2e/lanAudit.mjs --base=https://cyyeh.github.io/3d-fighting-game-demo/
 
 # 以可視瀏覽器視窗觀察執行過程
 npm run e2e -- --headed
@@ -232,22 +261,26 @@ E2E_MOBILE_PORT=4321 npm run e2e:mobile:quick
 │   ├── data/                 # 12 職業（96 招）與 12 場地靜態規格資料
 │   ├── core/                 # 60 Hz 決定性戰鬥模擬引擎、12 職業幀數據／機制與 BO3 流程
 │   ├── ai/                   # 12 職業基礎／進階 PvE AI（感知、策略、輸入合成）
-│   ├── input/                # 單／雙人鍵盤、Gamepad API 與行動多點觸控輸入提供者
+│   ├── input/                # 單人鍵盤、Gamepad API 與行動多點觸控輸入提供者（分區鍵位常數僅保留相容）
+│   ├── net/                  # 純前端 WebRTC DataChannel（iceServers: []）、非 trickle SDP 精簡碼、Lockstep、雜湊防 desync 與斷線偵測
 │   ├── assets/characters/    # GLB 載入快取、12 職業 PBR 外觀、42 件程序化道具與骨骼動畫管線
 │   ├── stages/               # 12 張寫實 3D 場地建置、8 扇區按需遮擋、PMREM 與資源追蹤釋放
 │   ├── render/               # 單一 WebGLRenderer、行動畫質表、動態鎖定鏡頭、shader 預熱、展示台與 context 防護
 │   ├── vfx/                  # 12 職業物件池粒子、區域、投射物與狀態光環特效
 │   ├── audio/                # Web Audio 12 職業主題音色、12 場地環境底噪與 iOS Safari 解鎖
-│   ├── ui/ & styles/         # 12×12 響應式選單、BO3 實戰 HUD、行動觸控覆層／直向引導、Android／iOS 加入主畫面動畫教學、12 職業出招表與系統設定
-│   └── game/                 # 狀態機、裝置與加入主畫面 OS／瀏覽器／standalone 偵測、CSP 動態 manifest 連結、BattleSession 與 60 Hz 迴圈
+│   ├── ui/                   # 12×12 響應式選單、區網大廳（lanLobby.ts）、localSlot HUD、行動觸控覆層／直向引導、加入主畫面動畫教學、12 職業出招表與系統設定
+│   │   └── qr/               # 純前端內嵌 SVG QR 生成（qr@0.7.2）與 HTTPS 相機掃碼（優先 BarcodeDetector，按需動態載入 qr/decode.js）＋複製貼碼降級
+│   ├── styles/               # 六視口響應式樣式與行動端零 backdrop-filter 規範
+│   └── game/                 # 狀態機、區網控制器（lan.ts）、裝置與加入主畫面偵測、CSP 動態 manifest 連結、BattleSession 與 60 Hz 迴圈
 ├── scripts/                  # 離線原創圖示產生器（generate-icons.mjs）與預覽 CSP 探測腳本（probe-webapp-csp.mjs）
-├── test/                     # Vitest 單元與回歸測試
+├── test/                     # Vitest 單元與回歸測試（含 test/net/ 與 test/core/playerViewYaws.test.ts）
 ├── e2e/
-│   ├── acceptance.mjs        # Playwright 12×12 桌機端對端瀏覽器驗收腳本
-│   ├── mobile.mjs            # Playwright 12×12 行動／平板多點觸控與加入主畫面端對端驗收腳本
+│   ├── lanAudit.mjs          # 桌機／行動／線上共用之雙頁 WebRTC 區網稽核模組、唯一 PREVIEW_CSP 定義與線上實測 CLI
+│   ├── acceptance.mjs        # Playwright 12×12 桌機與雙頁 WebRTC（L1–L8）端對端驗收腳本
+│   ├── mobile.mjs            # Playwright 12×12 行動／平板、5 視口區網大廳／掃碼降級、跨比例雙頁 WebRTC 與加入主畫面驗收腳本
 │   └── installAudit.mjs      # 桌機／行動共用之 R1 預覽 CSP、manifest／圖示與加入主畫面動畫教學檢核模組
 ├── licenses/                 # 角色與場地分項授權清單
-├── docs/                     # 架構基準（architecture.md）、12×12 擴充規格（expansion-12-spec.md）、行動藍圖（mobile-plan.md）與驗收報告（acceptance-report.md）
+├── docs/                     # 架構基準（architecture.md）、12×12 規格、行動／區網整合與 E2E 計畫、驗收報告（acceptance-report.md）
 └── LICENSES.md               # 全專案第三方素材與程式庫授權總表
 ```
 
@@ -277,8 +310,11 @@ E2E_MOBILE_PORT=4321 npm run e2e:mobile:quick
 | 14 | 12 職業場地全量回歸驗收、文件更新與 Pages 重部署 | 擴充桌機／行動 E2E 至 12×12 全量（含 WebKit 全量與 24 場 GPU 零洩漏）、開戰前 shader 預熱與 `780×320` 橫滑 snap 修正、更新 README 與驗收報告、推送重部署 GitHub Pages 與線上雙端實測 |
 | 15 | 行動裝置加入主畫面原生體驗與 Android／iOS 動畫教學 | 補齊 Web App meta、相對路徑 `manifest.webmanifest` 與 `public/icons/` 5 張原創離線 PNG 圖示（`INT-WEBAPP`），實作 OS／瀏覽器／standalone 偵測、依文件 CSP 動態連結 manifest（零 Service Worker）、標題頁非阻塞入口、操作教學常駐分頁與 Android／iOS 個別 3 步驟純 CSS＋SVG 動畫教學及單元測試 |
 | 16 | 加入主畫面 E2E 驗收、文件更新與 Pages 重部署 | 落實 R1 同源 HTML／HEAD 預覽 CSP 攔截、擴充桌機與行動（Chromium＋WebKit 全量）加入主畫面雙平台／六視口／12 情境矩陣與 manifest／圖示 E2E 驗收、修復 `390×844` 教學彈窗水平溢位、重跑全量回歸、更新本 README 與驗收報告並推送重部署 GitHub Pages 完成雙端線上實測 |
+| 17 | 區網 P2P 共用契約、核心同步與 WebRTC 網路層 | 向下相容擴充 `SimulationInput.playerViewYaws` 防不同螢幕比例不同步，實作 `src/net/` 純前端 WebRTC DataChannel（`iceServers: []`）、非 trickle SDP 精簡連線碼、輸入／視角量化、固定輸入延遲 Lockstep、狀態雜湊防 desync、心跳斷線偵測與單元測試 |
+| 18 | 區網雙人對戰流程、輸入與大廳 QR 介面整合 | 實作 `src/game/lan.ts` 雙端同步流程、各機獨立單人操控與 `localSlot` 驅動 HUD／觸控、`lan_lobby` 大廳、純前端 SVG QR（`qr@0.7.2`，`LIB-QR`）與 HTTPS 相機掃碼（按需動態載入 `qr/decode.js`）＋貼碼降級、六視口零行動 `backdrop-filter` 樣式與單元測試 |
+| 19 | 區網雙人對戰雙頁 E2E 驗收、文件更新與 Pages 重部署 | 新增共用 `e2e/lanAudit.mjs`（單一 `PREVIEW_CSP` 定義、N1–N9 守衛與線上實測 CLI），擴充桌機雙頁 L1–L8 與行動 5 視口大廳／5 種掃碼降級／桌機↔行動跨比例雙頁 WebRTC 實戰 E2E、修正 `e2e/installAudit.mjs` 開窗步驟 1 自動換步競態、重跑五道驗證門檻、更新本 README 與驗收報告並重部署 GitHub Pages 完成雙端線上實測 |
 
 ## 授權聲明
 
-- 本專案打包之所有第三方 3D 模型、骨骼動畫與 PBR 貼圖皆採用 **CC0 1.0 Universal** 授權；`public/icons/` 5 張 Web App PNG 圖示與 `public/manifest.webmanifest` 為本專案原創離線程序化生成（條目 `INT-WEBAPP`，CC0 1.0）；打包之開源程式庫 Three.js 採用 **MIT License**（素材管線使用的 meshoptimizer 亦為 MIT，授權全文一併收錄）。
+- 本專案打包之所有第三方 3D 模型、骨骼動畫與 PBR 貼圖皆採用 **CC0 1.0 Universal** 授權；`public/icons/` 5 張 Web App PNG 圖示與 `public/manifest.webmanifest` 為本專案原創離線程序化生成（條目 `INT-WEBAPP`，CC0 1.0）；打包之開源程式庫 Three.js（`LIB-THREE`）與純 JS QR 編解碼套件 `qr@0.7.2`（`LIB-QR`，雙授權選用 MIT）皆採用 **MIT License**（素材管線使用的 meshoptimizer 亦為 MIT，三份 MIT 授權全文一併收錄）。
 - 完整素材來源、修改紀錄與 MIT 授權全文請見 [`LICENSES.md`](LICENSES.md)（建置後亦隨遊戲產物散布於 `dist/LICENSES.md`）。

@@ -1,5 +1,8 @@
 /**
- * 玩家輸入規劃與合併：每位真人玩家 = 一個鍵盤分區 ∪ 指派的手把（可同時使用）；P1 另可合併行動觸控。
+ * 玩家輸入規劃與合併：本機真人玩家 = 單人鍵盤 ∪ 任一手把（可同時使用），另可合併行動觸控。
+ * - PvE：P1 為本機真人、P2 為 AI。
+ * - 區網對戰（mode 'pvp'）：每台裝置只操控自己的欄位（房主 P1 = 0、加入方 P2 = 1），鍵位與 PvE 相同；
+ *   對手欄位為 'remote'，本機不建立任何輸入來源，輸入由 src/net Lockstep 供給。
  * 手把 provider 對未連線的 index 回傳中立輸入，觸控 provider 在觸控停用時回傳中立輸入，
  * 因此插拔手把或切換觸控設定都不需重建。
  */
@@ -17,46 +20,62 @@ import {
   type PlayerInputSource,
   type PlayerInputState,
 } from '../types/input';
-import type { AIDifficulty, GameMode } from '../types/combat';
+import type { AIDifficulty, GameMode, PlayerSlot } from '../types/combat';
 import type { GameSettings, InputStatus, PlayerBindingInfo } from './contracts';
 
 export interface SlotInputPlan {
-  readonly controller: 'human' | 'ai';
+  /** remote = 區網對手欄位（沒有本機來源）。 */
+  readonly controller: 'human' | 'ai' | 'remote';
   readonly keyboard: KeyboardLayoutId | null;
   /** 合併使用的手把 index（依優先序）。 */
   readonly gamepads: readonly number[];
-  /** 合併行動觸控（只會出現在 P1 真人；未規劃觸控時不存在此欄位）。 */
+  /** 合併行動觸控（只會出現在本機真人欄位；未規劃觸控時不存在此欄位）。 */
   readonly touch?: true;
 }
 
 export type InputPlans = readonly [SlotInputPlan, SlotInputPlan];
 
 export interface PlanInputOptions {
-  /** true = P1 真人另外合併觸控來源（觸控停用時該來源輸出中立，不影響鍵盤／手把）。 */
+  /** true = 本機真人另外合併觸控來源（觸控停用時該來源輸出中立，不影響鍵盤／手把）。 */
   touch?: boolean;
+  /** 區網對戰的本機欄位（預設 0）；PvE 忽略（本機固定為 P1）。 */
+  localSlot?: PlayerSlot;
 }
 
 const AI_PLAN: SlotInputPlan = { controller: 'ai', keyboard: null, gamepads: [] };
+const REMOTE_PLAN: SlotInputPlan = { controller: 'remote', keyboard: null, gamepads: [] };
+/** 本機真人：單人鍵盤＋第 1、2 支手把皆可操作（誰先接上都能用）。 */
+const LOCAL_HUMAN_PLAN: SlotInputPlan = { controller: 'human', keyboard: 'solo', gamepads: [0, 1] };
 
+/** 區網對手欄位的顯示名稱（HUD 連線提示）。 */
+export const REMOTE_PLAYER_LABEL = '區網對手';
+
+/**
+ * 依模式規劃雙方輸入來源。
+ * gamepadOrder 是同機雙人時期的手把指派設定：PvE 與區網對戰的本機玩家都合併兩支手把，目前不影響結果
+ *（保留參數以維持呼叫端與設定相容；split_p1／split_p2 鍵位只保留型別，不再被規劃）。
+ */
 export function planInputs(
   mode: GameMode,
-  gamepadOrder: GameSettings['gamepadOrder'],
+  _gamepadOrder: GameSettings['gamepadOrder'],
   options?: PlanInputOptions,
 ): InputPlans {
-  const withTouch = (plan: SlotInputPlan): SlotInputPlan => (options?.touch === true ? { ...plan, touch: true } : plan);
-  if (mode === 'pve') {
-    return [withTouch({ controller: 'human', keyboard: 'solo', gamepads: [0, 1] }), AI_PLAN];
-  }
-  const [p1Pad, p2Pad] = gamepadOrder === 'p2_first' ? [1, 0] : [0, 1];
-  return [
-    withTouch({ controller: 'human', keyboard: 'split_p1', gamepads: [p1Pad] }),
-    { controller: 'human', keyboard: 'split_p2', gamepads: [p2Pad] },
-  ];
+  const local: SlotInputPlan = options?.touch === true ? { ...LOCAL_HUMAN_PLAN, touch: true } : LOCAL_HUMAN_PLAN;
+  if (mode === 'pve') return [local, AI_PLAN];
+  return options?.localSlot === 1 ? [REMOTE_PLAN, local] : [local, REMOTE_PLAN];
+}
+
+/** 本機真人操控的欄位（PvE 與房主為 0、加入方為 1）；沒有真人欄位時回傳 null。 */
+export function localSlotOf(plans: InputPlans): PlayerSlot | null {
+  if (plans[0].controller === 'human') return 0;
+  if (plans[1].controller === 'human') return 1;
+  return null;
 }
 
 /**
  * 一個欄位要建立的輸入來源，依合併順序排列：鍵盤 → 手把 → 觸控。
  * 觸控固定排最後：全部來源都中立時 mergeInputStates 的 source 取第一個來源，桌機輸出因此不變。
+ * AI 與區網對手欄位沒有來源。
  */
 export function planSources(plan: SlotInputPlan): PlayerInputSource[] {
   if (plan.controller !== 'human') return [];
@@ -81,6 +100,9 @@ function describePlan(
       label: aiDifficulty === 'advanced' ? 'CPU（進階）' : 'CPU（基礎）',
     };
   }
+  if (plan.controller === 'remote') {
+    return { controller: 'remote', keyboardLayoutId: null, gamepadIndex: null, label: REMOTE_PLAYER_LABEL };
+  }
   const gamepadIndex = plan.gamepads.find((index) => connected.has(index)) ?? null;
   const keyboardLabel = plan.keyboard ? DEFAULT_KEYBOARD_LAYOUTS[plan.keyboard].label : '';
   const touch = plan.touch === true && touchActive;
@@ -97,8 +119,8 @@ function describePlan(
 }
 
 /**
- * touchActive = 觸控介面啟用中（resolveTouchActive）。只有規劃了觸控的欄位（P1）會標示，
- * 未啟用時輸出與桌機版完全相同（沒有 touch 欄位、label 不變）。
+ * touchActive = 觸控介面啟用中（resolveTouchActive）。只有規劃了觸控的本機欄位會標示
+ *（PvE 與房主為 P1、加入方為 P2），未啟用時輸出與桌機版完全相同（沒有 touch 欄位、label 不變）。
  */
 export function describeInputStatus(
   plans: InputPlans,

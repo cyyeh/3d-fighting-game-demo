@@ -122,7 +122,7 @@ export type BaseStageId = (typeof BASE_STAGE_IDS)[number];
 export type ExpansionStageId = (typeof EXPANSION_STAGE_IDS)[number];
 
 export const GAME_MODES = ['pve', 'pvp'] as const;
-/** 對戰模式：單人對 AI、同機雙人。 */
+/** 對戰模式：pve = 單人對 AI；pvp = 同區網不同機雙人對戰（WebRTC DataChannel 直連；同機雙人鍵位常數僅保留向下相容）。 */
 export type GameMode = (typeof GAME_MODES)[number];
 
 export const AI_DIFFICULTIES = ['basic', 'advanced'] as const;
@@ -864,6 +864,12 @@ export interface SimulationInput {
    * 無頭測試可傳入固定值（佔位鏡頭為 Math.PI，即朝 -Z 看）。
    */
   viewYaw: number;
+  /**
+   * 選用：各玩家欄位各自的鏡頭水平朝向（弧度）。區網對戰兩台裝置螢幕比例／觸控構圖不同，
+   * 鏡頭 yaw 各異；Lockstep 交換「量化後」的 yaw，雙端以相同數值套入以維持位元級決定性。
+   * 提供時 slot i 的移動軸以 playerViewYaws[i] 轉世界方向；未提供時兩欄位皆退回 viewYaw。
+   */
+  playerViewYaws?: readonly [number, number];
 }
 
 export interface CombatSimulation {

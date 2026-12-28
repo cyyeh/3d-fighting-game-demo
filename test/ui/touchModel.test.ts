@@ -77,6 +77,7 @@ describe('ui/touchModel', () => {
       null,
       'title',
       'mode_select',
+      'lan_lobby',
       'character_select',
       'stage_select',
       'loading',
@@ -296,6 +297,8 @@ describe('行動前端邊界與樣式回歸保護', () => {
     expect(css).toContain('.ui-root.is-touch-device .ui-topbar');
     expect(css).toContain('.ui-root.is-touch-device .ui-pause-overlay');
     expect(css).toContain('.ui-root.is-touch-device .ui-modal-backdrop');
+    expect(css).toContain('.ui-root.is-touch-device .ui-screen-lan');
+    expect(css).toMatch(/\.ui-title-sub\s*\{[^}]*text-wrap:\s*balance;/s);
     // 標準寫法必須先寫 -webkit-backdrop-filter 再寫 backdrop-filter，避免 LightningCSS 壓縮時移除標準屬性
     expect(css).toMatch(/-webkit-backdrop-filter:\s*none;\s*backdrop-filter:\s*none;/);
   });
@@ -363,7 +366,7 @@ describe('行動前端邊界與樣式回歸保護', () => {
     expect(modalSrc).toContain('formatMoveListTabLabel');
   });
 
-  it('src/ui/ 不直接匯入 render / audio / game / input 執行期實作，且不含僅限桌機字樣', () => {
+  it('src/ui/ 不直接匯入 render / audio / game / input / net 執行期實作，且不含僅限桌機字樣', () => {
     const uiFiles = walkTsFiles(path.join(ROOT, 'src/ui'));
     expect(uiFiles.length).toBeGreaterThan(0);
     const importRe = /^\s*import\s+([^;]*?)\s+from\s+['"]([^'"]+)['"]\s*;/gm;
@@ -374,7 +377,7 @@ describe('行動前端邊界與樣式回歸保護', () => {
         const clause = match[1]?.trim() ?? '';
         const specifier = match[2] ?? '';
         if (clause.startsWith('type ')) continue;
-        if (/^(?:\.\.\/)+(?:render|audio|game|input)(?:\/|$)/.test(specifier)) {
+        if (/^(?:\.\.\/)+(?:render|audio|game|input|net)(?:\/|$)/.test(specifier)) {
           violations.push(`${specifier} (${clause})`);
         }
       }

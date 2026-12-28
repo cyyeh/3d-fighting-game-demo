@@ -6,9 +6,11 @@ import {
   defaultInputConfig,
   describeInputStatus,
   listConnectedGamepads,
+  localSlotOf,
   mergeInputStates,
   planInputs,
   planSources,
+  REMOTE_PLAYER_LABEL,
 } from '../../src/game/input';
 import { DEFAULT_TOUCH_LAYOUT } from '../../src/types/input';
 import {
@@ -30,23 +32,62 @@ describe('輸入規劃', () => {
     expect(plans[1].controller).toBe('ai');
   });
 
-  it('PvP：單鍵盤左右分區，手把依指派順序各給一支', () => {
-    expect(planInputs('pvp', 'p1_first').map((p) => [p.keyboard, p.gamepads])).toEqual([
-      ['split_p1', [0]],
-      ['split_p2', [1]],
-    ]);
-    expect(planInputs('pvp', 'p2_first').map((p) => p.gamepads)).toEqual([[1], [0]]);
+  it('區網對戰：房主（localSlot 0）本機操控 P1，P2 為區網對手、沒有任何本機來源', () => {
+    const REMOTE = { controller: 'remote', keyboard: null, gamepads: [] };
+    const LOCAL = { controller: 'human', keyboard: 'solo', gamepads: [0, 1] };
+    expect(planInputs('pvp', 'p1_first')).toEqual([LOCAL, REMOTE]);
+    expect(planInputs('pvp', 'p1_first', { localSlot: 0 })).toEqual([LOCAL, REMOTE]);
+    expect(planSources(planInputs('pvp', 'p1_first', { localSlot: 0 })[1])).toEqual([]);
+    expect(localSlotOf(planInputs('pvp', 'p1_first', { localSlot: 0 }))).toBe(0);
   });
 
-  it('連線提示：只標示實際連線的手把', () => {
-    const plans = planInputs('pvp', 'p1_first');
+  it('區網對戰：加入方（localSlot 1）本機操控 P2，鍵位與手把同樣是單人配置；P1 為區網對手', () => {
+    const plans = planInputs('pvp', 'p1_first', { localSlot: 1 });
+    expect(plans).toEqual([
+      { controller: 'remote', keyboard: null, gamepads: [] },
+      { controller: 'human', keyboard: 'solo', gamepads: [0, 1] },
+    ]);
+    expect(planSources(plans[0])).toEqual([]);
+    expect(planSources(plans[1])).toEqual([
+      { kind: 'keyboard', layoutId: 'solo' },
+      { kind: 'gamepad', gamepadIndex: 0 },
+      { kind: 'gamepad', gamepadIndex: 1 },
+    ]);
+    expect(localSlotOf(plans)).toBe(1);
+    expect(localSlotOf(planInputs('pve', 'p1_first'))).toBe(0);
+  });
+
+  it('區網對戰不再使用同機分區鍵位；手把指派設定不影響結果（兩支手把都給本機玩家）', () => {
+    for (const localSlot of [0, 1] as const) {
+      for (const order of ['p1_first', 'p2_first'] as const) {
+        const plans = planInputs('pvp', order, { localSlot });
+        expect(plans.map((plan) => plan.keyboard)).not.toContain('split_p1');
+        expect(plans.map((plan) => plan.keyboard)).not.toContain('split_p2');
+        expect(plans[localSlot].gamepads).toEqual([0, 1]);
+        expect(plans[localSlot === 0 ? 1 : 0].controller).toBe('remote');
+      }
+    }
+    expect(planInputs('pve', 'p2_first')).toEqual(planInputs('pve', 'p1_first'));
+  });
+
+  it('連線提示：只標示實際連線的手把；區網對手欄位標示為「區網對手」', () => {
+    const plans = planInputs('pvp', 'p1_first', { localSlot: 1 });
     const none = describeInputStatus(plans, [], null);
-    expect(none.players[0].gamepadIndex).toBeNull();
-    expect(none.players[0].label).toBe(DEFAULT_KEYBOARD_LAYOUTS.split_p1.label);
+    expect(none.players[0]).toEqual({
+      controller: 'remote',
+      keyboardLayoutId: null,
+      gamepadIndex: null,
+      label: REMOTE_PLAYER_LABEL,
+    });
+    expect(none.players[1].gamepadIndex).toBeNull();
+    expect(none.players[1].label).toBe(DEFAULT_KEYBOARD_LAYOUTS.solo.label);
     const one = describeInputStatus(plans, [{ index: 1, id: 'pad' }], null);
     expect(one.players[0].gamepadIndex).toBeNull();
-    expect(one.players[1].gamepadIndex).toBe(1);
+    expect(one.players[1]).toMatchObject({ controller: 'human', keyboardLayoutId: 'solo', gamepadIndex: 1 });
     expect(one.players[1].label).toContain('手把 2');
+    const hostSide = describeInputStatus(planInputs('pvp', 'p1_first', { localSlot: 0 }), [{ index: 0, id: 'pad' }], null);
+    expect(hostSide.players[0].label).toBe(`${DEFAULT_KEYBOARD_LAYOUTS.solo.label}＋手把 1`);
+    expect(hostSide.players[1].label).toBe(REMOTE_PLAYER_LABEL);
     const pve = describeInputStatus(planInputs('pve', 'p1_first'), [], 'advanced');
     expect(pve.players[1]).toMatchObject({ controller: 'ai', label: 'CPU（進階）' });
   });
@@ -136,13 +177,16 @@ describe('觸控輸入規劃', () => {
     }
   });
 
-  it('只有 P1 真人合併觸控；P2 與 AI 沒有', () => {
+  it('只有本機真人欄位合併觸控；AI 與區網對手沒有', () => {
     const pve = planInputs('pve', 'p1_first', { touch: true });
     expect(pve[0]).toEqual({ controller: 'human', keyboard: 'solo', gamepads: [0, 1], touch: true });
     expect(pve[1]).toEqual({ controller: 'ai', keyboard: null, gamepads: [] });
-    const pvp = planInputs('pvp', 'p2_first', { touch: true });
-    expect(pvp[0]).toEqual({ controller: 'human', keyboard: 'split_p1', gamepads: [1], touch: true });
-    expect(pvp[1]).toEqual({ controller: 'human', keyboard: 'split_p2', gamepads: [0] });
+    const host = planInputs('pvp', 'p1_first', { touch: true, localSlot: 0 });
+    expect(host[0]).toEqual({ controller: 'human', keyboard: 'solo', gamepads: [0, 1], touch: true });
+    expect(host[1]).toEqual({ controller: 'remote', keyboard: null, gamepads: [] });
+    const guest = planInputs('pvp', 'p1_first', { touch: true, localSlot: 1 });
+    expect(guest[0]).toEqual({ controller: 'remote', keyboard: null, gamepads: [] });
+    expect(guest[1]).toEqual({ controller: 'human', keyboard: 'solo', gamepads: [0, 1], touch: true });
   });
 
   it('planSources：鍵盤 → 手把 → 觸控，觸控固定排最後；AI 沒有來源', () => {
@@ -154,24 +198,28 @@ describe('觸控輸入規劃', () => {
       { kind: 'touch' },
     ]);
     expect(planSources(p2)).toEqual([]);
-    expect(planSources(planInputs('pvp', 'p1_first')[0])).toEqual([
-      { kind: 'keyboard', layoutId: 'split_p1' },
-      { kind: 'gamepad', gamepadIndex: 0 },
-    ]);
+    // 加入方：觸控接在 P2（本機欄位），順序同樣是鍵盤 → 手把 → 觸控。
+    const guest = planInputs('pvp', 'p1_first', { touch: true, localSlot: 1 });
+    expect(planSources(guest[0])).toEqual([]);
+    expect(planSources(guest[1])).toEqual(planSources(p1));
   });
 
-  it('輸入狀態：觸控啟用時只在 P1 標示「觸控」，未啟用時與桌機輸出相同', () => {
-    const plans = planInputs('pvp', 'p1_first', { touch: true });
-    const desktop = describeInputStatus(planInputs('pvp', 'p1_first'), [{ index: 0, id: 'pad' }], null);
+  it('輸入狀態：觸控啟用時只在本機欄位標示「觸控」（加入方為 P2），未啟用時與桌機輸出相同', () => {
+    const plans = planInputs('pvp', 'p1_first', { touch: true, localSlot: 1 });
+    const desktop = describeInputStatus(planInputs('pvp', 'p1_first', { localSlot: 1 }), [{ index: 0, id: 'pad' }], null);
     expect(describeInputStatus(plans, [{ index: 0, id: 'pad' }], null)).toEqual(desktop);
     expect(describeInputStatus(plans, [{ index: 0, id: 'pad' }], null, false)).toEqual(desktop);
-    expect('touch' in desktop.players[0]).toBe(false);
+    expect('touch' in desktop.players[1]).toBe(false);
 
     const active = describeInputStatus(plans, [{ index: 0, id: 'pad' }], null, true);
-    expect(active.players[0].touch).toBe(true);
-    expect(active.players[0].label).toBe(`觸控＋${DEFAULT_KEYBOARD_LAYOUTS.split_p1.label}＋手把 1`);
-    expect(active.players[1].touch).toBeUndefined();
-    expect(active.players[1].label).toBe(DEFAULT_KEYBOARD_LAYOUTS.split_p2.label);
+    expect(active.players[1].touch).toBe(true);
+    expect(active.players[1].label).toBe(`觸控＋${DEFAULT_KEYBOARD_LAYOUTS.solo.label}＋手把 1`);
+    expect(active.players[0].touch).toBeUndefined();
+    expect(active.players[0].label).toBe(REMOTE_PLAYER_LABEL);
+
+    const hostActive = describeInputStatus(planInputs('pvp', 'p1_first', { touch: true, localSlot: 0 }), [], null, true);
+    expect(hostActive.players[0]).toMatchObject({ touch: true, label: `觸控＋${DEFAULT_KEYBOARD_LAYOUTS.solo.label}` });
+    expect(hostActive.players[1].touch).toBeUndefined();
 
     const pve = describeInputStatus(planInputs('pve', 'p1_first', { touch: true }), [], 'basic', true);
     expect(pve.players[0].label).toBe(`觸控＋${DEFAULT_KEYBOARD_LAYOUTS.solo.label}`);
@@ -298,5 +346,70 @@ describe('P1 觸控與鍵盤／手把合併', () => {
     expect(paused.buttons.light.released).toBe(true);
     expect(paused.source).toBe('keyboard');
     input.dispose();
+  });
+});
+
+describe('區網加入方（localSlot = 1）：觸控、鍵盤與手把驅動 P2', () => {
+  function setup() {
+    const target = new MockEventTarget();
+    let pads: (GamepadLike | null)[] = [];
+    const touch = createTouchController();
+    const env: InputEnv = { target, getGamepads: () => pads, touch };
+    const config = defaultInputConfig();
+    const plans = planInputs('pvp', 'p1_first', { touch: true, localSlot: 1 });
+    const build = (slot: 0 | 1) =>
+      combineProviders(planSources(plans[slot]).map((source) => createInputProvider(source, config, env)));
+    return { target, touch, setPads: (next: (GamepadLike | null)[]) => (pads = next), build };
+  }
+
+  it('P2 的本機輸入合併觸控搖桿、單人鍵盤與任一手把；P1（區網對手）沒有 provider、不受本機操作影響', () => {
+    const { target, touch, setPads, build } = setup();
+    const local = build(1);
+    const remote = build(0);
+
+    touch.stickStart(1, 100, 100, 50);
+    touch.stickMove(1, 150, 100);
+    touch.buttonDown(2, 'ultimate');
+    target.emit('keydown', { code: 'KeyJ' });
+    setPads([null, pad([0, 0, 0, 0], [3])]);
+    const merged = local.poll(1);
+    expect(merged.move).toEqual({ x: 1, y: 0 });
+    expect(merged.source).toBe('touch');
+    expect(merged.buttons.ultimate).toEqual({ held: true, pressed: true, released: false });
+    expect(merged.buttons.light).toEqual({ held: true, pressed: true, released: false });
+    expect(merged.buttons.heavy).toEqual({ held: true, pressed: true, released: false });
+
+    // 對手欄位沒有任何來源：輸出恆為中立（實際輸入只會來自 Lockstep）。
+    expect(remote.poll(1)).toEqual(neutralInput(1, 'none'));
+    local.dispose();
+    remote.dispose();
+  });
+
+  it('離開對戰、暫停、轉直向或 context lost（setEnabled(false)）：P2 的觸控立即清空，不殘留卡鍵', () => {
+    const { touch, build } = setup();
+    const local = build(1);
+    touch.stickStart(1, 100, 100, 50);
+    touch.stickMove(1, 100, 50);
+    touch.buttonDown(2, 'guard');
+    touch.buttonDown(3, 'light');
+    const before = local.poll(1);
+    expect(before.move).toEqual({ x: 0, y: 1 });
+    expect(before.buttons.guard.held).toBe(true);
+
+    touch.setEnabled(false);
+    const cleared = local.poll(2);
+    expect(cleared.move).toEqual({ x: 0, y: 0 });
+    expect(INPUT_BUTTONS.filter((button) => cleared.buttons[button].held || cleared.buttons[button].pressed)).toEqual([]);
+    expect(cleared.buttons.guard.released).toBe(true);
+    expect(touch.snapshot().stick.active).toBe(false);
+
+    // 停用期間的手指操作不得滲入；重新啟用後要重新按下才算。
+    touch.buttonDown(4, 'heavy');
+    expect(local.poll(3).buttons.heavy.held).toBe(false);
+    touch.setEnabled(true);
+    expect(local.poll(4).buttons.heavy.held).toBe(false);
+    touch.buttonDown(5, 'heavy');
+    expect(local.poll(5).buttons.heavy).toEqual({ held: true, pressed: true, released: false });
+    local.dispose();
   });
 });

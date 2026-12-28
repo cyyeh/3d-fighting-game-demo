@@ -211,14 +211,14 @@ export function getKeyHintForButton(
   return parts.join(' · ');
 }
 
-/** 格式化實戰 HUD 滿氣必殺提示標籤（支援鍵盤、手把與行動觸控）。 */
+/** 格式化實戰 HUD 滿氣必殺提示標籤（支援鍵盤、手把、行動觸控與區網對手）。 */
 export function formatUltimateReadyLabel(info: {
-  readonly controller: 'human' | 'ai';
+  readonly controller: 'human' | 'ai' | 'remote';
   readonly keyboardLayoutId: KeyboardLayoutId | null;
   readonly gamepadIndex: number | null;
   readonly touch?: boolean;
 }): string {
-  if (info.controller === 'ai') return '必殺就緒 MAX';
+  if (info.controller === 'ai' || info.controller === 'remote') return '必殺就緒 MAX';
   if (info.touch) {
     if (info.gamepadIndex !== null) {
       const gp = formatGamepadButtonList(DEFAULT_GAMEPAD_LAYOUT.buttons.ultimate);

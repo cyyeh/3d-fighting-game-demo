@@ -13,16 +13,20 @@
  *     開局構圖、防縮放、旋轉與網址列伸縮復原、context 恢復、多指觸控與倉庫場地效能。
  *   - 手機直向（390×844）：橫屏引導、選單可略過、直向選場地卡片不截字、對戰中轉直向自動暫停並清空觸控。
  *   - 平板（iPad 1180×820、Android 平板 1024×768）：選角 3D 展示台、觸控覆層與對戰構圖。
+ *   - 區網大廳與掃碼降級（e2e/lanAudit.mjs）：5 個行動／平板視口全面稽核區網大廳 4 個面板（choose／host_offer／guest 輸入／failed）零重疊、零水平溢位與 N8 零 backdrop-filter，
+ *     並跨 5 視口涵蓋 5 種相機降級模式（insecure／unsupported／denied／no_camera／error）；另於 844×390 執行桌機 1366×768 房主 P1 ↔ 手機 844×390 加入方 P2（slot=1）跨比例雙頁 WebRTC 實戰（取代舊同機觸控實驗場），
+ *     驗證多點觸控操控 P2、HUD 身分與滿氣必殺鍵發光、不同螢幕比例下 playerViewYaws 零 desync、暫停與斷線釋放及 N1–N9。
  *   - 加入主畫面（e2e/installAudit.mjs）：上述 5 視口標題提示零重疊零裁切、教學彈窗預設平台 3 步驟＋切換、R2、R3、
  *     橫屏引導與對戰中不顯示；--only=install 矩陣：iPadOS Macintosh UA（Safari／Chrome＋5 觸控點）、Mac 無觸控、
  *     Android 手機 Chrome（844×390、780×320、一鍵安裝）、Facebook／LINE 站內瀏覽器、standalone（navigator／display-mode）、
  *     提示關閉持久化、reduced-motion、GitHub Pages 情境（無 CSP → manifest linked）。預覽 CSP 套用於所有同源 text/html 回應（R1）。
  *
  * 用法：
- *   npm run build && npm run e2e:mobile                 完整行動驗收（含 844×390 BO3、780×320、直向與平板）
+ *   npm run build && npm run e2e:mobile                 完整行動驗收（含 844×390 BO3 與跨比例雙頁 WebRTC、780×320、直向、平板與加入主畫面）
  *   npm run e2e:mobile -- --quick                       快速（不打滿 BO3）
  *   npm run e2e:mobile -- --only=landscape,short        只跑指定裝置（landscape / short / portrait / tablet / tablet-android / install）
- *   npm run e2e:mobile -- --engine=webkit               以 WebKit 執行（選配；主機未安裝時誠實標記未覆蓋）
+ *   npm run e2e:mobile -- --engine=webkit               以 WebKit 執行（選配；主機未安裝或 WebRTC 不支援時誠實標記邊界）
+ *   npm run e2e:mobile -- --lan-raw-ip                  停用 mDNS 隱藏本機 IP（預設啟用真實 mDNS）
  *   npm run e2e:mobile -- --headed | --swiftshader | --no-csp | --no-proxy   同 e2e/acceptance.mjs
  *   E2E_MOBILE_PORT=4320                                預覽埠
  *
@@ -56,12 +60,29 @@ import {
   standaloneInit,
   waitManifestLink,
 } from './installAudit.mjs';
+import {
+  LAN_CHROMIUM_ARGS,
+  LAN_RAW_IP_ARG,
+  LanWebRtcConnectError,
+  PREVIEW_CSP,
+  auditLanDisconnect,
+  auditLanLobby,
+  auditScanFallback,
+  createPeer,
+  finalizePeer,
+  lanConnect,
+  lanGuardsInit,
+  lanPauseResume,
+  peerFromPage,
+  scanFallbackInit,
+} from './lanAudit.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ARGV = process.argv.slice(2);
 const ARGS = new Set(ARGV);
 const QUICK = ARGS.has('--quick');
 const HEADED = ARGS.has('--headed');
+const LAN_RAW_IP = ARGS.has('--lan-raw-ip');
 const ENGINE = (ARGV.find((a) => a.startsWith('--engine=')) ?? '--engine=chromium').slice('--engine='.length);
 const ONLY = (ARGV.find((a) => a.startsWith('--only=')) ?? '').slice('--only='.length).split(',').filter(Boolean);
 const GPU_MODE = ARGS.has('--swiftshader') ? 'swiftshader' : (process.env.E2E_GPU ?? 'auto');
@@ -78,11 +99,7 @@ const ART = path.join(ROOT, 'e2e', 'artifacts', ENGINE === 'webkit' ? 'mobile-we
  */
 const FRAME_P95_BUDGET_MS = ENGINE === 'webkit' ? 40 : 34;
 
-// 與 e2e/acceptance.mjs 相同：Harness Relay 網頁預覽代理的 CSP（無 wasm-unsafe-eval、禁止 worker）與併發 429 模擬。
-const PREVIEW_CSP =
-  "sandbox allow-scripts allow-forms allow-same-origin; default-src 'none'; script-src 'self' 'unsafe-inline'; " +
-  "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; " +
-  "connect-src 'self'; form-action 'self'; base-uri 'self'; worker-src 'none'";
+// PREVIEW_CSP 唯一定義於 e2e/lanAudit.mjs，--no-csp 可關閉。
 const APPLY_CSP = !ARGS.has('--no-csp');
 const EMULATE_PROXY = !ARGS.has('--no-proxy');
 const PROXY_MAX_INFLIGHT = 12;
@@ -303,7 +320,13 @@ const MOBILE_LOW_BUDGET = { maxPixelRatio: 1, shadowMapSize: 512 };
 
 const checks = [];
 const perf = {};
+const uncovered = [];
+const lanGuardSamples = [];
 const timeline = [];
+
+function recordUncovered(area, reason, detail = {}) {
+  uncovered.push({ device: currentDevice || 'global', area, reason, detail });
+}
 const t0 = Date.now();
 let currentDevice = '';
 
@@ -349,7 +372,12 @@ async function startPreview() {
 }
 
 const GPU_ARGS = ['--use-angle=gl-egl', '--ignore-gpu-blocklist', '--enable-gpu-rasterization'];
-const COMMON_ARGS = ['--autoplay-policy=no-user-gesture-required', '--js-flags=--expose-gc'];
+const COMMON_ARGS = [
+  '--autoplay-policy=no-user-gesture-required',
+  '--js-flags=--expose-gc',
+  ...LAN_CHROMIUM_ARGS,
+  ...(LAN_RAW_IP ? [LAN_RAW_IP_ARG] : []),
+];
 
 async function probeRenderer(browser) {
   const p = await browser.newPage();
@@ -437,7 +465,7 @@ function pageInstrumentation() {
 // 單一裝置工作階段
 // ---------------------------------------------------------------------------
 
-const issues = { consoleErrors: [], consoleWarnings: [], pageErrors: [], requestFailed: [], badStatus: [], external: [], normalTextures: [], workers: [], serviceWorkers: [], manifestFetches: [] };
+const issues = { consoleErrors: [], consoleWarnings: [], pageErrors: [], requestFailed: [], badStatus: [], status429: [], external: [], wasmRequests: [], normalTextures: [], workers: [], serviceWorkers: [], manifestFetches: [] };
 /** 加入主畫面：Node 端讀到的全部引用圖示（供頁內經代理再驗一次）。 */
 let webApp = { manifest: null, iconRefs: [] };
 
@@ -459,6 +487,7 @@ async function openDevice(browser, id) {
   });
   await context.addInitScript(pageInstrumentation);
   await context.addInitScript(e2eGuardsInit, { logCsp: true });
+  await context.addInitScript(lanGuardsInit);
   if (dev.maxTouchPoints) await context.addInitScript(maxTouchPointsInit, dev.maxTouchPoints);
   if (dev.standalone) await context.addInitScript(standaloneInit, dev.standalone);
   context.on('serviceworker', (w) => issues.serviceWorkers.push(`[${dev.label}] ${w.url()}`));
@@ -506,11 +535,13 @@ async function openDevice(browser, id) {
   page.on('requestfailed', (r) => issues.requestFailed.push(`[${tag}] ${r.url()} ${r.failure()?.errorText ?? ''}`));
   page.on('response', (r) => {
     if (r.status() >= 400) issues.badStatus.push(`[${tag}] ${r.status()} ${r.url()}`);
+    if (r.status() === 429) issues.status429.push(`[${tag}] 429 ${r.url()}`);
     if (/\/manifest\.webmanifest$/.test(new URL(r.url()).pathname)) issues.manifestFetches.push(`[${tag}] ${r.status()} ${r.request().resourceType()}`);
   });
   page.on('request', (r) => {
     const url = new URL(r.url());
     if (url.protocol === 'data:' || url.protocol === 'blob:') return;
+    if (/\.wasm(\?|$)/i.test(url.pathname)) issues.wasmRequests.push(`[${tag}] ${r.url()}`);
     if (url.origin !== ORIGIN) issues.external.push(`[${tag}] ${r.url()}`);
   });
 
@@ -537,11 +568,32 @@ class Session {
     this.page = page;
     this.cdp = cdp;
     this.safeAreaEmulated = safeAreaEmulated;
+    /** 本機操作欄位（預設 0=P1；區網加入方跨比例測試時改為 1=P2）。 */
+    this.slot = 0;
     /** 進行中的觸控點：id → {x, y}（CDP touchPoints 必須每次帶上全部仍按著的點）。 */
     this.points = new Map();
   }
 
   async close() {
+    if (!this.page.isClosed()) {
+      let guardError = null;
+      const snap = await this.page
+        .evaluate(() => window.__e2eLan?.snapshot?.() ?? null)
+        .catch((e) => {
+          guardError = String(e?.message ?? e);
+          return null;
+        });
+      lanGuardSamples.push({
+        device: this.dev.label,
+        ok: Boolean(snap),
+        error: guardError,
+        wasmCount: snap?.wasmCount ?? null,
+        created: snap?.created ?? null,
+        closed: snap?.closed ?? null,
+        iceServerViolations: snap?.iceServerViolations ?? null,
+        configsOk: snap ? snap.configs.every((c) => c.iceServersLen === 0 && !c.hasStunTurn) : false,
+      });
+    }
     await this.context.close().catch(() => {});
   }
 
@@ -944,10 +996,10 @@ async function checkStageSelectUi(s) {
   check(`選場地（D4 回歸）：${STAGE_IDS.length} 張場地卡無內容裁切（scrollHeight ≤ clientHeight）`, audit.clippedCards.length === 0, audit.clippedCards);
 }
 
-/** 開局右側對手構圖檢核：P2 胸口投影 X 嚴格位於右側 9 鍵叢集左緣以左（不被按鍵遮擋）。 */
+/** 開局構圖檢核：畫面右側角色胸口投影 X 嚴格位於右側 9 鍵叢集左緣以左（不被按鍵遮擋）。 */
 async function checkOpeningFraming(s, stageId) {
   const snap = await s.waitFor(
-    (x) => x.screen === 'battle' && (x.phase === 'round_intro' || x.phase === 'fighting') && !x.paused && x.fighterDetail?.[1]?.chestScreen != null,
+    (x) => x.screen === 'battle' && (x.phase === 'round_intro' || x.phase === 'fighting') && !x.paused && x.fighterDetail?.[0]?.chestScreen != null && x.fighterDetail?.[1]?.chestScreen != null,
     'opening framing ready',
     25000,
     50,
@@ -964,13 +1016,15 @@ async function checkOpeningFraming(s, stageId) {
       vh: innerHeight,
     };
   });
-  const p1 = fresh.fighterDetail?.[0]?.chestScreen ?? snap.fighterDetail[0].chestScreen;
-  const p2 = fresh.fighterDetail?.[1]?.chestScreen ?? snap.fighterDetail[1].chestScreen;
-  const info = { stageId, viewport: `${cluster.vw}×${cluster.vh}`, p1ChestX: p1?.x, p2ChestX: p2?.x, padLeft: cluster.padLeft, stickRight: cluster.stickRight };
+  const f0 = fresh.fighterDetail?.[0]?.chestScreen ?? snap.fighterDetail[0].chestScreen;
+  const f1 = fresh.fighterDetail?.[1]?.chestScreen ?? snap.fighterDetail[1].chestScreen;
+  const leftF = f0.x <= f1.x ? f0 : f1;
+  const rightF = f0.x <= f1.x ? f1 : f0;
+  const info = { stageId, slot: s.slot, viewport: `${cluster.vw}×${cluster.vh}`, leftChestX: leftF?.x, rightChestX: rightF?.x, padLeft: cluster.padLeft, stickRight: cluster.stickRight };
   perf[`${s.id}-opening-${stageId}`] = info;
   check(
-    `開局構圖（${stageId}）：右側對手胸口（x=${p2?.x}）位於 9 鍵叢集左緣（x=${cluster.padLeft}）以左且雙方完整入鏡`,
-    Boolean(p1?.inFront && p2?.inFront && cluster.padLeft !== null && p2.x < cluster.padLeft && p1.x > 0 && p1.x < p2.x && p2.y > 0 && p2.y < cluster.vh),
+    `開局構圖（${stageId}）：右側角色胸口（x=${rightF?.x}）位於 9 鍵叢集左緣（x=${cluster.padLeft}）以左且雙方完整入鏡`,
+    Boolean(leftF?.inFront && rightF?.inFront && cluster.padLeft !== null && rightF.x < cluster.padLeft && leftF.x > 0 && leftF.x < rightF.x && rightF.y > 0 && rightF.y < cluster.vh),
     info,
   );
 }
@@ -1718,8 +1772,9 @@ const STICK_ID = 1;
 const ACTIONABLE = /^(idle|move|guard)$/;
 
 async function waitActionable(s, timeout = 6000) {
+  const me = s.slot;
   return s
-    .waitFor((x) => x.phase === 'fighting' && !x.paused && ACTIONABLE.test(x.fighterDetail[0].action) && x.fighterDetail[0].y < 0.05, 'P1 可操作', timeout, 50)
+    .waitFor((x) => x.phase === 'fighting' && !x.paused && ACTIONABLE.test(x.fighterDetail[me].action) && x.fighterDetail[me].y < 0.05, `P${me + 1} 可操作`, timeout, 50)
     .catch(() => null);
 }
 
@@ -1752,6 +1807,8 @@ async function checkBattleLayout(s) {
       '.hud-input-pill',
       '.hud-win-pips',
       '.hud-status-row',
+      '.hud-lan-badge',
+      '.hud-lan-wait',
     ];
     const hud = [];
     for (const sel of hudSelectors) for (const n of document.querySelectorAll(sel)) if (visible(n)) hud.push({ sel, rect: rect(n) });
@@ -1806,14 +1863,16 @@ async function checkBattleLayout(s) {
   return layout;
 }
 
-/** 以搖桿推往 (ux, uy)（單位向量，螢幕座標 y 向下）holdMs，回傳 P1 位移向量與搖桿讀值。 */
+/** 以搖桿推往 (ux, uy)（單位向量，螢幕座標 y 向下）holdMs，回傳本機角色（s.slot）位移向量與搖桿讀值。 */
 async function pushStick(s, ux, uy, holdMs = 900) {
+  const meIdx = s.slot;
+  const foeIdx = 1 - s.slot;
   const zone = await s.rect('.ui-touch-stick-zone');
   const cx = zone.left + zone.width / 2;
   const cy = zone.top + zone.height / 2;
   const startSnap = await s.snap();
-  const start = startSnap.fighterDetail[0];
-  const foe = startSnap.fighterDetail[1];
+  const start = startSnap.fighterDetail[meIdx];
+  const foe = startSnap.fighterDetail[foeIdx];
   const t0Push = Date.now();
   let early = null;
   await s.touchStart(STICK_ID, cx, cy);
@@ -1826,16 +1885,16 @@ async function pushStick(s, ux, uy, holdMs = 900) {
   const mid = await s.snap();
   const deadline = Date.now() + holdMs;
   // 期間只出現 idle／move 才算「純搖桿位移」（被 AI 打中擊退的位移不採計）
-  let clean = /^(idle|move)$/.test(mid.fighterDetail[0].action);
+  let clean = /^(idle|move)$/.test(mid.fighterDetail[meIdx].action);
   while (Date.now() < deadline) {
     await s.touchMove(STICK_ID, cx + ux * 56 + (Math.random() - 0.5), cy + uy * 56 + (Math.random() - 0.5));
     const x = await s.snap();
-    if (!/^(idle|move)$/.test(x.fighterDetail[0].action) || x.phase !== 'fighting') clean = false;
+    if (!/^(idle|move)$/.test(x.fighterDetail[meIdx].action) || x.phase !== 'fighting') clean = false;
     // 推滿後約 0.3 s 的初段位移：繞場弧線尚短，方向最接近輸入方向（整段可能繞行 60° 以上）
-    if (!early && Date.now() - t0Push >= 330) early = { dx: x.fighterDetail[0].x - start.x, dz: x.fighterDetail[0].z - start.z };
+    if (!early && Date.now() - t0Push >= 330) early = { dx: x.fighterDetail[meIdx].x - start.x, dz: x.fighterDetail[meIdx].z - start.z };
     await sleep(60);
   }
-  const end = (await s.snap()).fighterDetail[0];
+  const end = (await s.snap()).fighterDetail[meIdx];
   await s.touchEnd(STICK_ID);
   await sleep(80);
   const after = await s.snap();
@@ -1844,7 +1903,7 @@ async function pushStick(s, ux, uy, holdMs = 900) {
     dz: end.z - start.z,
     dist: Math.hypot(end.x - start.x, end.z - start.z),
     early: early ?? { dx: end.x - start.x, dz: end.z - start.z },
-    debug: { p1Start: [start.x, start.z], p1End: [end.x, end.z], foeStart: [foe.x, foe.z] }.p1Start && { p1: [start.x, start.z, end.x, end.z].map((n) => Math.round(n * 100) / 100), foe: [foe.x, foe.z].map((n) => Math.round(n * 100) / 100) },
+    debug: { me: [start.x, start.z, end.x, end.z].map((n) => Math.round(n * 100) / 100), foe: [foe.x, foe.z].map((n) => Math.round(n * 100) / 100), slot: meIdx },
     stick: mid.touch.stick,
     released: !after.touch.stick.active,
     clean,
@@ -1857,22 +1916,23 @@ async function pushStick(s, ux, uy, holdMs = 900) {
  * 被 AI 打中（出現 idle／move 以外的動作）就重試。
  */
 async function stickSweep(s) {
+  const meIdx = s.slot;
   const zone = await s.rect('.ui-touch-stick-zone');
   const cx = zone.left + zone.width / 2;
   const cy = zone.top + zone.height / 2;
   const seg = async (angleDeg, ms) => {
     const a = (angleDeg * Math.PI) / 180;
     await s.touchMove(STICK_ID, cx + Math.cos(a) * 56, cy - Math.sin(a) * 56);
-    const from = (await s.snap()).fighterDetail[0];
+    const from = (await s.snap()).fighterDetail[meIdx];
     let clean = true;
     const deadline = Date.now() + ms;
     while (Date.now() < deadline) {
       await sleep(50);
       await s.touchMove(STICK_ID, cx + Math.cos(a) * 56 + (Math.random() - 0.5), cy - Math.sin(a) * 56);
       const x = await s.snap();
-      if (!/^(idle|move)$/.test(x.fighterDetail[0].action) || x.phase !== 'fighting') clean = false;
+      if (!/^(idle|move)$/.test(x.fighterDetail[meIdx].action) || x.phase !== 'fighting') clean = false;
     }
-    const to = (await s.snap()).fighterDetail[0];
+    const to = (await s.snap()).fighterDetail[meIdx];
     return { dx: to.x - from.x, dz: to.z - from.z, d: Math.hypot(to.x - from.x, to.z - from.z), clean };
   };
   const cos = (a, b) => (a.dx * b.dx + a.dz * b.dz) / Math.max(1e-6, a.d * b.d);
@@ -1928,7 +1988,7 @@ async function scenarioStick(s) {
     }
     results[name] = best;
     const axisOk = Math.abs(best.stick.x - ux) < 0.25 && Math.abs(best.stick.y + uy) < 0.25;
-    check(`搖桿推「${name}」：讀值方向正確且 P1 位移 > 0.6 m、放開後歸零`, best.stick.active && axisOk && best.dist > 0.6 && best.released, {
+    check(`搖桿推「${name}」：讀值方向正確且 P${s.slot + 1} 位移 > 0.6 m、放開後歸零`, best.stick.active && axisOk && best.dist > 0.6 && best.released, {
       stick: [best.stick.x.toFixed(2), best.stick.y.toFixed(2)],
       moved: best.dist.toFixed(2),
     });
@@ -1958,8 +2018,9 @@ const BUTTON_ACTION = {
   ultimate: (d) => d.action === 'ultimate',
 };
 
-/** 按住按鍵 holdMs，期間取樣 held 與 P1 動作；回傳是否觸發對應動作。 */
+/** 按住按鍵 holdMs，期間取樣 held 與本機角色（s.slot）動作；回傳是否觸發對應動作。 */
 async function pressButton(s, id, fingerId, holdMs = 120) {
+  const meIdx = s.slot;
   const c = await s.center(`.ui-touch-btn[data-touch-button="${id}"]`);
   await s.touchStart(fingerId, c.x, c.y);
   let held = false;
@@ -1969,13 +2030,13 @@ async function pressButton(s, id, fingerId, holdMs = 120) {
   do {
     const x = await s.snap();
     if (x.touch.held.includes(id)) held = true;
-    if (BUTTON_ACTION[id](x.fighterDetail[0])) fired = true;
+    if (BUTTON_ACTION[id](x.fighterDetail[meIdx])) fired = true;
     if (!pressedClass) pressedClass = await s.page.locator(`.ui-touch-btn[data-touch-button="${id}"]`).evaluate((n) => n.classList.contains('is-held'));
   } while (Date.now() < deadline);
   await s.touchEnd(fingerId);
   for (let i = 0; i < 8 && !fired; i += 1) {
     const x = await s.snap();
-    if (BUTTON_ACTION[id](x.fighterDetail[0])) fired = true;
+    if (BUTTON_ACTION[id](x.fighterDetail[meIdx])) fired = true;
     await sleep(30);
   }
   const after = await s.snap();
@@ -1983,27 +2044,29 @@ async function pressButton(s, id, fingerId, holdMs = 120) {
 }
 
 /**
- * 以觸控輕攻擊連續命中站樁的 P2（必要時先推搖桿靠近），累積職業資源（例：拳擊手「連擊節奏」≥ 30 才能用技能三）。
- * 回傳命中次數（P2 血量下降的次數）。
+ * 以觸控輕攻擊連續命中站樁的對手（必要時先推搖桿靠近），累積職業資源（例：拳擊手／咖啡師資源）。
+ * 回傳命中次數（對手血量下降的次數）。
  */
 async function primeByHits(s, hits = 5, timeoutMs = 15000) {
+  const meIdx = s.slot;
+  const foeIdx = 1 - s.slot;
   const light = await s.center('.ui-touch-btn[data-touch-button="light"]');
   const deadline = Date.now() + timeoutMs;
   let landed = 0;
-  let dir = 1;
+  let dir = meIdx === 0 ? 1 : -1;
   let finger = 0;
   let x = await s.snap();
-  let lastHp = x.hp?.[1] ?? 0;
+  let lastHp = x.hp?.[foeIdx] ?? 0;
   while (Date.now() < deadline && landed < hits) {
-    const me = x.fighterDetail[0];
-    const foe = x.fighterDetail[1];
+    const me = x.fighterDetail[meIdx];
+    const foe = x.fighterDetail[foeIdx];
     const dist = Math.hypot(me.x - foe.x, me.z - foe.z);
     if (x.phase !== 'fighting') {
       await sleep(150);
     } else if (dist > 1.5) {
       await pushStick(s, dir, 0, 260);
       const after = (await s.snap()).fighterDetail;
-      if (Math.hypot(after[0].x - after[1].x, after[0].z - after[1].z) >= dist - 0.1) dir = -dir;
+      if (Math.hypot(after[meIdx].x - after[foeIdx].x, after[meIdx].z - after[foeIdx].z) >= dist - 0.1) dir = -dir;
     } else {
       const f = 2 + (finger++ % 6);
       await s.touchStart(f, light.x, light.y);
@@ -2012,14 +2075,15 @@ async function primeByHits(s, hits = 5, timeoutMs = 15000) {
       await sleep(150);
     }
     x = await s.snap();
-    if ((x.hp?.[1] ?? lastHp) < lastHp) landed += 1;
-    lastHp = x.hp?.[1] ?? lastHp;
+    if ((x.hp?.[foeIdx] ?? lastHp) < lastHp) landed += 1;
+    lastHp = x.hp?.[foeIdx] ?? lastHp;
   }
   return landed;
 }
 
 async function scenarioButtons(s) {
   log('情境：9 個戰鬥按鍵');
+  const meIdx = s.slot;
   const results = {};
   for (const id of TOUCH_BUTTONS) {
     if (id === 'ultimate') continue;
@@ -2038,8 +2102,8 @@ async function scenarioButtons(s) {
     check(`觸控「${id}」鍵：按住登錄 held、按下回饋 is-held、觸發對應動作、放開清除`, best.held && best.pressedClass && best.fired && best.releasedClean, best);
     await sleep(350);
   }
-  // 必殺：氣條未滿時按下只登錄不發動；滿氣（BO3 中）再驗證發動
-  const meter = (await s.snap()).fighterDetail[0].meter;
+  // 必殺：氣條未滿時按下只登錄不發動；滿氣後於 scenarioUltimate 再驗證發動
+  const meter = (await s.snap()).fighterDetail[meIdx].meter;
   const ult = await pressButton(s, 'ultimate', 8, 140);
   check('觸控「ultimate」鍵：按住登錄 held 且放開清除（未滿氣不發動）', ult.held && ult.releasedClean && (meter >= 100 || !ult.fired), { ...ult, meter });
   return results;
@@ -2047,13 +2111,14 @@ async function scenarioButtons(s) {
 
 async function scenarioMultiTouch(s) {
   log('情境：多指同時移動＋攻擊、中斷防卡鍵');
+  const meIdx = s.slot;
   await waitActionable(s);
   const zone = await s.rect('.ui-touch-stick-zone');
   const cx = zone.left + zone.width / 2;
   const cy = zone.top + zone.height / 2;
   const light = await s.center('.ui-touch-btn[data-touch-button="light"]');
   const heavy = await s.center('.ui-touch-btn[data-touch-button="heavy"]');
-  const startPos = (await s.snap()).fighterDetail[0];
+  const startPos = (await s.snap()).fighterDetail[meIdx];
   const before = await s.page.evaluate(() => window.__e2ePointer.stats());
   await s.touchStart(STICK_ID, cx, cy);
   await s.touchMove(STICK_ID, cx + 30, cy - 30);
@@ -2065,7 +2130,7 @@ async function scenarioMultiTouch(s) {
   let attacked = false;
   for (let i = 0; i < 10; i += 1) {
     const x = await s.snap();
-    if (/^(light_|heavy)/.test(x.fighterDetail[0].action)) attacked = true;
+    if (/^(light_|heavy)/.test(x.fighterDetail[meIdx].action)) attacked = true;
     await s.touchMove(STICK_ID, cx + 50 + (i % 2), cy - 40);
     await sleep(60);
   }
@@ -2075,7 +2140,7 @@ async function scenarioMultiTouch(s) {
     during.touch.stick.active && during.touch.held.includes('light') && during.touch.held.includes('heavy') && ptr.maxConcurrent >= 3 && ptr.touchDown - before.touchDown >= 3,
     { stick: during.touch.stick, held: during.touch.held, maxConcurrentPointers: ptr.maxConcurrent },
   );
-  check('三指同時：P1 出招（輕攻或重攻）', attacked);
+  check(`三指同時：P${meIdx + 1} 出招（輕攻或重攻）`, attacked);
   // 放開輕攻那隻指頭：只釋放該 pointer
   await s.touchEnd(2);
   await sleep(60);
@@ -2094,15 +2159,15 @@ async function scenarioMultiTouch(s) {
     preCancel.touch.held.includes('guard') && !afterCancel.touch.stick.active && afterCancel.touch.held.length === 0 && ptrAfter.cancel > ptr.cancel,
     { before: preCancel.touch.held, after: afterCancel.touch, pointercancel: ptrAfter.cancel - ptr.cancel },
   );
-  // move／guard 只可能由玩家輸入產生（AI 的攻擊只會造成受擊、倒地等動作）
+  // move／guard 只可能由玩家輸入產生
   await sleep(250);
   const residual = new Set();
   for (let i = 0; i < 12; i += 1) {
-    const a = (await s.snap()).fighterDetail[0].action;
+    const a = (await s.snap()).fighterDetail[meIdx].action;
     if (a === 'move' || a === 'guard') residual.add(a);
     await sleep(70);
   }
-  check('中斷後 P1 不再出現移動或防禦動作（無殘留輸入）', residual.size === 0, [...residual].join(',') || 'idle／受擊以外無輸入動作');
+  check(`中斷後 P${meIdx + 1} 不再出現移動或防禦動作（無殘留輸入）`, residual.size === 0, [...residual].join(',') || 'idle／受擊以外無輸入動作');
   void startPos;
 
   // 視窗失焦（切 App）：clearAll
@@ -2202,7 +2267,7 @@ async function touchFight(s, { durationMs, stopWhen, onSample }) {
       stickOn = true;
     }
     await s.touchMove(STICK_ID, px, py);
-    const meterFull = (x.fighterDetail?.[0]?.meter ?? 0) >= 100;
+    const meterFull = (x.fighterDetail?.[s.slot]?.meter ?? 0) >= 100;
     const r = Math.random();
     const id = meterFull && r < 0.5 ? 'ultimate' : r < 0.35 ? 'light' : r < 0.5 ? 'heavy' : r < 0.6 ? 'skill_1' : r < 0.68 ? 'skill_2' : r < 0.75 ? 'skill_3' : r < 0.82 ? 'guard' : r < 0.86 ? 'dash' : r < 0.88 ? 'jump' : null;
     if (id) {
@@ -2215,7 +2280,7 @@ async function touchFight(s, { durationMs, stopWhen, onSample }) {
         ultimateAttempts += 1;
         for (let i = 0; i < 6 && !ultimateFired; i += 1) {
           const y = await s.snap();
-          if (y.fighterDetail?.[0]?.action === 'ultimate') ultimateFired = true;
+          if (y.fighterDetail?.[s.slot]?.action === 'ultimate') ultimateFired = true;
           await sleep(40);
         }
       }
@@ -2251,7 +2316,7 @@ async function scenarioBo3(s) {
       if (x.round) rounds.add(x.round);
       if (x.timeScale !== null) minTimeScale = Math.min(minTimeScale, x.timeScale);
       if (x.roundWins) maxWins = [Math.max(maxWins[0], x.roundWins[0]), Math.max(maxWins[1], x.roundWins[1])];
-      if ((x.fighterDetail?.[0]?.meter ?? 0) >= 100) ultReadySeen = true;
+      if ((x.fighterDetail?.[s.slot]?.meter ?? 0) >= 100) ultReadySeen = true;
     },
   });
   if (ultReadySeen) {
@@ -2316,6 +2381,61 @@ function checkStagePerf(label, stats) {
 // 各裝置流程
 // ---------------------------------------------------------------------------
 
+/**
+ * 行動／平板區網大廳 4 面板與相機掃碼降級檢核（於標題頁執行後返回標題）：
+ * - 在現有裝置 Session 上執行 auditLanLobby（choose／host_offer／guest 輸入／failed，零重疊、零溢位、N8）。
+ * - 另起獨立降級 Peer（帶 scanFallbackInit(fallbackMode)）驗證該視口對應之降級模式與 N8／零 pageerror。
+ */
+async function runLanLobbyAndFallback(browser, s, fallbackMode) {
+  log(`情境：區網大廳四面板與掃碼降級（${fallbackMode}）`);
+  const peer = peerFromPage(s.page, {
+    label: `${s.dev.label} 大廳`,
+    ctx: s.context,
+    cdp: s.cdp,
+    issues,
+    proxyStats: EMULATE_PROXY ? proxyStats : null,
+    isMobile: true,
+    hasTouch: true,
+    engine: ENGINE,
+    origin: ORIGIN,
+  });
+  await auditLanLobby(peer, check, {
+    label: '區網大廳',
+    mobile: true,
+    onUncovered: (entry) => recordUncovered(entry.area, entry.reason, entry),
+  });
+  await s.screenshot('01c-lan-lobby');
+  await peer.tap('[data-lan-action="back"]');
+  await s.waitScreen('mode_select');
+  await s.tapButton('← 返回標題');
+  await s.waitScreen('title');
+
+  const fbPeer = await createPeer(browser, {
+    label: `${s.dev.label} 降級(${fallbackMode})`,
+    origin: ORIGIN,
+    viewport: s.dev.viewport,
+    dpr: s.dev.deviceScaleFactor,
+    isMobile: true,
+    hasTouch: true,
+    userAgent: s.dev.userAgent,
+    applyCsp: APPLY_CSP,
+    emulateProxy: EMULATE_PROXY,
+    proxyMaxInflight: PROXY_MAX_INFLIGHT,
+    latencyMs: PROXY_ASSET_LATENCY_MS,
+    engine: ENGINE,
+    safeArea: s.safeAreaEmulated ? s.dev.safeArea : null,
+    extraInit: [[scanFallbackInit, fallbackMode]],
+  });
+  try {
+    await fbPeer.page.goto(`${ORIGIN}/`, { waitUntil: 'load' });
+    await fbPeer.waitFor((x) => x.screen === 'title', 'fallback peer title', 30000);
+    await auditScanFallback(fbPeer, check, { label: `掃碼降級(${fallbackMode})`, mode: fallbackMode });
+    await finalizePeer(fbPeer, check, { label: `掃碼降級(${fallbackMode})`, checkN9: true, checkProxy: EMULATE_PROXY });
+  } finally {
+    await fbPeer.close();
+  }
+}
+
 async function runLandscape(browser) {
   const s = await openDevice(browser, 'landscape');
   try {
@@ -2323,6 +2443,7 @@ async function runLandscape(browser) {
     await auditWebAppHead(s.page, check, { label: `標題${APPLY_CSP ? '（預覽 CSP）' : ''}`, csp: APPLY_CSP, cdp: s.cdp, fighterNames: Object.values(FIGHTERS) });
     await auditInPageIcons(s.page, check, { label: '標題', iconRefs: webApp.iconRefs });
     await scenarioInstallTitle(s, { autoAdvance: true });
+    await runLanLobbyAndFallback(browser, s, 'insecure');
     await s.tapButton('系統設定');
     await scenarioTouchSetting(s, '標題', { expectAuto: true });
     await s.tapButton('開始對戰');
@@ -2344,7 +2465,7 @@ async function runLandscape(browser) {
     const z = await s.rect('.ui-touch-overlay .ui-touch-stick-zone');
     await checkAntiZoom(s, '對戰中', { x: z.left + z.width / 2, y: z.top + z.height / 2 });
     await s.releaseAll();
-    // 對 AI 的觸控冒煙（精準輸入驗證在後面的觸控實驗場：同機雙人、P2 不操作，排除 AI 干擾）
+    // 對 AI 的觸控冒煙（精準輸入驗證在後面的跨比例區網雙頁：房主 P1 站樁、加入方 P2 觸控操作）
     const pveDirs = [[-1, 0], [0, -1], [0, 1], [1, 0]];
     let movedPve = 0;
     for (let i = 0; i < pveDirs.length && movedPve <= 0.6; i += 1) {
@@ -2411,7 +2532,7 @@ async function runLandscape(browser) {
     const end = await s.snap();
     check('返回標題：觸控停用、three.js geometries／textures 已釋放（≤ 5）', !end.touch.live && end.render.geometries <= 5 && end.render.textures <= 5, end.render);
     await runStageTour(s, QUICK ? ['auto_garage', 'boxing_gym', 'lumber_mill', 'chemistry_lab'] : STAGE_IDS);
-    await runTouchLab(s);
+    await runLanCrossRatio(browser, s);
   } finally {
     await s.releaseAll().catch(() => {});
     await s.close();
@@ -2473,67 +2594,389 @@ async function runStageTour(s, stageIds) {
 }
 
 /**
- * 觸控實驗場：同機雙人對戰、P2 不操作（站樁），排除 AI 攻擊造成的位移與硬直，
- * 精準驗證 360° 搖桿、9 鍵、多指與中斷防卡鍵、滿氣必殺。
+ * 跨螢幕比例雙頁 WebRTC 實戰（取代舊同機觸控實驗場，plan §3 #4–#5）：
+ * - 房主 P1：桌機 1366×768（不按鍵，等同站樁）
+ * - 加入方 P2：手機橫向 844×390（s.slot = 1，啟用觸控構圖）
+ * 驗證多點觸控操控 P2（360° 搖桿、9 鍵、多指防卡鍵、滿氣必殺發光）、HUD 依 localSlot=1 標示、
+ * 房主頁即時同步 P2 移動、雙頁不同比例下（1.78 vs 2.16）獨立量化 playerViewYaws 全程零 desync、
+ * 暫停同步探針、斷線與 N1–N9。WebKit 若無法建立雙頁 WebRTC 則如實記錄未覆蓋邊界不報錯。
  */
-async function runTouchLab(s) {
-  log('情境：觸控實驗場（同機雙人，P2 站樁）');
-  await s.tapButton('開始對戰');
-  await s.waitScreen('mode_select');
-  await s.tap(s.page.locator('.ui-mode-card', { hasText: '同機雙人對戰' }));
-  await s.waitScreen('character_select');
-  await s.tap(rosterCard(s, 'boxer').getByRole('button', { name: 'P1', exact: true }));
-  await s.tap(rosterCard(s, 'barista').getByRole('button', { name: 'P2', exact: true }));
-  await sleep(300);
-  await auditRosterRail(s, 'PvP 選角列（P2 精品咖啡師）', 'barista');
-  await checkCtaReachable(s, 'PvP 選角', '確認雙方並選場地 →');
-  await s.tapButton('確認雙方並選場地 →');
-  await s.waitScreen('stage_select');
-  await s.tap(stageCard(s, 'boxing_gym'));
-  await s.tapButton('進入競技場開戰');
-  await s.waitScreen('battle', 90000);
-  await checkOpeningFraming(s, 'boxing_gym');
-  const ready = await s.waitFor((x) => x.phase === 'fighting', 'fighting', 20000);
-  check('同機雙人（職業拳擊手 vs 精品咖啡師 @ 職業拳擊擂台館）：P1 觸控啟用（P2 為鍵盤／手把）', ready.mode === 'pvp' && ready.fighters[0] === 'boxer' && ready.fighters[1] === 'barista' && ready.stageId === 'boxing_gym' && ready.touch.active && ready.touch.live, ready.touch);
-  await checkBattleLayout(s);
-  await scenarioStick(s);
-  await scenarioButtons(s);
-  await scenarioMultiTouch(s);
-  const pOp = await measureBattlePerf(s, 'landscape-boxing_gym', QUICK ? 3000 : 5000);
-  checkStagePerf('行動橫向（職業拳擊擂台館）', pOp);
-  // 重置回合計時，再累積氣條驗證必殺
-  await s.tap(s.page.locator('.hud-pause-trigger'));
-  await s.waitFor((x) => x.paused, 'paused');
-  await s.tapButton('再戰一場', '.ui-pause-overlay');
-  await s.waitFor((x) => x.round === 1 && !x.paused && x.phase === 'fighting', 'rematch fighting', 20000);
-  await scenarioUltimate(s);
-  await s.tap(s.page.locator('.hud-pause-trigger'));
-  await s.waitFor((x) => x.paused, 'paused');
-  await s.tapButton('返回標題', '.ui-pause-overlay');
-  await s.waitScreen('title');
+async function runLanCrossRatio(browser, s) {
+  log(`情境：跨螢幕比例雙頁 WebRTC 實戰（桌機 1366×768 P1 ↔ 手機橫向 844×390 P2，引擎 ${ENGINE}）`);
+  const host = await createPeer(browser, {
+    label: '跨比例房主(桌機1366×768)',
+    origin: ORIGIN,
+    viewport: { width: 1366, height: 768 },
+    dpr: 1,
+    isMobile: false,
+    hasTouch: false,
+    applyCsp: APPLY_CSP,
+    emulateProxy: EMULATE_PROXY,
+    proxyMaxInflight: PROXY_MAX_INFLIGHT,
+    latencyMs: PROXY_ASSET_LATENCY_MS,
+    engine: ENGINE,
+  });
+  const guest = peerFromPage(s.page, {
+    label: '跨比例加入方(844×390)',
+    ctx: s.context,
+    cdp: s.cdp,
+    issues,
+    proxyStats: EMULATE_PROXY ? proxyStats : null,
+    isMobile: true,
+    hasTouch: true,
+    engine: ENGINE,
+    origin: ORIGIN,
+  });
+
+  const enterCrossRatioBattle = async (connLabel, checkRail = false) => {
+    const conn = await lanConnect(host, guest, {
+      check,
+      label: connLabel,
+      testWrongRole: false,
+      onUncovered: (entry) => recordUncovered(entry.area, entry.reason, entry),
+    });
+    await host.tap('.ui-roster-card[data-fighter-id="boxer"]');
+    await guest.tap('.ui-roster-card[data-fighter-id="barista"]');
+    await sleep(350);
+    if (checkRail) await auditRosterRail(s, 'LAN 選角列（P2 精品咖啡師）', 'barista');
+    await host.tap(host.page.getByRole('button', { name: '鎖定我的職業 (F)', exact: true }));
+    await sleep(120);
+    await guest.tap(guest.page.getByRole('button', { name: '鎖定我的職業 (F)', exact: true }));
+    await Promise.all([
+      host.waitFor((x) => x.screen === 'stage_select', 'cross host stage_select', 15000),
+      guest.waitFor((x) => x.screen === 'stage_select', 'cross guest stage_select', 15000),
+    ]);
+    await host.tap('.ui-stage-card[data-stage-id="boxing_gym"]');
+    await sleep(250);
+    await host.tap(host.page.getByRole('button', { name: '進入競技場開戰', exact: true }));
+    await Promise.all([
+      host.waitFor((x) => x.screen === 'battle', 'cross host battle', 90000),
+      guest.waitFor((x) => x.screen === 'battle', 'cross guest battle', 90000),
+    ]);
+    await checkOpeningFraming(s, 'boxing_gym');
+    await Promise.all([
+      host.waitFor((x) => x.phase === 'fighting', 'cross host fighting', 20000),
+      guest.waitFor((x) => x.phase === 'fighting', 'cross guest fighting', 20000),
+    ]);
+    return conn;
+  };
+
+  // 每局獨立追蹤 lastSyncedTick 單調性（允許持平、禁止回退、須相對該局起點至少遞增一次）與全程 desynced 取樣
+  const syncSegments = [];
+  let curSeg = null;
+  const startSyncSegment = (segLabel, hs, gs) => {
+    const h0 = hs?.lan?.lastSyncedTick ?? 0;
+    const g0 = gs?.lan?.lastSyncedTick ?? 0;
+    curSeg = {
+      label: segLabel,
+      matchId: hs?.lan?.matchId ?? null,
+      host: { start: h0, prev: h0, last: h0, advances: 0, regressions: 0 },
+      guest: { start: g0, prev: g0, last: g0, advances: 0, regressions: 0 },
+      samples: 0,
+      desyncSamples: 0,
+      regressionDetails: [],
+    };
+    syncSegments.push(curSeg);
+  };
+  const sampleSync = async (stageTag = '') => {
+    if (!curSeg) return;
+    const [hs, gs] = await Promise.all([host.snap(), guest.snap()]);
+    if (!hs || !gs) return;
+    curSeg.samples += 1;
+    if (hs.lan?.desynced || gs.lan?.desynced) curSeg.desyncSamples += 1;
+    for (const [side, snap] of [
+      ['host', hs],
+      ['guest', gs],
+    ]) {
+      const st = curSeg[side];
+      const v = snap.lan?.lastSyncedTick ?? null;
+      if (v === null) {
+        if (st.last > 0) {
+          st.regressions += 1;
+          curSeg.regressionDetails.push({ stageTag, side, from: st.last, to: null });
+        }
+        continue;
+      }
+      if (v < st.prev) {
+        st.regressions += 1;
+        curSeg.regressionDetails.push({ stageTag, side, from: st.prev, to: v });
+      } else if (v > st.prev) {
+        st.advances += 1;
+      }
+      st.prev = v;
+      st.last = v;
+    }
+  };
+  const sampleDuring = async (stageTag, fn) => {
+    let running = true;
+    const poller = (async () => {
+      while (running) {
+        await sleep(550);
+        if (!running) break;
+        await sampleSync(stageTag).catch(() => {});
+      }
+    })();
+    try {
+      return await fn();
+    } finally {
+      running = false;
+      await poller;
+      await sampleSync(`${stageTag}:end`);
+    }
+  };
+
+  try {
+    await host.page.goto(`${ORIGIN}/`, { waitUntil: 'load' });
+    await host.waitFor((x) => x.screen === 'title', 'cross host title', 30000);
+
+    // 先探測雙頁 RTCPeerConnection 建構函式：僅缺失或 WebKit ICE／open 逾時才標未覆蓋，不吞掉其他斷言失敗
+    const [hostRtc, guestRtc] = await Promise.all([
+      host.page.evaluate(() => typeof window.RTCPeerConnection === 'function'),
+      guest.page.evaluate(() => typeof window.RTCPeerConnection === 'function'),
+    ]);
+    if (!hostRtc || !guestRtc) {
+      if (ENGINE === 'webkit') {
+        const reason = `RTCPeerConnection 建構函式缺失（host=${hostRtc}, guest=${guestRtc}）`;
+        log(`WebKit↔WebKit 跨比例雙頁未覆蓋：${reason}`);
+        recordUncovered('lanCrossRatio', reason, { hostRtc, guestRtc });
+        perf.lanCrossRatio = { engine: 'webkit', covered: false, reason };
+        return;
+      }
+      check('跨比例雙頁：雙頁支援 RTCPeerConnection', false, { hostRtc, guestRtc });
+      return;
+    }
+
+    let conn;
+    try {
+      conn = await lanConnect(host, guest, {
+        check,
+        label: '跨比例雙頁',
+        testWrongRole: false,
+        onUncovered: (entry) => recordUncovered(entry.area, entry.reason, entry),
+      });
+    } catch (error) {
+      if (ENGINE === 'webkit' && error instanceof LanWebRtcConnectError) {
+        const reason = String(error.message).split('\n')[0];
+        log(`WebKit↔WebKit 跨比例 WebRTC ICE/open 未覆蓋（誠實記錄邊界，不吞掉其他斷言）：${reason}`);
+        recordUncovered('lanCrossRatio', reason, { lanConnectReason: error.lanConnectReason });
+        perf.lanCrossRatio = { engine: 'webkit', covered: false, reason };
+        await guest.page.goto(`${ORIGIN}/`, { waitUntil: 'load' }).catch(() => {});
+        await s.waitScreen('title', 30000).catch(() => {});
+        return;
+      }
+      throw error;
+    }
+
+    // 連線成功後：選角、選場地、開局構圖皆不做未覆蓋降級，任何斷言失敗均如實失敗
+    await host.tap('.ui-roster-card[data-fighter-id="boxer"]');
+    await guest.tap('.ui-roster-card[data-fighter-id="barista"]');
+    await sleep(350);
+    await auditRosterRail(s, 'LAN 選角列（P2 精品咖啡師）', 'barista');
+    await host.tap(host.page.getByRole('button', { name: '鎖定我的職業 (F)', exact: true }));
+    await sleep(120);
+    await guest.tap(guest.page.getByRole('button', { name: '鎖定我的職業 (F)', exact: true }));
+    await Promise.all([
+      host.waitFor((x) => x.screen === 'stage_select', 'cross host stage_select', 15000),
+      guest.waitFor((x) => x.screen === 'stage_select', 'cross guest stage_select', 15000),
+    ]);
+    await host.tap('.ui-stage-card[data-stage-id="boxing_gym"]');
+    await sleep(250);
+    await host.tap(host.page.getByRole('button', { name: '進入競技場開戰', exact: true }));
+    await Promise.all([
+      host.waitFor((x) => x.screen === 'battle', 'cross host battle', 90000),
+      guest.waitFor((x) => x.screen === 'battle', 'cross guest battle', 90000),
+    ]);
+    await checkOpeningFraming(s, 'boxing_gym');
+    await Promise.all([
+      host.waitFor((x) => x.phase === 'fighting', 'cross host fighting', 20000),
+      guest.waitFor((x) => x.phase === 'fighting', 'cross guest fighting', 20000),
+    ]);
+
+    s.slot = 1;
+    const [hReady, gReady] = await Promise.all([host.snap(), guest.snap()]);
+    startSyncSegment('match-1', hReady, gReady);
+    const hostAspect = +(1366 / 768).toFixed(2);
+    const guestAspect = +(844 / 390).toFixed(2);
+    check(
+      '跨比例雙頁開戰：加入方 localSlot=1、觸控構圖啟用，與桌機房主畫面比例不同（1.78 vs 2.16）',
+      gReady.mode === 'pvp' &&
+        gReady.lan.localSlot === 1 &&
+        gReady.fighters[0] === 'boxer' &&
+        gReady.fighters[1] === 'barista' &&
+        gReady.stageId === 'boxing_gym' &&
+        gReady.touch.active &&
+        gReady.touch.live &&
+        Math.abs(guestAspect - hostAspect) > 0.3,
+      { localSlot: gReady.lan.localSlot, hostAspect, guestAspect, touch: gReady.touch, hostMatchId: hReady.lan.matchId, guestMatchId: gReady.lan.matchId },
+    );
+
+    const gHud = await guest.page.evaluate(() => ({
+      tags: [...document.querySelectorAll('.hud-controller-tag')].map((n) => n.textContent?.trim() ?? ''),
+      badge: document.querySelector('[data-lan-badge]')?.textContent?.trim() ?? '',
+    }));
+    check(
+      '跨比例 HUD（localSlot=1）：顯示「對手 (P1)／你 (P2)」與 [data-lan-badge] RTT',
+      /對手\s*\(P1\)/.test(gHud.tags[0] ?? '') && /你\s*\(P2\)/.test(gHud.tags[1] ?? '') && /區網/.test(gHud.badge) && /ms|測速/.test(gHud.badge),
+      gHud,
+    );
+
+    await checkBattleLayout(s);
+    await s.screenshot('10a-lan-cross-battle');
+
+    // 確認房主頁同步看見加入方 P2 觸控移動
+    let hostSawMove = 0;
+    for (const [ux, uy] of [[-1, 0], [0, -1], [0, 1], [1, 0]]) {
+      await waitActionable(s);
+      const hBefore = (await host.snap()).fighterDetail[1];
+      await pushStick(s, ux, uy, 700);
+      await sleep(120);
+      const hAfter = (await host.snap()).fighterDetail[1];
+      hostSawMove = Math.max(hostSawMove, Math.hypot(hAfter.x - hBefore.x, hAfter.z - hBefore.z));
+      await sampleSync('move-probe');
+      if (hostSawMove > 0.5) break;
+    }
+    check('跨比例同步：加入方 P2 觸控搖桿移動，桌機房主頁 fighterDetail[1] 同步位移 > 0.5 m', hostSawMove > 0.5, `${hostSawMove.toFixed(2)} m`);
+
+    // 加入方 P2 完整觸控實驗（房主全程不按鍵，等同站樁）；搖桿／按鍵／多指期間皆持續取樣 desynced 與 lastSyncedTick
+    await sampleDuring('stick', () => scenarioStick(s));
+    await sampleDuring('buttons', () => scenarioButtons(s));
+    await sampleDuring('multitouch', () => scenarioMultiTouch(s));
+    const pOp = await measureBattlePerf(s, 'landscape-lan-boxing_gym', QUICK ? 3000 : 5000);
+    await sampleSync('after-perf');
+    checkStagePerf('行動橫向 LAN（職業拳擊擂台館）', pOp);
+
+    // 必殺測試前若本局剩餘時間不足 25 秒或已進結算，改由結算再戰或重開新局取得充裕時間，並重設新局 lastSyncedTick 起點
+    const preUlt = await s.snap();
+    if (preUlt.screen === 'result') {
+      await sampleSync('match-1-result');
+      await host.tap(host.page.getByRole('button', { name: '再戰一場', exact: true }));
+      await guest.tap(guest.page.getByRole('button', { name: '再戰一場', exact: true }));
+      await Promise.all([
+        host.waitFor((x) => x.screen === 'battle' && x.phase === 'fighting', 'cross rematch host', 20000),
+        guest.waitFor((x) => x.screen === 'battle' && x.phase === 'fighting', 'cross rematch guest', 20000),
+      ]);
+      const [h2, g2] = await Promise.all([host.snap(), guest.snap()]);
+      startSyncSegment('match-2-rematch', h2, g2);
+    } else if (preUlt.screen !== 'battle' || (preUlt.timerFrames ?? 0) < 1500) {
+      await sampleSync('match-1-before-restart');
+      await auditLanDisconnect(guest, host, check, { label: '跨比例必殺前重開新局離房', mode: 'leave' });
+      await guest.tap('[data-lan-action="reset"]');
+      await guest.waitFor((x) => x.screen === 'lan_lobby' && x.lan?.lobbyStep === 'choose', 'guest reset for ult', 5000);
+      await enterCrossRatioBattle('跨比例雙頁(必殺新局)', false);
+      const [h2, g2] = await Promise.all([host.snap(), guest.snap()]);
+      startSyncSegment('match-2-reopen', h2, g2);
+    }
+
+    // 暫停同步探針（於必殺測試前、確保處於 fighting 階段執行）
+    const pauseProbe = await lanPauseResume(host, guest, check, { pauser: 'host', label: '跨比例雙頁暫停' });
+    await sampleSync('after-pause');
+
+    await sampleDuring('ultimate', () => scenarioUltimate(s));
+
+    // 跨比例全程零 desync 且每一局 lastSyncedTick 皆單調不回退並相對該局起點至少遞增一次
+    const [hAfter, gAfter] = await Promise.all([host.snap(), guest.snap()]);
+    const syncedHost = hAfter.lan.lastSyncedTick ?? 0;
+    const syncedGuest = gAfter.lan.lastSyncedTick ?? 0;
+    const totalDesyncSamples = syncSegments.reduce((acc, seg) => acc + seg.desyncSamples, 0);
+    const totalSyncSamples = syncSegments.reduce((acc, seg) => acc + seg.samples, 0);
+    const allSegmentsMonotonic =
+      syncSegments.length >= 1 &&
+      syncSegments.every(
+        (seg) =>
+          seg.desyncSamples === 0 &&
+          seg.host.regressions === 0 &&
+          seg.guest.regressions === 0 &&
+          seg.host.last > seg.host.start &&
+          seg.guest.last > seg.guest.start,
+      );
+    check(
+      '跨螢幕比例（1.78 vs 2.16，觸控構圖啟用）：搖桿／按鍵／必殺全程零 desync 且每局 lastSyncedTick 單調遞增無回退（playerViewYaws 獨立量化證據）',
+      !hAfter.lan.desynced && !gAfter.lan.desynced && totalDesyncSamples === 0 && allSegmentsMonotonic,
+      {
+        hostAspect,
+        guestAspect,
+        guestTouchActive: gAfter.touch.active,
+        totalSyncSamples,
+        totalDesyncSamples,
+        segments: syncSegments.map((seg) => ({
+          label: seg.label,
+          samples: seg.samples,
+          desyncSamples: seg.desyncSamples,
+          host: [seg.host.start, seg.host.last, `adv=${seg.host.advances}`, `reg=${seg.host.regressions}`],
+          guest: [seg.guest.start, seg.guest.last, `adv=${seg.guest.advances}`, `reg=${seg.guest.regressions}`],
+          regressionDetails: seg.regressionDetails,
+        })),
+        hostRtt: hAfter.lan.rttMs,
+        guestRtt: gAfter.lan.rttMs,
+      },
+    );
+
+    // 斷線收尾
+    const disc = await auditLanDisconnect(guest, host, check, { label: '跨比例斷線（房主離開）', mode: 'leave' });
+
+    // 加入方由失敗面板返回大廳 → 返回模式 → 返回標題，並確認 N9（created === closed）
+    await guest.tap('[data-lan-action="reset"]');
+    await guest.waitFor((x) => x.screen === 'lan_lobby' && x.lan?.lobbyStep === 'choose', 'guest reset', 5000);
+    await guest.tap('[data-lan-action="back"]');
+    await s.waitScreen('mode_select');
+    await s.tapButton('← 返回標題');
+    await s.waitScreen('title');
+    await sleep(500);
+    const gPc = await guest.page.evaluate(() => window.__e2eLan?.snapshot?.() ?? null).catch(() => null);
+    check(
+      '跨比例加入方（844×390）：N9 結束零殘留 RTCPeerConnection（created === closed）',
+      Boolean(gPc && gPc.created >= 1 && gPc.created === gPc.closed),
+      gPc ? { created: gPc.created, closed: gPc.closed } : { error: 'missing __e2eLan snapshot' },
+    );
+
+    await finalizePeer(host, check, { label: '跨比例房主(桌機1366×768)', checkN9: true, checkProxy: EMULATE_PROXY });
+
+    perf.lanCrossRatio = {
+      engine: ENGINE,
+      covered: true,
+      handshakeMs: conn.handshakeMs,
+      rttMs: { host: hAfter.lan.rttMs ?? conn.rttMs, guest: gAfter.lan.rttMs ?? conn.guestRttMs },
+      hostAspect,
+      guestAspect,
+      guestTouchActive: gAfter.touch.active,
+      desynced: Boolean(hAfter.lan.desynced || gAfter.lan.desynced || totalDesyncSamples > 0),
+      totalSyncSamples,
+      segments: syncSegments,
+      lastSyncedTick: [syncedHost, syncedGuest],
+      pauseProbe: { tickDelta: pauseProbe.tickDelta, hpEqual: pauseProbe.hpEqual, posMaxErr: pauseProbe.posMaxErr },
+      disconnect: disc,
+      candidates: { host: host._lanNetStats, guest: guest._lanNetStats },
+    };
+    log(`perf.lanCrossRatio: ${JSON.stringify(perf.lanCrossRatio)}`);
+  } finally {
+    s.slot = 0;
+    await host.close().catch(() => {});
+  }
 }
 
-/** 靠近站樁的 P2 連續輕攻／重攻累積氣條，滿氣時必殺鍵發光（is-ready），按下發動必殺技。 */
+/** 靠近站樁的對手連續輕攻／重攻累積氣條，滿氣時必殺鍵發光（is-ready），按下發動必殺技。 */
 async function scenarioUltimate(s) {
-  log('情境：觸控累積氣條與必殺技');
+  log(`情境：觸控累積氣條與必殺技（slot=${s.slot}）`);
+  const meIdx = s.slot;
+  const foeIdx = 1 - s.slot;
   const deadline = Date.now() + 60000;
-  let dir = 1;
+  let dir = meIdx === 0 ? 1 : -1;
   let taps = 0;
   const centers = {
     light: await s.center('.ui-touch-btn[data-touch-button="light"]'),
     heavy: await s.center('.ui-touch-btn[data-touch-button="heavy"]'),
   };
   let x = await s.snap();
-  while (Date.now() < deadline && x.fighterDetail[0].meter < 100) {
-    const me = x.fighterDetail[0];
-    const foe = x.fighterDetail[1];
+  while (Date.now() < deadline && x.fighterDetail[meIdx].meter < 100) {
+    const me = x.fighterDetail[meIdx];
+    const foe = x.fighterDetail[foeIdx];
     const dist = Math.hypot(me.x - foe.x, me.z - foe.z);
     if (x.phase !== 'fighting') {
       await sleep(200);
     } else if (dist > 1.9) {
       const r = await pushStick(s, dir, 0, 300);
       const after = (await s.snap()).fighterDetail;
-      if (Math.hypot(after[0].x - after[1].x, after[0].z - after[1].z) >= dist - 0.1) dir = -dir;
+      if (Math.hypot(after[meIdx].x - after[foeIdx].x, after[meIdx].z - after[foeIdx].z) >= dist - 0.1) dir = -dir;
       void r;
     } else {
       const id = taps % 4 === 3 ? 'heavy' : 'light';
@@ -2545,17 +2988,17 @@ async function scenarioUltimate(s) {
     }
     x = await s.snap();
   }
-  const meter = x.fighterDetail[0].meter;
+  const meter = x.fighterDetail[meIdx].meter;
   await sleep(150);
   const readyClass = await s.page.locator('.ui-touch-btn[data-touch-button="ultimate"]').evaluate((n) => n.classList.contains('is-ready'));
-  check('觸控攻擊累積氣條至 100%，必殺鍵發光（is-ready）', meter >= 100 && readyClass, { meter, readyClass, taps });
+  check(`觸控攻擊累積 P${meIdx + 1} 氣條至 100%，必殺鍵發光（is-ready）`, meter >= 100 && readyClass, { slot: meIdx, meter, readyClass, taps });
   let fired = false;
   for (let i = 0; i < 4 && !fired && meter >= 100; i += 1) {
     await waitActionable(s);
     fired = (await pressButton(s, 'ultimate', 8, 140)).fired;
     if (!fired) await sleep(400);
   }
-  check('滿氣按觸控「必殺」鍵發動必殺技（action=ultimate）', fired);
+  check(`滿氣按觸控「必殺」鍵發動 P${meIdx + 1} 必殺技（action=ultimate）`, fired);
   await s.screenshot('10-ultimate');
 }
 
@@ -2565,6 +3008,7 @@ async function runShort(browser) {
     await scenarioBoot(s);
     await checkNoOverflow(s, '超矮橫屏標題', ['.ui-title-actions button', '.ui-title-actions', 'h1', BANNER]);
     await scenarioInstallTitle(s);
+    await runLanLobbyAndFallback(browser, s, 'unsupported');
     await s.tapButton('開始對戰');
     await s.waitScreen('mode_select');
     await checkNoOverflow(s, '超矮橫屏模式選擇', ['.ui-mode-card', '.ui-btn']);
@@ -2631,6 +3075,7 @@ async function runPortrait(browser) {
     await checkPortraitTitleR3(s);
     await scenarioInstallTitle(s);
     check('直向：關閉教學後橫屏引導不再跳出（略過狀態保留）', !(await s.visible(prompt)));
+    await runLanLobbyAndFallback(browser, s, 'denied');
     await s.tapButton('開始對戰');
     await s.waitScreen('mode_select');
     check('直向：觸控進入模式選擇', true);
@@ -2695,6 +3140,7 @@ async function runTablet(browser, id) {
   try {
     await scenarioBoot(s);
     await scenarioInstallTitle(s, { autoAdvance: id === 'tablet-android' });
+    await runLanLobbyAndFallback(browser, s, id === 'tablet' ? 'no_camera' : 'error');
     await s.tapButton('開始對戰');
     await s.waitScreen('mode_select');
     await checkNoOverflow(s, '平板模式選擇', ['.ui-mode-card']);
@@ -2816,6 +3262,23 @@ async function main() {
     check('全程零 404／HTTP ≥ 400', issues.badStatus.length === 0, issues.badStatus.slice(0, 5).join(' | '));
     check('全程零失敗請求', issues.requestFailed.length === 0, issues.requestFailed.slice(0, 5).join(' | '));
     check('全程零外部網路請求（僅同源）', issues.external.length === 0, issues.external.slice(0, 5).join(' | '));
+    const missingGuards = lanGuardSamples.filter((x) => !x.ok);
+    const wasmViolations = lanGuardSamples.filter((x) => !x.ok || x.wasmCount !== 0);
+    const iceViolations = lanGuardSamples.filter((x) => !x.ok || !x.configsOk || (x.iceServerViolations?.length ?? 0) > 0);
+    const pcLeaks = lanGuardSamples.filter((x) => !x.ok || x.created !== x.closed);
+    check(
+      '全程零 WebAssembly 呼叫與 .wasm 請求（N4，__e2eLan 守衛不可缺失）',
+      lanGuardSamples.length > 0 && wasmViolations.length === 0 && issues.wasmRequests.length === 0 && !issues.consoleErrors.some((m) => /\[E2E-WASM\]/.test(m)),
+      { sessions: lanGuardSamples.length, missingGuards, wasmViolations, wasmRequests: issues.wasmRequests.slice(0, 5) },
+    );
+    check(
+      '全程 RTCPeerConnection 皆 iceServers: [] 且零殘留（N1／N9，__e2eLan 守衛不可缺失）',
+      lanGuardSamples.length > 0 &&
+        iceViolations.length === 0 &&
+        pcLeaks.length === 0 &&
+        !issues.consoleErrors.some((m) => /\[E2E-LAN-ICE\]/.test(m)),
+      { sessions: lanGuardSamples.length, missingGuards, iceViolations, pcLeaks },
+    );
     check('low 畫質貼圖精簡：行動全程零 normal 貼圖載入', issues.normalTextures.length === 0, issues.normalTextures.slice(0, 5).join(' | '));
     if (EMULATE_PROXY) check(`同時進行中的請求不超過預覽代理上限（< ${PROXY_MAX_INFLIGHT}），零 429`, proxyStats.rejected429 === 0, proxyStats);
     for (const f of fatal) check('情境腳本無中斷', false, f);
@@ -2829,15 +3292,17 @@ async function main() {
       gpu,
       budgets: { frameP95Ms: FRAME_P95_BUDGET_MS, minAvgFps: 30, maxDrawCalls: 80, maxTriangles: 100000 },
       durationSeconds: Math.round((Date.now() - t0) / 1000),
-      summary: { total: checks.length, passed: checks.length - failed.length, failed: failed.length },
+      summary: { total: checks.length, passed: checks.length - failed.length, failed: failed.length, uncovered: uncovered.length },
       checks,
+      uncovered,
       perf,
       proxyStats,
       issues: { ...issues, consoleWarnings: issues.consoleWarnings.slice(0, 50) },
       timeline,
     };
     writeFileSync(path.join(ART, 'report.json'), JSON.stringify(report, null, 2));
-    console.log(`\n行動驗收結果（${ENGINE}）：${report.summary.passed}/${report.summary.total} 通過（${report.durationSeconds}s）→ ${path.relative(ROOT, path.join(ART, 'report.json'))}`);
+    console.log(`\n行動驗收結果（${ENGINE}）：${report.summary.passed}/${report.summary.total} 通過、${uncovered.length} 未覆蓋（${report.durationSeconds}s）→ ${path.relative(ROOT, path.join(ART, 'report.json'))}`);
+    if (uncovered.length) console.log(`未覆蓋項目：\n${uncovered.map((u) => `  - [${u.device}] ${u.area}: ${u.reason}`).join('\n')}`);
     if (failed.length) console.log(`失敗項目：\n${failed.map((c) => `  - ${c.name} ${c.detail}`).join('\n')}`);
     await browser.close().catch(() => {});
     cleanupServer();
