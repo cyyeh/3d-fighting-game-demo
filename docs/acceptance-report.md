@@ -184,6 +184,7 @@
   - 推送 commit：`12f22b36a425472746be02f111ca10e8e44b57ec`（`12f22b3`，經暫存 clone 推送至 `cyyeh/3d-fighting-game-demo` `main`；66 個異動檔案、零刪除；推送前稽核零憑證／金鑰樣式、零追蹤 `node_modules/`、`dist/`、`e2e/artifacts/`、`pipeline/raw/`，`public/assets/` 僅 `characters/` 與 `stages/`）
   - `.github/workflows/deploy-pages.yml` Run **`52222747541`**（<https://github.com/cyyeh/3d-fighting-game-demo/actions/runs/52222747541>）：`build`（ID `161492271192`，32 s，含 `npm ci --include=dev`、`typecheck`、`npm test`、`npm run build`）與 `deploy`（ID `161492541452`，10 s）皆 **`success`**；線上 `index.html` 引用 `assets/index-xI_Xqbd_.js`，與本機建置相同。
   - 本節補寫 commit `7dbb100490e588a7fca4d3929cc845feafde301a`（`7dbb100`，僅文件）再次部署：Actions Run **`52223420156`**（<https://github.com/cyyeh/3d-fighting-game-demo/actions/runs/52223420156>），`build`（ID `161494408024`）與 `deploy`（ID `161494699300`）皆 **`success`**；線上首頁仍引用 `assets/index-xI_Xqbd_.js`、`LICENSES.md` SHA-256 不變。
+  - 後續僅文件 commit `2c8ff2a`（補記上一行）之 Run `52224054008` 前 3 次 **`failure`**：`build` 的 `npm test` 中既有測試 `test/core/ai.test.ts:221`（12 職業 AI 對 AI 30,000 tick）超過 Vitest 預設 5,000 ms 逾時，當時該 runner 上 `npm test` 總耗時 32.6–34.1 s（前兩次綠燈 Run 為 19–20 s）。依使用者決定不改程式、不放寬逾時，稍後原樣重跑：第 4 次 **`success`**（`npm test` 24.6 s；`build` ID `161499427740`、`deploy` ID `161499779410`）。
 - **線上靜態資產與 `LICENSES.md` 一致性**：
   - `LICENSES.md`：HTTP `200`、**47,314 bytes**、SHA-256 `ba38eb9780731efece918ab881065ba3cdf7113217dd6215828f2c572f9a1778`，與本機 `LICENSES.md`、`public/LICENSES.md`、`dist/LICENSES.md` 逐位元組一致。
   - `manifest.webmanifest`：HTTP `200`（`application/manifest+json; charset=utf-8`）。
