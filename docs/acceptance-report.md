@@ -115,9 +115,22 @@
 
 ### 七、GitHub Pages 先行版部署與線上實測
 
-先行版 `b981c5c` 已推送至 `main`。首次 Actions 執行在 `test/core/duelGolden.test.ts` 的 2P 逐幀基準檢查失敗，`build` 失敗，`deploy` 跳過。已確認 Pages 仍載入前版靜態資產，O1–O6 將於先行版實際部署後執行。[GitHub Actions Run 52341041157](https://github.com/cyyeh/3d-fighting-game-demo/actions/runs/52341041157)
+先行版 `b981c5c` 已推送至 `main`。首次 Actions 執行在 `test/core/duelGolden.test.ts` 的 2P 逐幀基準檢查失敗，`build` 失敗，`deploy` 跳過，Pages 在這次執行後仍維持前版。[GitHub Actions Run 52341041157](https://github.com/cyyeh/3d-fighting-game-demo/actions/runs/52341041157)
 
 用發布前的 `954bb10` 舊版引擎重錄 11,910 tick。先行版與舊版在各自的 ARM64 及 x64 執行環境逐幀一致。x64 的舊版重播重現 CI 顯示的 40 筆雜湊差異，另有 5 個事件的浮點末位差異。CI 相容修補只新增由舊版引擎錄製的 x64 基準，原 ARM64 基準、逐幀精確比較及 E2E 預算沿用。Node 22.24.0 在 ARM64 與模擬 x64 皆通過該基準，修補版 `npm run typecheck`、`npm test`（1,489 通過、1 略過）、`npm run build` 均通過。建置輸出的整個 `dist/` 與先行版逐位元組一致。
+
+基準修補 `7262976` 在 2026-12-29 01:03（UTC+8）完成 `build` 與 `deploy`。Pages 實際回傳 `index-DYo1bH2Y.js`，與本機受測產物逐位元組一致。線上工作 `job-d49758ad5b49` 的 Chromium 主套件 441／441、O2 補測 83／83、WebKit O6 120／120，全數通過，O6 無未覆蓋。[GitHub Actions Run 52342912190](https://github.com/cyyeh/3d-fighting-game-demo/actions/runs/52342912190) · [線上遊玩](https://cyyeh.github.io/3d-fighting-game-demo/)
+
+| 編號 | 線上結果 |
+| --- | --- |
+| O1 | 桌機 1366×768、行動 844×390 與 390×844 順利載入，`manifestLink=linked`。 |
+| O2 | 桌機↔桌機及桌機↔行動雙頁 Lockstep 均零 desync、零同步回退。完整 BO3 後兩組結算 tick 各自一致（3,178、3,421），均為 2–0。房主決定再戰及加入方離房後房主結算通過。 |
+| O3 | 八頁逐席配對 623–798 ms。單人參戰時開局停用。2v2 加四位觀戰，攻擊隊血量維持 2,000，敵隊由 1,950 降至 1,724。斷線淘汰保留名次，最後一席離場後所有留房頁在 92 ms 內進結算。輪替後八人 FFA 約 30 快照/s，B4 通過，記錄 60.0 FPS、p95 16.7 ms、89 calls、150,044 三角面。房主解散後七頁在 95 ms 內顯示 `room_host_left`。 |
+| O4 | 線上 `LICENSES.md` HTTP 200，47,314 bytes，SHA-256 `ba38eb9780731efece918ab881065ba3cdf7113217dd6215828f2c572f9a1778` 與本機相同。manifest HTTP 200。 |
+| O5 | 開房、開戰、輪替、結算及解散的網路守衛通過。ICE 候選皆為 `host`，零外部請求、WASM、Worker／Service Worker、Console 錯誤、404／429 與殘留連線。行動覆蓋畫面零 `backdrop-filter`。 |
+| O6 | WebKit 三頁配對、三人實戰、斷線淘汰、回補席位及行動觀戰通過。平均 30.06 快照/s、59.96 tick/s，序號最大落差 1。 |
+
+線上測試以同機獨立瀏覽器 context 驗證。實體多機 Wi-Fi 及實體裝置相機掃碼仍待實機驗證。第一節列出的兩項先行版問題保留給後續修正。
 
 ## 歷史基準：區網雙人對戰（LAN PvP）雙頁 WebRTC 端對端驗收與全量回歸（2026-12-28）
 
