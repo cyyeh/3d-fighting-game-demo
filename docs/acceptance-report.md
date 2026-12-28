@@ -115,7 +115,9 @@
 
 ### 七、GitHub Pages 先行版部署與線上實測
 
-GitHub Pages 的先行版部署及 O1–O6 複驗待執行。
+先行版 `b981c5c` 已推送至 `main`。首次 Actions 執行在 `test/core/duelGolden.test.ts` 的 2P 逐幀基準檢查失敗，`build` 失敗，`deploy` 跳過。已確認 Pages 仍載入前版靜態資產，O1–O6 將於先行版實際部署後執行。[GitHub Actions Run 52341041157](https://github.com/cyyeh/3d-fighting-game-demo/actions/runs/52341041157)
+
+用發布前的 `954bb10` 舊版引擎重錄 11,910 tick。先行版與舊版在各自的 ARM64 及 x64 執行環境逐幀一致。x64 的舊版重播重現 CI 顯示的 40 筆雜湊差異，另有 5 個事件的浮點末位差異。CI 相容修補只新增由舊版引擎錄製的 x64 基準，原 ARM64 基準、逐幀精確比較及 E2E 預算沿用。Node 22.24.0 在 ARM64 與模擬 x64 皆通過該基準，修補版 `npm run typecheck`、`npm test`（1,489 通過、1 略過）、`npm run build` 均通過。建置輸出的整個 `dist/` 與先行版逐位元組一致。
 
 ## 歷史基準：區網雙人對戰（LAN PvP）雙頁 WebRTC 端對端驗收與全量回歸（2026-12-28）
 

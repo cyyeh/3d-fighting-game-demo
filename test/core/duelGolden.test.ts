@@ -15,7 +15,11 @@ const MULTIPLAYER_FIELDS = new Set([
 const legacyJson = (value: unknown): string =>
   JSON.stringify(value, (key, field: unknown) => MULTIPLAYER_FIELDS.has(key) ? undefined : Object.is(field, -0) ? { negativeZero: true } : field);
 const digest = (json: string): string => createHash('sha256').update(json).digest('hex');
-const fixture = new URL('./fixtures/duelGolden.json', import.meta.url);
+// Reference traces are recorded from the legacy engine on each CPU architecture.
+const fixture = new URL(
+  process.arch === 'x64' ? './fixtures/duelGolden.x64.json' : './fixtures/duelGolden.json',
+  import.meta.url,
+);
 const pairs: readonly [FighterId, FighterId][] = [
   ['chef', 'firefighter'], ['surgeon', 'worker'], ['police', 'mechanic'],
   ['electrician', 'scientist'], ['courier', 'boxer'], ['barista', 'lumberjack'],
