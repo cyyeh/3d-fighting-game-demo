@@ -15,7 +15,7 @@
 | `npm run e2e` | `0` | 739 s（Attempt 2，11:43:33–11:55:52；起訖 load1 `1.05 → 11.73`，最高 `33.51`，mem `28G`，外部 GPU ≥ 50% 佔 20/49 取樣） | **327/327** 通過（`e2e/artifacts/gates-6f78db66/e2e.report.json`，`durationSeconds: 738`）；`1366×768 × 2` 桌機全量 12 職業 × 12 場地回歸、R1 同源 HTML／HEAD 預覽 CSP 與 Pages 無 CSP 雙情境 manifest 連結、加入主畫面常駐分頁、12 場地 60.0 FPS 與 CPU 4×、PvE 基礎／進階 BO3、24 場 GPU 零洩漏、**L1–L8 桌機雙頁 WebRTC 對連與 N1–N9**、代理 12 併發 429 模擬（702 次請求、峰值併發 6、零 429）。*註：非一次乾淨通過，同指紋共 4 次嘗試與伐木工鏡像異色臨界波動詳見下方「嘗試紀錄」表* |
 | `npm run e2e:mobile` | `0` | 487 s（10:38:53–10:47:00；靜默等待 1 min；load1 `2.43 → 0.80`，mem `28G`） | **868/868** 通過、**0 未覆蓋**（`e2e/artifacts/gates-6f78db66/e2e_mobile.report.json`）；Chromium 5 行動／平板視口（`844×390`、`780×320`、`390×844`、`1180×820`、`1024×768`）12×12 回歸與 12 組加入主畫面情境矩陣（全數通過，驗證 `e2e/installAudit.mjs` 競態修正）、**5 視口區網大廳 4 面板＋5 種相機降級模式**、**桌機 `1366×768` ↔ 手機 `844×390` 跨比例雙頁 WebRTC 實戰（`localSlot=1`、`playerViewYaws` 零 desync）與 N1–N9**、代理 12 併發 429 模擬（389 次請求、峰值併發 6、零 429） |
 | `PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=1 npm run e2e:mobile -- --engine=webkit`（選配補充・全量） | `0` | 449 s（10:48:00–10:55:30；靜默等待 1 min；load1 `0.29 → 1.79`，mem `29G`） | **864/864** 通過、**0 未覆蓋**（`e2e/artifacts/gates-6f78db66/e2e_mobile_webkit.report.json`）；Playwright WebKit 27.2（WPE headless、`mode: "full"`）於主機靜默下完整通過 5 視口 12×12、12 組加入主畫面矩陣、5 視口區網大廳與 5 種相機降級，以及 WebKit↔WebKit 跨比例雙頁 WebRTC 實戰（N1–N9 全過、0 `prflx`）、代理 12 併發 429 模擬（254 次請求、峰值併發 6、零 429） |
-| Harness Relay `preview_verify` | 本輪未執行 | — | 本輪零更動 `src/`、`index.html`、`vite.config.ts` 與 `Dockerfile`，未於 `e2e/artifacts/gates-6f78db66/` 另行重跑容器預覽；預覽 CSP 相容性由本輪 `e2e/acceptance.mjs` 與 `e2e/mobile.mjs` 對 `dist/` 模擬同源 HTML／HEAD `PREVIEW_CSP` 覆蓋 |
+| Harness Relay `preview_verify` | **通過**（`ok: true`） | — | 推送後於同一程式指紋 `6f78db6683f207b7` 以 `Dockerfile` 容器建置（snapshot `31e92241…0694`）：`1366×768`、`844×390`、`390×844` 皆 HTTP `200`、零 Console error、零失敗請求、零破圖、非空白頁（1 個 canvas） |
 
 - **零錯誤門檻**：桌機 `e2e`（327/327）、行動 Chromium `e2e:mobile`（868/868）與行動 WebKit 全量（864/864）皆達成**零 Console error、零 WebGL `INVALID_OPERATION`（含 warning）、零 `pageerror`、零 404／HTTP ≥ 400、零失敗請求、零 429、零外部網路請求（僅同源）、零 WebAssembly、零 Worker／Service Worker**。
 - **既有非遊戲警告**：Chromium 桌機（1 則）與行動 17 次載入情境（共 17 則）僅有來自預覽 CSP `sandbox` 指令本身之瀏覽器警告（`allow-scripts` 與 `allow-same-origin` 同時存在），與遊戲程式無關；WebKit 為 0 則警告。
@@ -177,22 +177,24 @@
 
 ---
 
-### 七、GitHub Pages 重部署與線上雙端雙頁 WebRTC 實測（待審查放行並推送後補寫）
+### 七、GitHub Pages 重部署與線上雙端雙頁 WebRTC 實測（2026-12-28 已完成）
 
 - **部署資訊**：
-  - 線上網址：<https://cyyeh.github.io/3d-fighting-game-demo/>
-  - 推送 commit SHA：`[待推送後補寫]`
-  - `.github/workflows/deploy-pages.yml` Actions Run ID 與 `build`/`deploy` 狀態：`[待部署後補寫]`
+  - 線上網址：<https://cyyeh.github.io/3d-fighting-game-demo/>（`build_type: workflow`、`https_enforced: true`、Deployment ID `8894443388`）
+  - 推送 commit：`12f22b36a425472746be02f111ca10e8e44b57ec`（`12f22b3`，經暫存 clone 推送至 `cyyeh/3d-fighting-game-demo` `main`；66 個異動檔案、零刪除；推送前稽核零憑證／金鑰樣式、零追蹤 `node_modules/`、`dist/`、`e2e/artifacts/`、`pipeline/raw/`，`public/assets/` 僅 `characters/` 與 `stages/`）
+  - `.github/workflows/deploy-pages.yml` Run **`52222747541`**（<https://github.com/cyyeh/3d-fighting-game-demo/actions/runs/52222747541>）：`build`（ID `161492271192`，32 s，含 `npm ci --include=dev`、`typecheck`、`npm test`、`npm run build`）與 `deploy`（ID `161492541452`，10 s）皆 **`success`**；線上 `index.html` 引用 `assets/index-xI_Xqbd_.js`，與本機建置相同。
+  - 本節為僅文件補寫 commit，推送後 Actions 會再部署一次（結果記於交付總結）。
 - **線上靜態資產與 `LICENSES.md` 一致性**：
-  - 線上 `LICENSES.md` HTTP 狀態、位元組數與 SHA-256 比對本機 `ba38eb9780731efece918ab881065ba3cdf7113217dd6215828f2c572f9a1778`：`[待線上實測補寫]`
-  - 線上 `manifest.webmanifest` HTTP 200：`[待線上實測補寫]`
-- **Playwright 線上實測（`node e2e/lanAudit.mjs --base=https://cyyeh.github.io/3d-fighting-game-demo/`）**：
-  - 通過項數／耗時：`[待線上實測補寫]`
-  - 桌機 `1366×768` 冒煙與 HTTPS 掃碼降級（`denied` 或 `no_camera`）：`[待線上實測補寫]`
-  - 行動 `844×390` 與 `390×844` 冒煙（大廳 4 面板、N8 零 `backdrop-filter`、`manifestLink=linked`）：`[待線上實測補寫]`
-  - 線上桌機↔桌機雙頁 WebRTC（握手、選角、開戰、6 秒 Lockstep 零 desync、暫停、關頁 `peer_timeout` 斷線與 N1–N9）：`[待線上實測補寫]`
-  - 線上桌機 `1366×768` ↔ 行動 `844×390` 跨比例雙頁 WebRTC（`localSlot=1`、`touch.active=true`、5 秒零 desync、暫停、離房 `peer_left` 與 N1–N9）：`[待線上實測補寫]`
-  - 線上全程零 Console error／`pageerror`／404／429／外部請求／Worker／WASM：`[待線上實測補寫]`
+  - `LICENSES.md`：HTTP `200`、**47,314 bytes**、SHA-256 `ba38eb9780731efece918ab881065ba3cdf7113217dd6215828f2c572f9a1778`，與本機 `LICENSES.md`、`public/LICENSES.md`、`dist/LICENSES.md` 逐位元組一致。
+  - `manifest.webmanifest`：HTTP `200`（`application/manifest+json; charset=utf-8`）。
+- **Playwright 線上實測（`node e2e/lanAudit.mjs --base=https://cyyeh.github.io/3d-fighting-game-demo/`，Chromium GPU）**：**143/143 通過**（44 s，產物 `e2e/artifacts/live-lan-report.json`）。
+  - 桌機 `1366×768`：標題載入、`manifestLink=linked`、12 職業徽章；大廳 choose／host_offer（QR SVG 單一 path、300 px、`AR1O` 128 字）／guest_scan／failed 面板零水平溢位、零重疊；無效碼回報 `code_malformed`；HTTPS 掃碼降級為 `no_camera` 並引導複製貼上。
+  - 行動 `844×390` 與 `390×844`：`low` 畫質、觸控啟用、`manifestLink=linked`；大廳 4 面板零溢位、零重疊、N8 零 `backdrop-filter`（QR 分別 218／164 px）；零 normal 貼圖。
+  - 線上桌機↔桌機雙頁：握手 **1,065 ms**；房主貼錯角色碼回報 `code_wrong_role` 可恢復；`rtt` p50 **1 ms**／max 5 ms（48 次）；6 秒 Lockstep `tickRate 60.1/s`、`waitingRatio 0`、**零 desync** 且 `lastSyncedTick` 單調；加入方選場地唯讀；暫停 `tickDelta=1`、`hpEqual`、`posMaxErr 0`；關頁 **6,027 ms** `peer_timeout`；候選全為 host（房主 `localHost 4`／`remoteHost 1`、加入方 `2`／`1`，`srflx/prflx/relay/other=0`）。
+  - 線上桌機 `1366×768` ↔ 行動 `844×390` 跨比例雙頁：握手 **810 ms**；`rtt` p50 1 ms／max 1 ms（42 次）；加入方 `localSlot=1`、`touch.active=true`，5 秒 `tickRate 59.8/s`、**零 desync**（`lastSyncedTick 90→390` 單調）；暫停 `tickDelta=1`、`hpEqual`、`posMaxErr 0.0854`（≤ D+2 規則內）；行動暫停覆層與斷線面板零 `backdrop-filter`；離房 **78 ms** `peer_left`。
+  - 全部頁面 N1 `iceServers: []`、N3 零外部請求、N4 零 WASM、N5 零 Worker／Service Worker、N6 零 Console error／`pageerror`／404／429／`requestfailed`、N7 零 WebGL `INVALID_OPERATION` 與 CSP 違規、N9 `RTCPeerConnection` created = closed。
+- **WebKit 線上跨比例補充（架構師於工作樹外以臨時腳本重用 `e2e/lanAudit.mjs` 匯出函式，未納入儲存庫，產物 `e2e/artifacts/live-lan-webkit-report.json`）**：WebKit（WPE headless）桌機 `1366×768` 房主 ↔ iPhone `844×390` 加入方 **39/39 通過、0 未覆蓋**（16 s）；握手 1,224 ms、`rtt` p50 29 ms／max 68 ms（40 次）、`tickRate 59.6/s`、`localSlot=1`、`touch.active=true`、**零 desync**（`90→390` 單調）、暫停 `tickDelta=1`、`hpEqual`、`posMaxErr 0`、離房 154 ms `peer_left`、候選全為 host、零 Console error／外部請求。
+- **邊界**：上述線上雙頁仍為同一台主機上兩個 Playwright `BrowserContext` 對連，並非兩台實體裝置；實體雙機 Wi-Fi／跨機 mDNS／AP 隔離／防火牆、實體 iOS／Android 原生相機掃碼與加入主畫面流程維持未實測（見第五節第 3 點）。
 
 ---
 
