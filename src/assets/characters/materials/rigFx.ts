@@ -115,6 +115,8 @@ export function resolveOpacity(flags: Readonly<RigVisualFlags>, timeSeconds: num
   return base * (on ? 1 : 0.35);
 }
 
+export const RIG_OPACITY_VARIANTS = 'rigOpacityVariants';
+
 export class RigFxController {
   readonly flags: RigVisualFlags = { ...DEFAULT_VISUAL_FLAGS };
   private time = 0;
@@ -130,6 +132,7 @@ export class RigFxController {
     private readonly armor: readonly ArmorUniforms[] = [],
   ) {
     this.meterColor = new THREE.Color(meterGlowHex);
+    for (const target of targets) target.material.userData[RIG_OPACITY_VARIANTS] = true;
   }
 
   get rimChannel(): RimChannel {

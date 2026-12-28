@@ -20,6 +20,8 @@ import {
   STATUS_EFFECT_KINDS,
   forwardFromYaw,
   moveIdOf,
+  roomSyncModeFor,
+  validateBattleLineup,
   yawFromDirection,
   type DeepReadonly,
   type FighterId,
@@ -35,8 +37,8 @@ import {
   screenMoveToWorld,
   type KeyboardLayout,
 } from '../src/types/input';
-import { CHARACTER_SCALE, SOCKET_NAMES, type CharacterPalette } from '../src/types/assets';
-import { ARENA_GEOMETRY, CAMERA_CLEARANCE, STAGE_PERF_BUDGET, isInsideCombatArea } from '../src/types/stage';
+import { CHARACTER_SCALE, CROWD_PERF_PROFILES, SOCKET_NAMES, crowdPerformanceProfile, type CharacterPalette } from '../src/types/assets';
+import { ARENA_GEOMETRY, CAMERA_CLEARANCE, STAGE_PERF_BUDGET, arenaSpawnLayout, isInsideCombatArea } from '../src/types/stage';
 import { ROSTER, ROSTER_ORDER } from '../src/data/roster';
 import { STAGES, STAGE_ORDER } from '../src/data/stages';
 
@@ -446,5 +448,51 @@ describe('契約與靜態資料不得在執行期依賴 three 或 DOM', () => {
       }
       expect(src, file).not.toMatch(DOM_GLOBALS);
     }
+  });
+});
+
+describe('LAN room contract', () => {
+  it('checks lineup size and team balance before enabling a match', () => {
+    expect(validateBattleLineup('ffa', 2)).toBeNull();
+    expect(validateBattleLineup('ffa', 8)).toBeNull();
+    expect(validateBattleLineup('ffa', 1)).toBe('too_few_fighters');
+    expect(validateBattleLineup('ffa', 9)).toBe('too_many_fighters');
+    expect(validateBattleLineup('ffa', 2, [0, 1])).toBe('teams_unexpected');
+    expect(validateBattleLineup('team_2v2', 4)).toBe('teams_required');
+    expect(validateBattleLineup('team_2v2', 4, [0, 1, 0, 0])).toBe('team_size_mismatch');
+    expect(validateBattleLineup('team_2v2', 4, [0, 1, 0, 1])).toBeNull();
+    expect(validateBattleLineup('team_3v3', 6, [0, 0, 0, 1, 1, 1])).toBeNull();
+    expect(validateBattleLineup('team_4v4', 8, [0, 0, 0, 0, 1, 1, 1, 1])).toBeNull();
+  });
+
+  it('keeps the 2P poses and spreads eight ring spawns across the arena', () => {
+    const duel = arenaSpawnLayout(2);
+    expect(duel.map((pose) => pose.position)).toEqual(ARENA_GEOMETRY.spawnPoints);
+    expect(duel.map((pose) => pose.facingYaw)).toEqual(ARENA_GEOMETRY.spawnFacingYaw);
+    const crowd = arenaSpawnLayout(8);
+    expect(crowd).toHaveLength(8);
+    for (let i = 0; i < crowd.length; i++) {
+      const a = crowd[i]!.position;
+      const b = crowd[(i + 1) % crowd.length]!.position;
+      expect(Math.hypot(a.x - b.x, a.z - b.z)).toBeGreaterThan(4.59);
+    }
+    expect(() => arenaSpawnLayout(9)).toThrow(RangeError);
+  });
+
+  it('selects lockstep only for a host and one guest who both fight', () => {
+    expect(roomSyncModeFor(2, [0, 5])).toBe('lockstep');
+    expect(roomSyncModeFor(3, [0, 1])).toBe('host_snapshot');
+    expect(roomSyncModeFor(3, [1, 2])).toBe('host_snapshot');
+    expect(roomSyncModeFor(8, [0, 1, 2, 3, 4, 5, 6, 7])).toBe('host_snapshot');
+  });
+
+  it('keeps the duel profile and scales VFX for mobile and low quality multiplayer', () => {
+    expect(crowdPerformanceProfile(2, { mobile: true, quality: 'low' })).toEqual(CROWD_PERF_PROFILES.duel);
+    expect(crowdPerformanceProfile(4, { mobile: false, quality: 'high' })).toEqual(CROWD_PERF_PROFILES.squad);
+    expect(crowdPerformanceProfile(8, { mobile: true, quality: 'high' })).toMatchObject({
+      tier: 'crowd', blobShadows: true, nonFocusSkeletonHz: 30,
+      vfxEmissionScale: CROWD_PERF_PROFILES.crowd.vfxEmissionScale * 0.7,
+    });
+    expect(crowdPerformanceProfile(3, { mobile: false, quality: 'low' }).reduceSecondaryMeshes).toBe(true);
   });
 });

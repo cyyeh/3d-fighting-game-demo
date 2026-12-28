@@ -13,6 +13,8 @@
  * - 停用（setEnabled(false)）、clearAll()、視窗 blur、頁面隱藏或 pagehide 時立即清空全部狀態防卡鍵。
  */
 
+import { isFighterSlot } from '../types/combat';
+import type { FighterSlot, TargetCycle } from '../types/combat';
 import { DEFAULT_TOUCH_LAYOUT, INPUT_BUTTONS } from '../types/input';
 import type {
   ButtonState,
@@ -35,6 +37,9 @@ export interface TouchController extends TouchControlsSink {
   readStick(): MoveAxes;
   /** 取走兩次呼叫之間鎖存的按下並清空（provider 每個 tick 呼叫一次）。 */
   consumeLatched(): ReadonlySet<InputButton>;
+  targetCycle(dir: TargetCycle): void;
+  targetSelect(slot: FighterSlot): void;
+  consumeTarget(): Pick<PlayerInputState, 'targetSelect' | 'targetCycle'>;
   /** 清空狀態並移除 env 的 blur / visibilitychange / pagehide 監聽。可重複呼叫。 */
   dispose(): void;
 }
@@ -109,6 +114,8 @@ export function createTouchController(options: TouchControllerOptions = {}): Tou
   /** pointerId → 該指頭持有的按鍵。 */
   const buttonPointers = new Map<number, InputButton>();
   const latched = new Set<InputButton>();
+  let cycle: TargetCycle | undefined;
+  let select: FighterSlot | undefined;
   let disposed = false;
 
   const isHeld = (button: InputButton): boolean => {
@@ -122,6 +129,8 @@ export function createTouchController(options: TouchControllerOptions = {}): Tou
     stick = null;
     buttonPointers.clear();
     latched.clear();
+    cycle = undefined;
+    select = undefined;
   };
 
   const onBlur = (): void => clearAll();
@@ -203,6 +212,20 @@ export function createTouchController(options: TouchControllerOptions = {}): Tou
     readStick() {
       return stick ? { x: stick.x, y: stick.y } : { x: 0, y: 0 };
     },
+    targetCycle(dir) {
+      if (enabled && !disposed && (dir === 1 || dir === -1)) cycle = dir;
+    },
+    targetSelect(slot) {
+      if (enabled && !disposed && isFighterSlot(slot)) select = slot;
+    },
+    consumeTarget() {
+      const target = select !== undefined ? { targetSelect: select }
+        : cycle !== undefined ? { targetCycle: cycle }
+        : {};
+      select = undefined;
+      cycle = undefined;
+      return target;
+    },
     consumeLatched() {
       const taken = new Set(latched);
       latched.clear();
@@ -242,7 +265,7 @@ export function createTouchProvider(controller: TouchController): PlayerInputPro
         buttons[button] = nextButtonState(prevHeld[button], nowHeld, latched.has(button));
         prevHeld[button] = nowHeld;
       }
-      return { tick, move: controller.readStick(), buttons, source: 'touch' };
+      return { tick, move: controller.readStick(), buttons, source: 'touch', ...controller.consumeTarget() };
     },
     dispose(): void {
       for (const button of INPUT_BUTTONS) prevHeld[button] = false;

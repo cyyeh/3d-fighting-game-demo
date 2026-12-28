@@ -166,10 +166,12 @@ export interface TouchOverlayVisibilityInput {
   readonly paused: boolean;
   readonly portraitBlocked: boolean;
   readonly contextLost: boolean;
+  /** 2–8 人房間觀戰中（純觀戰或本機淘汰後轉觀戰）：完全隱藏搖桿與 9 鍵。 */
+  readonly spectating?: boolean;
 }
 
 /**
- * 觸控覆層顯示條件：只在對戰畫面、未暫停、觸控啟用、非直向阻擋且 WebGL 正常時顯示。
+ * 觸控覆層顯示條件：只在對戰畫面、未暫停、觸控啟用、非直向阻擋、非觀戰且 WebGL 正常時顯示。
  */
 export function shouldShowTouchOverlay(input: TouchOverlayVisibilityInput): boolean {
   return (
@@ -177,7 +179,8 @@ export function shouldShowTouchOverlay(input: TouchOverlayVisibilityInput): bool
     input.screen === 'battle' &&
     !input.paused &&
     !input.portraitBlocked &&
-    !input.contextLost
+    !input.contextLost &&
+    input.spectating !== true
   );
 }
 

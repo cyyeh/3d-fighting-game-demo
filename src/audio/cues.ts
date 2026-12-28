@@ -2,7 +2,7 @@
  * 戰鬥／介面事件對應到程序化音色。沒有音檔；合成參數由 AudioSystem 讀這張表。
  */
 
-import type { CombatEvent, GroundZoneKind, ImpactStrength, ProjectileKind } from '../types/combat';
+import type { CombatEvent, FighterSlot, GroundZoneKind, ImpactStrength, ProjectileKind } from '../types/combat';
 import type { UiSoundCue } from '../game/contracts';
 
 export type CueId =
@@ -91,6 +91,12 @@ const VOICES: Record<CueId, CueVoice> = {
   'ui.resume': { wave: 'sine', frequency: 523, duration: 0.05, gain: 0.08 },
   'ui.error': { wave: 'square', frequency: 180, slideTo: 120, duration: 0.16, gain: 0.14 },
 };
+
+export function createCueTimes(): Record<CueId, number> {
+  const out = {} as Record<CueId, number>;
+  for (const key of Object.keys(VOICES) as CueId[]) out[key] = -Infinity;
+  return out;
+}
 
 export function voiceForCue(id: CueId): CueVoice {
   return VOICES[id];
@@ -194,7 +200,7 @@ function hitCue(strength: ImpactStrength): CueId {
 }
 
 /** 一則戰鬥事件要播放的音色（可多個）。回合流程音也在這裡。 */
-export function cuesForCombatEvent(event: CombatEvent): readonly CueId[] {
+export function cuesForCombatEvent(event: CombatEvent<FighterSlot>): readonly CueId[] {
   switch (event.type) {
     case 'hit': {
       const cues: CueId[] = [hitCue(event.feedback.strength)];

@@ -1755,7 +1755,7 @@ const lumberjack: FighterSpec = {
       '厚實防滑牛皮伐木手套與綁帶重型伐木靴',
     ],
     palette: { primary: '#C62828', secondary: '#EFE7D8', accent: '#E8A317' },
-    alternatePalette: { primary: '#26532B', secondary: '#F2E8D5', accent: '#FF6D00' },
+    alternatePalette: { primary: '#72D88B', secondary: '#203C50', accent: '#FF6D00' },
     props: [
       {
         id: 'double_axe',

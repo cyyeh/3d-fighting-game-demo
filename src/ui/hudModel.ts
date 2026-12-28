@@ -4,14 +4,24 @@
  */
 
 import { ROSTER } from '../data/roster';
-import type { Announcement, HudModel } from '../game/contracts';
+import type {
+  Announcement,
+  BattleCameraStatus,
+  BattleRoomInfo,
+  HudLayout,
+  HudModel,
+  SpectatorCameraMode,
+} from '../game/contracts';
 import type {
   ComboState,
   DeepReadonly,
+  EliminationReason,
   FighterId,
+  FighterSlot,
   FighterState,
-  PlayerSlot,
+  RoomSeatIndex,
   StatusEffectKind,
+  TeamId,
 } from '../types/combat';
 import {
   formatCooldownSeconds,
@@ -20,6 +30,27 @@ import {
   type RoundTimerDisplay,
   type StatusBadgeTone,
 } from './format';
+
+/** 2–8 人同職業辨識色（對齊 src/types/assets.ts FIGHTER_SLOT_COLORS，純資料避免執行期匯入）。 */
+export const UI_FIGHTER_SLOT_COLORS = [
+  '#e8473b',
+  '#3b82e8',
+  '#f2b705',
+  '#2fb36b',
+  '#a45ee5',
+  '#f07c2a',
+  '#2ec4c9',
+  '#e85aa8',
+] as const;
+
+/** 分隊辨識色（A 紅、B 藍；對齊 src/types/assets.ts TEAM_COLORS）。 */
+export const UI_TEAM_COLORS = ['#e8473b', '#3b82e8'] as const;
+
+/** 依欄位與隊伍取得 HUD 標記色。 */
+export function hudMarkerColor(slot: number, teamId?: TeamId | null): string {
+  if (teamId === 0 || teamId === 1) return UI_TEAM_COLORS[teamId];
+  return UI_FIGHTER_SLOT_COLORS[((slot % 8) + 8) % 8] ?? UI_FIGHTER_SLOT_COLORS[0];
+}
 
 /** 延遲扣血條停頓秒數與追趕速率（每秒佔總血條比例）。 */
 export const DAMAGE_TRAIL_HOLD_SECONDS = 0.35;
@@ -52,8 +83,8 @@ export interface ActiveAnnouncement {
 }
 
 export interface HudTrackerState {
-  trails: [DamageTrailState, DamageTrailState];
-  combos: [ComboDisplayState, ComboDisplayState];
+  trails: DamageTrailState[];
+  combos: ComboDisplayState[];
   announcement: ActiveAnnouncement | null;
   lastRound: number;
   /** 回合開始時即鎖定是否為決勝回合，避免第 3 回合 KO 後勝場數變動導致標題跳回 ROUND 3。 */
@@ -70,7 +101,7 @@ export interface HudStatusPill {
 }
 
 export interface HudFighterSnapshot {
-  readonly slot: PlayerSlot;
+  readonly slot: FighterSlot;
   readonly fighterId: FighterId;
   readonly name: string;
   readonly title: string;
@@ -95,6 +126,11 @@ export interface HudFighterSnapshot {
   readonly invulnerable: boolean;
   readonly statuses: readonly HudStatusPill[];
   readonly combo: ComboDisplayState;
+  readonly teamId: TeamId | null;
+  readonly targetSlot: FighterSlot | null;
+  readonly eliminated: boolean;
+  readonly eliminationReason: EliminationReason | null;
+  readonly placement: number | null;
 }
 
 export interface HudAnnouncementSnapshot {
@@ -110,9 +146,10 @@ export interface HudSnapshot {
   readonly round: number;
   readonly roundsToWin: number;
   readonly isFinalRound: boolean;
-  readonly roundWins: readonly [number, number];
+  readonly roundWins: readonly [number, number, ...number[]];
+  readonly teamRoundWins: readonly [number, number] | null;
   readonly timer: RoundTimerDisplay;
-  readonly fighters: readonly [HudFighterSnapshot, HudFighterSnapshot];
+  readonly fighters: readonly [HudFighterSnapshot, HudFighterSnapshot, ...HudFighterSnapshot[]];
   readonly announcement: HudAnnouncementSnapshot | null;
   readonly slowMotion: boolean;
 }
@@ -212,16 +249,19 @@ export function stepComboDisplay(
   };
 }
 
-export function createHudTracker(): HudTrackerState {
+function emptyTrail(): DamageTrailState {
+  return { ratio: 1, holdSeconds: 0 };
+}
+
+function emptyCombo(): ComboDisplayState {
+  return { hits: 0, damage: 0, visible: false, opacity: 0, holdSeconds: 0 };
+}
+
+export function createHudTracker(fighterCount = 2): HudTrackerState {
+  const count = Math.max(2, Math.trunc(fighterCount));
   return {
-    trails: [
-      { ratio: 1, holdSeconds: 0 },
-      { ratio: 1, holdSeconds: 0 },
-    ],
-    combos: [
-      { hits: 0, damage: 0, visible: false, opacity: 0, holdSeconds: 0 },
-      { hits: 0, damage: 0, visible: false, opacity: 0, holdSeconds: 0 },
-    ],
+    trails: Array.from({ length: count }, emptyTrail),
+    combos: Array.from({ length: count }, emptyCombo),
     announcement: null,
     lastRound: 0,
     isFinalRound: false,
@@ -232,28 +272,36 @@ export function resetHudTrackerForRound(
   tracker: HudTrackerState,
   round: number,
   isFinalRound = false,
+  fighterCount = Math.max(2, tracker.trails.length),
 ): void {
-  tracker.trails = [
-    { ratio: 1, holdSeconds: 0 },
-    { ratio: 1, holdSeconds: 0 },
-  ];
-  tracker.combos = [
-    { hits: 0, damage: 0, visible: false, opacity: 0, holdSeconds: 0 },
-    { hits: 0, damage: 0, visible: false, opacity: 0, holdSeconds: 0 },
-  ];
+  const count = Math.max(2, Math.trunc(fighterCount));
+  tracker.trails = Array.from({ length: count }, emptyTrail);
+  tracker.combos = Array.from({ length: count }, emptyCombo);
   tracker.lastRound = round;
   tracker.isFinalRound = isFinalRound;
 }
 
-/** 格式化戰鬥宣告文案與演出時長。 */
+function teamDisplayLabel(team: TeamId): string {
+  return team === 0 ? 'A 隊' : 'B 隊';
+}
+
+/** 格式化戰鬥宣告文案與演出時長（支援 2–8 人、分隊勝隊與中途淘汰）。 */
 export function createActiveAnnouncement(
   announcement: Announcement,
-  fighters: readonly [FighterId, FighterId],
-  controllers?: readonly ['human' | 'ai', 'human' | 'ai'],
+  fighters: readonly [FighterId, FighterId, ...FighterId[]],
+  controllers?: readonly ('human' | 'ai')[],
+  slotSeats?: readonly RoomSeatIndex[],
 ): ActiveAnnouncement {
-  const winnerLabel = (slot: PlayerSlot): string => {
-    const tag = slot === 0 ? 'P1' : controllers?.[1] === 'ai' ? 'CPU' : 'P2';
-    return `${tag}・${ROSTER[fighters[slot]].name}`;
+  const fighterLabel = (slot: FighterSlot): string => {
+    const fighterId = fighters[slot];
+    const name = fighterId ? ROSTER[fighterId].name : `P${slot + 1}`;
+    if (fighters.length <= 2) {
+      const tag = slot === 0 ? 'P1' : controllers?.[1] === 'ai' ? 'CPU' : 'P2';
+      return `${tag}・${name}`;
+    }
+    const seat = slotSeats?.[slot];
+    const tag = seat !== undefined ? `席 ${seat}` : `P${slot + 1}`;
+    return `${tag}・${name}`;
   };
 
   switch (announcement.kind) {
@@ -275,18 +323,42 @@ export function createActiveAnnouncement(
         durationSeconds: 0.95,
         elapsedSeconds: 0,
       };
-    case 'ko':
+    case 'eliminated': {
+      const victim = fighterLabel(announcement.slot);
+      const isDc = announcement.reason === 'disconnect';
+      const byLabel = announcement.by !== null ? fighterLabel(announcement.by) : null;
+      return {
+        kind: 'eliminated',
+        headline: isDc ? '斷線淘汰' : 'ELIMINATED',
+        subtext: isDc
+          ? `${victim} 已斷線離場・第 ${announcement.placement} 名`
+          : byLabel
+            ? `${victim} 遭 ${byLabel} 擊倒・第 ${announcement.placement} 名`
+            : `${victim} 淘汰離場・第 ${announcement.placement} 名`,
+        tone: 'ko',
+        durationSeconds: 1.55,
+        elapsedSeconds: 0,
+      };
+    }
+    case 'ko': {
+      const teamWin = announcement.winnerTeam;
       return {
         kind: 'ko',
-        headline: announcement.winner === null ? 'DOUBLE K.O.!' : 'K.O.!',
+        headline:
+          announcement.winner === null && (teamWin === null || teamWin === undefined)
+            ? 'DOUBLE K.O.!'
+            : 'K.O.!',
         subtext:
-          announcement.winner === null
-            ? '雙方同時倒下'
-            : `${winnerLabel(announcement.winner)} 終結對手`,
+          teamWin === 0 || teamWin === 1
+            ? `${teamDisplayLabel(teamWin)} 殲滅敵隊`
+            : announcement.winner === null
+              ? '雙方同時倒下'
+              : `${fighterLabel(announcement.winner)} 終結對手`,
         tone: 'ko',
         durationSeconds: 2.1,
         elapsedSeconds: 0,
       };
+    }
     case 'time_up':
       return {
         kind: 'time_up',
@@ -296,25 +368,38 @@ export function createActiveAnnouncement(
         durationSeconds: 1.6,
         elapsedSeconds: 0,
       };
-    case 'round_winner':
+    case 'round_winner': {
+      const teamWin = announcement.winnerTeam;
       return {
         kind: 'round_winner',
-        headline: announcement.winner === null ? 'DRAW' : `${winnerLabel(announcement.winner)} 獲勝`,
+        headline:
+          teamWin === 0 || teamWin === 1
+            ? `${teamDisplayLabel(teamWin)} 獲勝`
+            : announcement.winner === null
+              ? 'DRAW'
+              : `${fighterLabel(announcement.winner)} 獲勝`,
         subtext: `第 ${announcement.round} 回合結束`,
         tone: 'win',
         durationSeconds: 1.5,
         elapsedSeconds: 0,
       };
-    case 'match_winner':
+    }
+    case 'match_winner': {
+      const teamWin = announcement.winnerTeam;
       return {
         kind: 'match_winner',
         headline:
-          announcement.winner === null ? 'MATCH DRAW' : `${winnerLabel(announcement.winner)} 稱霸競技場`,
+          teamWin === 0 || teamWin === 1
+            ? `${teamDisplayLabel(teamWin)} 稱霸競技場`
+            : announcement.winner === null
+              ? 'MATCH DRAW'
+              : `${fighterLabel(announcement.winner)} 稱霸競技場`,
         subtext: '對戰結束・進入結算',
         tone: 'win',
         durationSeconds: 2.4,
         elapsedSeconds: 0,
       };
+    }
   }
 }
 
@@ -346,7 +431,7 @@ export function stepAnnouncement(
 }
 
 function buildFighterSnapshot(
-  fighter: DeepReadonly<FighterState>,
+  fighter: DeepReadonly<FighterState<FighterSlot>>,
   trail: DamageTrailState,
   combo: ComboDisplayState,
 ): HudFighterSnapshot {
@@ -367,6 +452,9 @@ function buildFighterSnapshot(
       remainingText: formatCooldownSeconds(effect.remainingFrames),
     };
   });
+
+  const elimination = fighter.elimination ?? null;
+  const eliminated = fighter.eliminated === true || elimination !== null;
 
   return {
     slot: fighter.slot,
@@ -397,59 +485,248 @@ function buildFighterSnapshot(
     invulnerable: fighter.invulnerableFrames > 0,
     statuses,
     combo,
+    teamId: fighter.teamId ?? null,
+    targetSlot: fighter.targetSlot ?? null,
+    eliminated,
+    eliminationReason: elimination?.reason ?? null,
+    placement: elimination?.placement ?? null,
   };
 }
 
 /**
- * 推進整個 HUD 追蹤狀態並輸出當幀快照。
- * prevHpRatios 由外部（或追蹤器前幀）維護；此處以額外欄位支援無狀態傳遞或內建追蹤。
+ * 推進整個 HUD 追蹤狀態並輸出當幀快照（完整支援 2–8 人）。
+ * prevHpRatios 由外部（或追蹤器前幀）維護，會自動補齊至參戰人數長度。
  */
 export function stepHudTracker(
   tracker: HudTrackerState,
   hud: HudModel,
-  prevHpRatios: [number, number],
+  prevHpRatios: number[],
 ): HudSnapshot {
   const { state, dt, paused } = hud;
   const effectiveDt = paused ? 0 : Math.max(0, Number.isFinite(dt) ? dt : 0);
-
+  const count = state.fighters.length;
   const roundsToWin = state.config.rules.roundsToWin;
+
+  while (tracker.trails.length < count) tracker.trails.push(emptyTrail());
+  while (tracker.combos.length < count) tracker.combos.push(emptyCombo());
+  while (prevHpRatios.length < count) prevHpRatios.push(1);
+
   if (state.round !== tracker.lastRound) {
-    const finalAtRoundStart =
-      state.roundWins[0] === roundsToWin - 1 && state.roundWins[1] === roundsToWin - 1;
-    resetHudTrackerForRound(tracker, state.round, finalAtRoundStart);
-    prevHpRatios[0] = safeRatio(state.fighters[0].hp, state.fighters[0].maxHp);
-    prevHpRatios[1] = safeRatio(state.fighters[1].hp, state.fighters[1].maxHp);
-    tracker.trails[0].ratio = prevHpRatios[0];
-    tracker.trails[1].ratio = prevHpRatios[1];
+    const scoreBoard = state.teamRoundWins ?? state.roundWins;
+    const atMatchPoint = scoreBoard.filter((wins) => wins === roundsToWin - 1).length;
+    const finalAtRoundStart = roundsToWin > 1 && atMatchPoint >= 2;
+    resetHudTrackerForRound(tracker, state.round, finalAtRoundStart, count);
+    for (let i = 0; i < count; i += 1) {
+      const f = state.fighters[i]!;
+      const ratio = safeRatio(f.hp, f.maxHp);
+      prevHpRatios[i] = ratio;
+      tracker.trails[i]!.ratio = ratio;
+    }
   }
 
-  const f0 = state.fighters[0];
-  const f1 = state.fighters[1];
-  const hp0 = safeRatio(f0.hp, f0.maxHp);
-  const hp1 = safeRatio(f1.hp, f1.maxHp);
+  const fighterSnaps: HudFighterSnapshot[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const f = state.fighters[i]!;
+    const hpRatio = safeRatio(f.hp, f.maxHp);
+    const nextTrail = updateDamageTrailForFighter(
+      hpRatio,
+      tracker.trails[i]!,
+      prevHpRatios[i] ?? hpRatio,
+      effectiveDt,
+    );
+    tracker.trails[i] = nextTrail;
+    prevHpRatios[i] = hpRatio;
 
-  tracker.trails[0] = updateDamageTrailForFighter(hp0, tracker.trails[0], prevHpRatios[0], effectiveDt);
-  tracker.trails[1] = updateDamageTrailForFighter(hp1, tracker.trails[1], prevHpRatios[1], effectiveDt);
-  prevHpRatios[0] = hp0;
-  prevHpRatios[1] = hp1;
+    const nextCombo = stepComboDisplay(f.combo, tracker.combos[i]!, effectiveDt);
+    tracker.combos[i] = nextCombo;
 
-  tracker.combos[0] = stepComboDisplay(f0.combo, tracker.combos[0], effectiveDt);
-  tracker.combos[1] = stepComboDisplay(f1.combo, tracker.combos[1], effectiveDt);
+    fighterSnaps.push(buildFighterSnapshot(f, nextTrail, nextCombo));
+  }
 
   const ann = stepAnnouncement(tracker.announcement, effectiveDt);
   tracker.announcement = ann.next;
+
+  const roundWinsTuple: [number, number, ...number[]] = [
+    state.roundWins[0],
+    state.roundWins[1],
+    ...state.roundWins.slice(2),
+  ];
+  const fightersTuple: [HudFighterSnapshot, HudFighterSnapshot, ...HudFighterSnapshot[]] = [
+    fighterSnaps[0]!,
+    fighterSnaps[1]!,
+    ...fighterSnaps.slice(2),
+  ];
 
   return {
     round: state.round,
     roundsToWin,
     isFinalRound: tracker.isFinalRound,
-    roundWins: [state.roundWins[0], state.roundWins[1]],
+    roundWins: roundWinsTuple,
+    teamRoundWins: state.teamRoundWins ? [state.teamRoundWins[0], state.teamRoundWins[1]] : null,
     timer: formatRoundTimer(state.roundTimerFrames),
-    fighters: [
-      buildFighterSnapshot(f0, tracker.trails[0], tracker.combos[0]),
-      buildFighterSnapshot(f1, tracker.trails[1], tracker.combos[1]),
-    ],
+    fighters: fightersTuple,
     announcement: ann.snapshot,
     slowMotion: state.timeScale < 0.85,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 2–8 人版型推導、迷你血條列與觀戰視角列純邏輯
+// ---------------------------------------------------------------------------
+
+/** 依參戰人數、房間本機欄位與鏡頭狀態推導 HUD 版型（duel / crowd / spectator）。 */
+export function resolveHudLayout(
+  fighterCount: number,
+  room?: BattleRoomInfo | null,
+  camera?: Readonly<BattleCameraStatus> | null,
+): HudLayout {
+  if (room?.localSlot === null) return 'spectator';
+  if (camera && (camera.role === 'spectator' || camera.localEliminated)) return 'spectator';
+  return fighterCount <= 2 ? 'duel' : 'crowd';
+}
+
+export type MiniBarHealthState = 'alive' | 'ko' | 'disconnect';
+
+export interface HudMiniBarSnapshot {
+  readonly slot: FighterSlot;
+  readonly seat: RoomSeatIndex | null;
+  readonly fighterId: FighterId;
+  readonly name: string;
+  readonly tag: string;
+  readonly hp: number;
+  readonly maxHp: number;
+  readonly hpPct: number;
+  readonly meterFull: boolean;
+  readonly state: MiniBarHealthState;
+  readonly team: '' | 'a' | 'b';
+  readonly color: string;
+  readonly isLocal: boolean;
+  readonly isTarget: boolean;
+  readonly isFollowed: boolean;
+  readonly clickableTarget: boolean;
+}
+
+export function buildMiniBarSnapshots(
+  snap: HudSnapshot,
+  opts: {
+    readonly localSlot: FighterSlot | null;
+    readonly targetSlot: FighterSlot | null;
+    readonly followSlot: FighterSlot | null;
+    readonly slotSeats?: readonly RoomSeatIndex[];
+    readonly teams?: readonly TeamId[] | null;
+  },
+): readonly HudMiniBarSnapshot[] {
+  const localTeam: TeamId | null =
+    opts.localSlot !== null
+      ? (opts.teams?.[opts.localSlot] ?? snap.fighters[opts.localSlot]?.teamId ?? null)
+      : null;
+
+  return snap.fighters.map((fighter) => {
+    const slot = fighter.slot;
+    const seat = opts.slotSeats?.[slot] ?? null;
+    const teamId = opts.teams?.[slot] ?? fighter.teamId;
+    const team: '' | 'a' | 'b' = teamId === 0 ? 'a' : teamId === 1 ? 'b' : '';
+    const state: MiniBarHealthState = fighter.eliminated
+      ? fighter.eliminationReason === 'disconnect'
+        ? 'disconnect'
+        : 'ko'
+      : 'alive';
+    const isLocal = opts.localSlot === slot;
+    const isTarget = opts.localSlot !== null && opts.targetSlot === slot && state === 'alive';
+    const isFollowed = opts.followSlot === slot;
+    const isTeammate = localTeam !== null && teamId === localTeam;
+    const clickableTarget = opts.localSlot !== null && !isLocal && state === 'alive' && !isTeammate;
+    const seatPrefix = seat !== null ? `席 ${seat}` : `P${slot + 1}`;
+    const tag = isLocal ? `你 · ${seatPrefix}` : seatPrefix;
+
+    return {
+      slot,
+      seat,
+      fighterId: fighter.fighterId,
+      name: fighter.name,
+      tag,
+      hp: fighter.hp,
+      maxHp: fighter.maxHp,
+      hpPct: state === 'alive' ? fighter.hpPct : 0,
+      meterFull: state === 'alive' && fighter.meterFull,
+      state,
+      team,
+      color: hudMarkerColor(slot, teamId),
+      isLocal,
+      isTarget,
+      isFollowed,
+      clickableTarget,
+    };
+  });
+}
+
+/** 尋找下一位可鎖定的存活敵方欄位（桌面點「切換目標」時使用）。 */
+export function findNextTargetSlot(
+  fighters: readonly HudFighterSnapshot[],
+  localSlot: FighterSlot,
+  currentTargetSlot: FighterSlot | null,
+  teams?: readonly TeamId[] | null,
+): FighterSlot | null {
+  const localTeam = teams?.[localSlot] ?? fighters[localSlot]?.teamId ?? null;
+  const candidates = fighters
+    .filter((f) => {
+      if (f.slot === localSlot || f.eliminated) return false;
+      const fTeam = teams?.[f.slot] ?? f.teamId;
+      if (localTeam !== null && fTeam === localTeam) return false;
+      return true;
+    })
+    .map((f) => f.slot);
+
+  if (candidates.length === 0) return null;
+  if (currentTargetSlot === null) return candidates[0] ?? null;
+  const idx = candidates.indexOf(currentTargetSlot);
+  if (idx < 0) return candidates[0] ?? null;
+  return candidates[(idx + 1) % candidates.length] ?? null;
+}
+
+export interface SpectatorBarView {
+  readonly mode: '' | SpectatorCameraMode;
+  readonly followSlot: FighterSlot | null;
+  readonly followAttr: string;
+  readonly summaryText: string;
+  readonly aliveCount: number;
+  readonly totalCount: number;
+  readonly localEliminated: boolean;
+}
+
+export function resolveSpectatorBarState(
+  camera: Readonly<BattleCameraStatus> | null | undefined,
+  fighters: readonly HudFighterSnapshot[],
+  slotSeats?: readonly RoomSeatIndex[],
+): SpectatorBarView {
+  const aliveCount = fighters.filter((f) => !f.eliminated).length;
+  const totalCount = fighters.length;
+  const mode: '' | SpectatorCameraMode = camera?.spectatorMode ?? 'auto';
+  const followSlot = camera?.followSlot ?? null;
+  const localEliminated = camera?.localEliminated === true;
+
+  let modeLabel: string;
+  if (mode === 'overview') {
+    modeLabel = '全場鳥瞰';
+  } else {
+    const followed = followSlot !== null ? fighters[followSlot] : undefined;
+    const prefix = mode === 'auto' ? '自動焦點' : '角色跟隨';
+    if (followed) {
+      const seat = slotSeats?.[followed.slot];
+      const who = seat !== undefined ? `席 ${seat} ${followed.name}` : `P${followed.slot + 1} ${followed.name}`;
+      modeLabel = `${prefix}：${who}`;
+    } else {
+      modeLabel = `${prefix}：全場`;
+    }
+  }
+
+  return {
+    mode,
+    followSlot,
+    followAttr: followSlot !== null ? String(followSlot) : '',
+    summaryText: `${localEliminated ? '已淘汰觀戰' : '觀戰中'} · ${modeLabel}（存活 ${aliveCount}/${totalCount}）`,
+    aliveCount,
+    totalCount,
+    localEliminated,
   };
 }

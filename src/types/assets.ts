@@ -6,7 +6,7 @@
  */
 
 import type { LoadingManager, Object3D, Vector3 } from 'three';
-import type { ActionState, AttackActionState, FighterId } from './combat';
+import type { ActionState, AttackActionState, FighterId, TeamId } from './combat';
 
 // ---------------------------------------------------------------------------
 // 統一比例尺與渲染慣例（角色與場地共用）
@@ -130,6 +130,10 @@ export interface RigVisualFlags {
   invulnerable: boolean;
   /** 滿氣光暈。 */
   meterFull: boolean;
+  /** 2–8 人（選用）：腳下／頭頂辨識標記色（FIGHTER_SLOT_COLORS 或 TEAM_COLORS）；null／省略 = 不顯示。 */
+  slotMarkerColor?: string | null;
+  /** 2–8 人（選用）：次要細節減量（眉睫、非使用中收納裝飾）；見 CrowdPerformanceProfile。 */
+  reducedDetail?: boolean;
 }
 
 export const CHARACTER_VARIANTS = ['primary', 'alternate'] as const;
@@ -250,6 +254,128 @@ export const CHARACTER_PERF_BUDGET: Readonly<CharacterPerformanceBudget> = {
   maxSkinInfluencesPerVertex: 4,
   maxFileBytes: 12 * 1024 * 1024,
 };
+
+// ---------------------------------------------------------------------------
+// 2–8 人自動降載檔位（docs/lan-8p-spec.md §5；實作於 characters／render／vfx／audio）
+// ---------------------------------------------------------------------------
+
+/** duel = 2 人（現行畫質完全不變）、squad = 3–4 人、crowd = 5–8 人。 */
+export const CROWD_TIERS = ['duel', 'squad', 'crowd'] as const;
+export type CrowdTier = (typeof CROWD_TIERS)[number];
+
+export function crowdTierFor(fighterCount: number): CrowdTier {
+  if (fighterCount <= 2) return 'duel';
+  return fighterCount <= 4 ? 'squad' : 'crowd';
+}
+
+export interface CrowdPerformanceProfile {
+  readonly tier: CrowdTier;
+  /** 角色即時 castShadow（3+ 人關閉）。 */
+  readonly characterCastShadow: boolean;
+  /** 單一 InstancedMesh 腳底假陰影（1 draw call、最多 8 實例）。 */
+  readonly blobShadows: boolean;
+  /** 非焦點角色骨架／動畫更新頻率；焦點（本機、鎖定目標、觀戰跟隨）恆 60 Hz，位置與面向每幀插值。 */
+  readonly nonFocusSkeletonHz: 60 | 30;
+  /** 次要網格減量（RigVisualFlags.reducedDetail）。 */
+  readonly reduceSecondaryMeshes: boolean;
+  /** 單次粒子噴發倍率（乘在現行配方上）。 */
+  readonly vfxEmissionScale: number;
+  /**
+   * VFX 總池限流：各家族物件池 caps 維持現行上限、不隨人數成長，滿池時回收最舊實例。
+   * 角色狀態光環改為依欄位動態配置（2–8 角色），同樣受此上限約束。
+   */
+  readonly vfxPoolFixed: true;
+  /** 場地遮擋射線條數上限（僅焦點角色）。 */
+  readonly maxOcclusionRays: number;
+  /** 同時發聲上限。 */
+  readonly maxConcurrentVoices: number;
+  /** 同一音效 cue 最短重播間隔（毫秒）；0 = 不節流。 */
+  readonly sameCueMinIntervalMs: number;
+}
+
+export const CROWD_PERF_PROFILES: Readonly<Record<CrowdTier, CrowdPerformanceProfile>> = {
+  duel: {
+    tier: 'duel',
+    characterCastShadow: true,
+    blobShadows: false,
+    nonFocusSkeletonHz: 60,
+    reduceSecondaryMeshes: false,
+    vfxEmissionScale: 1,
+    vfxPoolFixed: true,
+    maxOcclusionRays: 2,
+    maxConcurrentVoices: 8,
+    sameCueMinIntervalMs: 0,
+  },
+  squad: {
+    tier: 'squad',
+    characterCastShadow: false,
+    blobShadows: true,
+    nonFocusSkeletonHz: 30,
+    reduceSecondaryMeshes: false,
+    vfxEmissionScale: 0.7,
+    vfxPoolFixed: true,
+    maxOcclusionRays: 3,
+    maxConcurrentVoices: 8,
+    sameCueMinIntervalMs: 50,
+  },
+  crowd: {
+    tier: 'crowd',
+    characterCastShadow: false,
+    blobShadows: true,
+    nonFocusSkeletonHz: 30,
+    reduceSecondaryMeshes: true,
+    vfxEmissionScale: 0.45,
+    vfxPoolFixed: true,
+    maxOcclusionRays: 3,
+    maxConcurrentVoices: 8,
+    sameCueMinIntervalMs: 80,
+  },
+};
+
+/**
+ * 依人數與裝置取檔位：行動裝置（或 low 畫質）在 3+ 人時一律減量次要網格、噴發倍率再 ×0.7。
+ * 2 人恆回傳 duel（既有畫面與效能基準完全不變）。
+ */
+export function crowdPerformanceProfile(
+  fighterCount: number,
+  device: { readonly mobile: boolean; readonly quality: QualityTier },
+): CrowdPerformanceProfile {
+  const base = CROWD_PERF_PROFILES[crowdTierFor(fighterCount)];
+  if (base.tier === 'duel' || (!device.mobile && device.quality !== 'low')) return base;
+  return { ...base, reduceSecondaryMeshes: true, vfxEmissionScale: base.vfxEmissionScale * 0.7 };
+}
+
+/** 2–8 人同職業辨識色（依 FighterSlot 索引；HUD 迷你血條、腳下標記、觀戰列共用）。 */
+export const FIGHTER_SLOT_COLORS = [
+  '#e8473b',
+  '#3b82e8',
+  '#f2b705',
+  '#2fb36b',
+  '#a45ee5',
+  '#f07c2a',
+  '#2ec4c9',
+  '#e85aa8',
+] as const;
+
+/** 分隊色（依 TeamId 索引）：A 紅、B 藍。分隊格式中標記一律改用隊色。 */
+export const TEAM_COLORS = ['#e8473b', '#3b82e8'] as const satisfies readonly [string, string];
+
+/** 標記色：分隊用隊色，否則用欄位色。 */
+export function fighterMarkerColor(slot: number, teamId?: TeamId | null): string {
+  if (teamId === 0 || teamId === 1) return TEAM_COLORS[teamId];
+  return FIGHTER_SLOT_COLORS[((slot % 8) + 8) % 8] ?? FIGHTER_SLOT_COLORS[0];
+}
+
+/**
+ * 材質變體：同職業第 k 次出現（依 slot 序，0 起算）→ k 為偶數 primary、奇數 alternate。
+ * 2 人時等同既有規則（鏡像戰 P2 用 alternate）；3 位以上同職業再以標記色區分。
+ */
+export function characterVariantForSlot(fighters: readonly FighterId[], slot: number): CharacterVariant {
+  const id = fighters[slot];
+  let k = 0;
+  for (let i = 0; i < slot; i += 1) if (fighters[i] === id) k += 1;
+  return k % 2 === 0 ? 'primary' : 'alternate';
+}
 
 // ---------------------------------------------------------------------------
 // 角色外觀靜態規格（資料見 src/data/roster.ts）

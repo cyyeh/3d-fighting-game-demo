@@ -6,7 +6,8 @@
  */
 
 import type { Color, Fog, FogExp2, Group, LoadingManager, Texture, WebGLRenderer } from 'three';
-import type { CombatEvent, FighterId, StageId, Vec3 } from './combat';
+import { MAX_BATTLE_FIGHTERS, MIN_BATTLE_FIGHTERS, yawFromDirection } from './combat';
+import type { CombatEvent, FighterId, FighterSlot, StageId, TeamId, Vec3 } from './combat';
 import type { QualityTier } from './assets';
 
 // ---------------------------------------------------------------------------
@@ -34,6 +35,81 @@ export const ARENA_GEOMETRY = {
   /** 出生時面向：P1 面向 +X（yaw = π/2）、P2 面向 -X（yaw = -π/2），即互相面對。 */
   spawnFacingYaw: [Math.PI / 2, -Math.PI / 2],
 } as const;
+
+// ---------------------------------------------------------------------------
+// 2–8 人環形出生點（docs/lan-8p-spec.md §3.1）
+// ---------------------------------------------------------------------------
+
+/** 單一參戰者的出生姿態。 */
+export interface SpawnPose {
+  readonly position: Readonly<Vec3>;
+  readonly facingYaw: number;
+}
+
+/** 環形出生半徑上限（公尺）：遠離 12m 邊界，8 人相鄰間距約 4.6m。 */
+export const RING_SPAWN_MAX_RADIUS = 6;
+
+/** 出生環半徑：2 人 3.5m（= 既有 2P 出生點）、3 人 5.0m、4 人 5.5m、5–8 人 6.0m。 */
+export function ringSpawnRadius(count: number): number {
+  if (count <= MIN_BATTLE_FIGHTERS) return Math.abs(ARENA_GEOMETRY.spawnPoints[0].x);
+  return Math.min(RING_SPAWN_MAX_RADIUS, 3.5 + 0.5 * count);
+}
+
+function snapMicro(v: number): number {
+  const r = Math.round(v * 1e6) / 1e6;
+  return r === 0 ? 0 : r;
+}
+
+/**
+ * 依 FighterSlot 索引的出生姿態（純函式、決定性；座標四捨五入到 1e-6 m，全員面向場地中心）。
+ * - 2 人且無分隊：逐值等於 ARENA_GEOMETRY.spawnPoints / spawnFacingYaw（既有 2P 完全不變）。
+ * - ffa 3–8 人：環上第 k 位角度 θ = π − k·2π/n（x = R·cosθ、z = R·sinθ），slot 0 位於 −X。
+ * - 分隊：A 隊（teamId 0）依 slot 序佔環位 0..N−1、B 隊佔 N..2N−1，整體旋轉使 A 隊弧心在 −X、B 隊弧心在 +X。
+ * count 不在 2..8、或 teams 長度不符時丟 RangeError（程式錯誤）。
+ */
+export function arenaSpawnLayout(count: number, teams?: readonly TeamId[] | null): SpawnPose[] {
+  if (!Number.isInteger(count) || count < MIN_BATTLE_FIGHTERS || count > MAX_BATTLE_FIGHTERS) {
+    throw new RangeError(`arenaSpawnLayout: count must be an integer in [2, 8], got ${count}`);
+  }
+  if (teams != null && teams.length !== count) {
+    throw new RangeError(`arenaSpawnLayout: teams.length ${teams.length} !== count ${count}`);
+  }
+  if (count === 2 && teams == null) {
+    return [0, 1].map((i) => {
+      const p = ARENA_GEOMETRY.spawnPoints[i as 0 | 1];
+      return { position: { x: p.x, y: p.y, z: p.z }, facingYaw: ARENA_GEOMETRY.spawnFacingYaw[i as 0 | 1] };
+    });
+  }
+  const radius = ringSpawnRadius(count);
+  const step = (2 * Math.PI) / count;
+  const ringIndex: number[] = [];
+  let offset = 0;
+  if (teams == null) {
+    for (let i = 0; i < count; i += 1) ringIndex.push(i);
+  } else {
+    const teamA: number[] = [];
+    const teamB: number[] = [];
+    teams.forEach((t, slot) => (t === 0 ? teamA : teamB).push(slot));
+    const order = [...teamA, ...teamB];
+    for (let i = 0; i < count; i += 1) ringIndex[order[i]!] = i;
+    offset = ((teamA.length - 1) / 2) * step;
+  }
+  const poses: SpawnPose[] = [];
+  for (let slot = 0; slot < count; slot += 1) {
+    const theta = Math.PI + offset - ringIndex[slot]! * step;
+    const x = snapMicro(radius * Math.cos(theta));
+    const z = snapMicro(radius * Math.sin(theta));
+    poses.push({ position: { x, y: 0, z }, facingYaw: yawFromDirection(-x, -z) });
+  }
+  return poses;
+}
+
+/** 便於型別收斂：取出生姿態（slot 超出 count 時丟 RangeError）。 */
+export function spawnPoseFor(slot: FighterSlot, count: number, teams?: readonly TeamId[] | null): SpawnPose {
+  const pose = arenaSpawnLayout(count, teams)[slot];
+  if (!pose) throw new RangeError(`spawnPoseFor: slot ${slot} >= count ${count}`);
+  return pose;
+}
 
 /**
  * 單一動態鎖定鏡頭的開放視角淨空（整合層的鏡頭必須留在此範圍內，場地必須保持此範圍通透）：
@@ -147,8 +223,11 @@ export interface StageSceneInstance {
   readonly exposure: number;
   /** 每個渲染幀呼叫，推進環境動態細節（火焰、蒸氣、警示燈、吊鉤擺盪…）。dt 為秒。 */
   update(dt: number): void;
-  /** 可選：場地對戰鬥事件做出環境反應（例：重擊震落灰塵、KO 時警示燈閃爍）。 */
-  onCombatEvent?(event: CombatEvent): void;
+  /**
+   * 可選：場地對戰鬥事件做出環境反應（例：重擊震落灰塵、KO 時警示燈閃爍）。
+   * 參數放寬為 2–8 人事件（2P 事件可直接傳入；既有以 `CombatEvent` 宣告的實作仍相容）。
+   */
+  onCombatEvent?(event: CombatEvent<FighterSlot>): void;
   /** 釋放所有幾何、材質、貼圖、envMap 與粒子。 */
   dispose(): void;
 }

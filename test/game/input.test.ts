@@ -3,12 +3,14 @@ import { DEFAULT_KEYBOARD_LAYOUTS, INPUT_BUTTONS, neutralInput, type PlayerInput
 import {
   combineProviders,
   createPadPauseWatcher,
+  createTargetSelection,
   defaultInputConfig,
   describeInputStatus,
   listConnectedGamepads,
   localSlotOf,
   mergeInputStates,
   planInputs,
+  planRoomInput,
   planSources,
   REMOTE_PLAYER_LABEL,
 } from '../../src/game/input';
@@ -411,5 +413,35 @@ describe('區網加入方（localSlot = 1）：觸控、鍵盤與手把驅動 P2
     touch.buttonDown(5, 'heavy');
     expect(local.poll(5).buttons.heavy).toEqual({ held: true, pressed: true, released: false });
     local.dispose();
+  });
+});
+
+describe('多人房間輸入', () => {
+  it('觀戰沒有輸入來源，非雙人欄位沿用單人鍵盤、手把與觸控', () => {
+    expect(planSources(planRoomInput(null, true))).toEqual([]);
+    expect(planSources(planRoomInput(7, true))).toEqual([
+      { kind: 'keyboard', layoutId: 'solo' },
+      { kind: 'gamepad', gamepadIndex: 0 },
+      { kind: 'gamepad', gamepadIndex: 1 },
+      { kind: 'touch' },
+    ]);
+  });
+
+  it('保留各來源的切換邊緣，直接指定優先，HUD 選擇只在下一次 poll 生效', () => {
+    const keyboard: PlayerInputState = { ...neutralInput(3, 'keyboard'), targetCycle: 1 };
+    const pad: PlayerInputState = { ...neutralInput(3, 'gamepad'), targetCycle: -1 };
+    const touch: PlayerInputState = { ...neutralInput(3, 'touch'), targetSelect: 0 };
+    expect(mergeInputStates(3, [keyboard, pad]).targetCycle).toBe(1);
+    expect(mergeInputStates(3, [pad]).targetCycle).toBe(-1);
+    const merged = mergeInputStates(3, [keyboard, pad, touch]);
+    expect(merged.targetSelect).toBe(0);
+    expect(merged.targetCycle).toBeUndefined();
+    const hud = createTargetSelection();
+    hud.select(5);
+    expect(hud.apply(merged).targetSelect).toBe(5);
+    expect(hud.apply(neutralInput(4)).targetSelect).toBeUndefined();
+    hud.select(2);
+    hud.clear();
+    expect(hud.apply(neutralInput(5)).targetSelect).toBeUndefined();
   });
 });

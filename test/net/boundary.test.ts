@@ -19,18 +19,23 @@ function stripComments(source: string): string {
 describe('src/net 靜態邊界與離線合規守衛（SPEC §2、§11）', () => {
   const netFiles = walkTs(path.join(ROOT, 'src', 'net'));
 
-  it('src/net 至少包含規格所定 10 支 TypeScript 模組', () => {
+  it('src/net 包含規格所定 15 支 TypeScript 模組（既有 10 支 + 2–8 人星狀 5 支）', () => {
     const names = netFiles.map((f) => path.basename(f)).sort();
     expect(names).toEqual([
       'encoding.ts',
       'errors.ts',
       'index.ts',
+      'interpolation.ts',
       'lockstep.ts',
       'peer.ts',
       'protocol.ts',
       'quantize.ts',
+      'roomInput.ts',
+      'roomPeer.ts',
+      'roomProtocol.ts',
       'rtc.ts',
       'sdpCodec.ts',
+      'snapshot.ts',
       'stateHash.ts',
     ]);
   });

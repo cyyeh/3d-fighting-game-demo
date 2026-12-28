@@ -3,10 +3,11 @@
  */
 
 import { COMBAT_BASELINE } from '../types/combat';
-import type { AttackActionState, DeepReadonly, FighterState } from '../types/combat';
+import type { AttackActionState, DeepReadonly, MultiFighterState as FighterState } from '../types/combat';
 import { CORE_CONSTANTS } from './constants';
 
 export function canStartMove(fighter: DeepReadonly<FighterState>, slot: AttackActionState): boolean {
+  if (fighter.eliminated) return false;
   if (!fighter.grounded && slot !== 'light_1' && slot !== 'heavy') {
     return false;
   }

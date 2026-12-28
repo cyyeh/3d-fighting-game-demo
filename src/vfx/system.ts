@@ -7,15 +7,20 @@ import {
   AdditiveBlending,
   CircleGeometry,
   ClampToEdgeWrapping,
+  Color,
   CylinderGeometry,
   DataTexture,
   DoubleSide,
+  DynamicDrawUsage,
   Group,
+  InstancedMesh,
   LinearFilter,
+  Matrix4,
   Mesh,
   MeshBasicMaterial,
   NormalBlending,
   Object3D,
+  PlaneGeometry,
   RGBAFormat,
   RingGeometry,
   SphereGeometry,
@@ -27,14 +32,21 @@ import {
 } from 'three';
 import type { CreateVfxSystem, VfxContext, VfxSystem } from '../game/contracts';
 import type { QualityTier } from '../types/assets';
-import type { CombatEvent, DeepReadonly, GroundZoneState, MatchState, ProjectileKind, ProjectileState } from '../types/combat';
+import type { DeepReadonly, FighterSlot, GroundZoneState, ProjectileKind, ProjectileState, Vec3 } from '../types/combat';
+import { eventInFocus, isAlive } from '../render/crowd';
 import { createFreeList, type FreeList } from './pool';
-import { burstsForEvent, isRingBurst, particleCount, type Burst, type BurstKind } from './recipes';
+import { emitBurstsForEvent, fillBurst, isRingBurst, particleCount, type Burst, type BurstKind } from './recipes';
 
 const UP = new Vector3(0, 1, 0);
 const AIM = new Vector3();
-/** 兩名對戰者。模組常數，初始化與更新迴圈共用，避免每幀配置。 */
-const SLOTS = [0, 1] as const;
+type Zone = DeepReadonly<GroundZoneState<FighterSlot>>;
+type Projectile = DeepReadonly<ProjectileState<FighterSlot>>;
+
+const ACTIVE_LIMIT = { low: 80, medium: 120, high: 160 } as const;
+const RING_COLORS: Partial<Record<BurstKind, number>> = {
+  guard_ring: 0xb9e7ff, break_ring: 0xff5a2a, armor_ring: 0xffd56a,
+  wakeup_ring: 0xf4f7ff, shock_ring: 0xffe2b0, shield_ring: 0xd6e4ff, cryo_ring: 0xb7f6ff,
+};
 /** 與核心 arc_coil 相同：elapsed ≥ 20 且每 45 幀一脈衝。 */
 const ARC_PULSE_START = 20;
 const ARC_PULSE_PERIOD = 45;
@@ -223,6 +235,7 @@ interface Particle {
   index: number;
   sprite: Sprite;
   active: boolean;
+  focused: boolean;
   life: number;
   maxLife: number;
   vx: number;
@@ -266,6 +279,7 @@ interface RingSlot {
   mesh: Mesh;
   material: MeshBasicMaterial;
   active: boolean;
+  focused: boolean;
   life: number;
   maxLife: number;
   grow: number;
@@ -292,16 +306,39 @@ function makeMaterial(color: number, blending: typeof AdditiveBlending | typeof 
   });
 }
 
-function placeBurst(event: CombatEvent, item: Burst, state: DeepReadonly<MatchState>): Burst {
-  if (event.type !== 'status_applied' && event.type !== 'ultimate_start' && event.type !== 'wakeup') return item;
-  const fighter = state.fighters[event.slot];
-  return { ...item, x: fighter.position.x, y: fighter.position.y + item.y, z: fighter.position.z };
+/** Screen-facing instanced quads use the same size and texture as the pooled sprites. */
+function createParticleBatch(
+  geometry: PlaneGeometry, map: DataTexture, blending: typeof AdditiveBlending | typeof NormalBlending,
+  opacity: number, capacity: number,
+) {
+  const material = new MeshBasicMaterial({ map, transparent: true, opacity, depthWrite: false, blending });
+  material.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader.replace('#include <project_vertex>', `
+      vec4 mvPosition = modelViewMatrix * instanceMatrix[3];
+      vec2 spriteSize = vec2(length(instanceMatrix[0].xyz), length(instanceMatrix[1].xyz));
+      mvPosition.xy += transformed.xy * spriteSize;
+      gl_Position = projectionMatrix * mvPosition;
+    `);
+  };
+  const mesh = new InstancedMesh(geometry, material, capacity);
+  mesh.instanceMatrix.setUsage(DynamicDrawUsage);
+  mesh.setColorAt(0, new Color());
+  mesh.instanceColor!.setUsage(DynamicDrawUsage);
+  mesh.count = 0;
+  mesh.frustumCulled = false;
+  mesh.renderOrder = 3;
+  mesh.name = 'crowd-particle-batch';
+  return mesh;
 }
 
 const HALO_COUNT = 4;
 
 export const createVfxSystem: CreateVfxSystem = (options) => {
   const caps = capacitiesFor(options.quality);
+  const profile = options.crowd;
+  const multiplayer = profile !== undefined && profile.tier !== 'duel';
+  const limit = multiplayer ? ACTIVE_LIMIT[options.quality] : Infinity;
+  const emissionScale = multiplayer ? profile.vfxEmissionScale : 1;
   const root = new Group();
   root.name = 'vfx';
   const geometries: BufferGeometry[] = [];
@@ -334,7 +371,13 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
     wood: 0xc4864a,
     cryo: 0xb7f4ff,
   };
-  const pools = {} as Record<Family, { list: FreeList; items: Particle[] }>;
+  const pools = {} as Record<Family, { list: FreeList; items: Particle[]; batch: InstancedMesh<PlaneGeometry, MeshBasicMaterial> | null }>;
+  const batchPlane = multiplayer ? new PlaneGeometry(1, 1) : null;
+  const batchMatrix = new Matrix4();
+  const particleBatches: InstancedMesh<PlaneGeometry, MeshBasicMaterial>[] = [];
+  const additiveBatch = batchPlane ? createParticleBatch(batchPlane, softDisc, AdditiveBlending, 0.9, limit) : null;
+  if (batchPlane) geometries.push(batchPlane);
+  if (additiveBatch) particleBatches.push(additiveBatch);
   for (const family of FAMILIES) {
     const blending = family === 'dust' || family === 'wood' ? NormalBlending : AdditiveBlending;
     const material = new SpriteMaterial({
@@ -348,16 +391,25 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
     materials.push(material);
     const items: Particle[] = [];
     const capacity = caps[family];
+    // Additive colors can share one draw. Keep normal-blended dust and wood
+    // separate to retain their independent ordering and opacity.
+    const normalBatch = batchPlane && blending === NormalBlending
+      ? createParticleBatch(batchPlane, softDisc, blending, material.opacity, capacity)
+      : null;
+    if (normalBatch) particleBatches.push(normalBatch);
+    const batch = normalBatch ?? additiveBatch;
     for (let index = 0; index < capacity; index += 1) {
       const sprite = new Sprite(material);
       sprite.visible = false;
       sprite.frustumCulled = false;
       sprite.renderOrder = 3;
+      if (batch) sprite.layers.disableAll();
       root.add(sprite);
       items.push({
         index,
         sprite,
         active: false,
+        focused: false,
         life: 0,
         maxLife: 1,
         vx: 0,
@@ -368,7 +420,11 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
         wide: 1,
       });
     }
-    pools[family] = { list: createFreeList(capacity), items };
+    pools[family] = { list: createFreeList(capacity), items, batch };
+  }
+  for (const batch of particleBatches) {
+    root.add(batch);
+    materials.push(batch.material);
   }
 
   const ringList = createFreeList(caps.rings);
@@ -382,7 +438,7 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
     mesh.frustumCulled = false;
     mesh.renderOrder = 2;
     root.add(mesh);
-    rings.push({ index, mesh, material, active: false, life: 0, maxLife: 0.35, grow: 4 });
+    rings.push({ index, mesh, material, active: false, focused: false, life: 0, maxLife: 0.35, grow: 4 });
   }
 
   const zoneList = createFreeList(caps.zones);
@@ -390,6 +446,9 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
   for (let index = 0; index < caps.zones; index += 1) {
     const material = makeMaterial(0xff6410, NormalBlending, 0.7);
     material.side = DoubleSide;
+    // Both faces use the same flat color and opacity, with no depth writes.
+    // Low-quality crowd zones can draw both faces together instead of twice.
+    material.forceSinglePass = multiplayer && options.quality === 'low';
     materials.push(material);
     const mesh = new Mesh(discGeo, material);
     mesh.visible = false;
@@ -448,31 +507,98 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
   const fortifyMat = makeMaterial(0x8eb4ff, AdditiveBlending, 0.78);
   materials.push(adrenalineMat, armorMat, chillMat, fortifyMat);
   const haloMaterials = [adrenalineMat, armorMat, chillMat, fortifyMat];
-  const halos: [Mesh[], Mesh[]] = [[], []];
-  for (const slot of SLOTS) {
-    for (let kind = 0; kind < HALO_COUNT; kind += 1) {
-      const mesh = new Mesh(ringGeo, haloMaterials[kind]!);
-      mesh.visible = false;
-      mesh.renderOrder = 2;
-      root.add(mesh);
-      halos[slot].push(mesh);
-    }
+  const halos: Mesh[] = [];
+  for (let i = 0; i < HALO_COUNT * 2; i += 1) {
+    const mesh = new Mesh(ringGeo, haloMaterials[i % HALO_COUNT]!);
+    mesh.visible = false;
+    mesh.renderOrder = 2;
+    root.add(mesh);
+    halos.push(mesh);
   }
+  const orderedSlots: FighterSlot[] = [];
+  const auraScales = [0.72, 0.85, 0.74, 1.08];
+  const auraHeights = [0.08, 0.1, 0.09, 0.12];
 
   const scratch = new Vector3();
   const beamFrom = { x: 0, y: 0, z: 0 };
   const burstScratch: Burst = { kind: 'metal', x: 0, y: 0, z: 0, dx: 0, dy: 1, dz: 0 };
-  const zoneLive: GroundZoneState[] = [];
-  const beamLive: ProjectileState[] = [];
-  const dropLive: ProjectileState[] = [];
-  const idScratch = new Set<number>();
+  const zoneLive: Zone[] = [];
+  const beamLive: Projectile[] = [];
+  const dropLive: Projectile[] = [];
   let clock = 0;
   let emitClock = 0;
+  let emitNonFocus = false;
   let placerCursor = 0;
   let disposed = false;
-  let pooledSum = caps.rings + caps.zones + caps.beams + caps.drops + caps.placers + HALO_COUNT * 2;
-  for (const family of FAMILIES) pooledSum += caps[family];
-  const pooledObjects = pooledSum;
+  let haloCursor = 0;
+  let particleCountActive = 0;
+  let focused = true;
+  const stats = {
+    activeParticles: 0, pooledObjects: root.children.length - particleBatches.length,
+    activeZones: 0, activeBeams: 0, cappedEmissions: 0,
+  };
+
+  function syncParticleBatches(): void {
+    for (const batch of particleBatches) batch.count = 0;
+    for (const family of FAMILIES) {
+      const { items, batch } = pools[family];
+      if (!batch) continue;
+      for (const { active, sprite } of items) {
+        if (!active) continue;
+        batchMatrix.makeScale(sprite.scale.x, sprite.scale.y, 1).setPosition(sprite.position);
+        batch.setMatrixAt(batch.count, batchMatrix);
+        batch.setColorAt(batch.count++, sprite.material.color);
+      }
+    }
+    for (const batch of particleBatches) {
+      if (batch.count === 0) continue;
+      batch.instanceMatrix.needsUpdate = true;
+      batch.instanceColor!.needsUpdate = true;
+    }
+  }
+
+  function totalActive(): number {
+    return particleCountActive + ringList.activeCount + zoneList.activeCount + beamList.activeCount +
+      dropList.activeCount + haloCursor + placerCursor;
+  }
+
+  function releaseParticle(family: Family, item: Particle): void {
+    item.active = false;
+    item.sprite.visible = false;
+    pools[family].list.release(item.index);
+    particleCountActive -= 1;
+  }
+
+  function lowerPriority(item: Particle | RingSlot, previous: Particle | RingSlot | undefined): boolean {
+    if (!previous) return true;
+    if (multiplayer && item.focused !== previous.focused) return !item.focused;
+    return item.life < previous.life;
+  }
+
+  function evictTransient(): boolean {
+    let victim: Particle | RingSlot | undefined;
+    let family: Family | undefined;
+    for (const key of FAMILIES) {
+      for (const item of pools[key].items) {
+        if (!item.active || !lowerPriority(item, victim)) continue;
+        victim = item;
+        family = key;
+      }
+    }
+    for (const ring of rings) {
+      if (!ring.active || !lowerPriority(ring, victim)) continue;
+      victim = ring;
+      family = undefined;
+    }
+    if (!victim) return false;
+    if (family) releaseParticle(family, victim as Particle);
+    else {
+      (victim as RingSlot).mesh.visible = false;
+      victim.active = false;
+      ringList.release(victim.index);
+    }
+    return true;
+  }
 
   const hidePlacers = (): void => {
     placerCursor = 0;
@@ -481,7 +607,7 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
 
   const placeSprite = (x: number, y: number, z: number, size: number): void => {
     const sprite = placers[placerCursor];
-    if (!sprite) return;
+    if (!sprite || totalActive() >= limit) return;
     placerCursor += 1;
     sprite.visible = true;
     sprite.position.set(x, y, z);
@@ -490,18 +616,24 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
 
   const takeParticle = (family: Family): Particle | null => {
     const pool = pools[family];
-    const index = pool.list.acquire();
-    if (index !== null) return pool.items[index] ?? null;
-    let victim: Particle | null = null;
-    for (const item of pool.items) {
-      if (!item.active) continue;
-      if (!victim || item.life < victim.life) victim = item;
+    if (totalActive() >= limit && !focused) return null;
+    if (pool.list.activeCount < pool.list.capacity) {
+      if (totalActive() >= limit && !evictTransient()) return null;
+      const index = pool.list.acquire();
+      if (index === null) return null;
+      particleCountActive += 1;
+      return pool.items[index]!;
     }
-    return victim;
+    let victim: Particle | undefined;
+    for (const item of pool.items) {
+      if (!item.active || (multiplayer && !focused && item.focused)) continue;
+      if (lowerPriority(item, victim)) victim = item;
+    }
+    return victim ?? null;
   };
 
   const spawnParticles = (item: Burst): void => {
-    const count = particleCount(item.kind);
+    const count = Math.max(1, Math.round(particleCount(item.kind) * emissionScale));
     const family = familyOf(item.kind);
     const ghost = item.kind === 'afterimage';
     const dash = item.kind === 'dash';
@@ -514,10 +646,14 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
     const fist = item.kind === 'fist';
     for (let i = 0; i < count; i += 1) {
       const slot = takeParticle(family);
-      if (!slot) return;
+      if (!slot) {
+        if (totalActive() >= limit) stats.cappedEmissions += 1;
+        return;
+      }
       const spread = (i / Math.max(count, 1)) * Math.PI * 2;
       const speed = ghost ? 0.6 : dash ? 4.2 : spark || fist ? 3.1 : arc ? 4.6 : wind ? 3.4 : 1.7;
       slot.active = true;
+      slot.focused = focused;
       slot.maxLife = ghost ? 0.42 : item.kind === 'dust_heavy' || chips ? 0.55 : dash ? 0.22 : fist ? 0.18 : steam ? 0.48 : 0.34;
       slot.life = slot.maxLife;
       slot.wide = ghost || wind ? 0.42 : 1;
@@ -548,34 +684,27 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
   };
 
   const spawnRing = (item: Burst): void => {
+    if (totalActive() >= limit) {
+      if (!focused || !evictTransient()) {
+        stats.cappedEmissions += 1;
+        return;
+      }
+    }
     const index = ringList.acquire();
     let slot: RingSlot | undefined;
     if (index === null) {
       for (const candidate of rings) {
-        if (!candidate.active) continue;
-        if (!slot || candidate.life < slot.life) slot = candidate;
+        if (!candidate.active || (multiplayer && !focused && candidate.focused)) continue;
+        if (lowerPriority(candidate, slot)) slot = candidate;
       }
-    } else {
-      slot = rings[index];
-    }
-    if (!slot) {
-      if (index !== null) ringList.release(index);
-      return;
-    }
-    const colors: Partial<Record<BurstKind, number>> = {
-      guard_ring: 0xb9e7ff,
-      break_ring: 0xff5a2a,
-      armor_ring: 0xffd56a,
-      wakeup_ring: 0xf4f7ff,
-      shock_ring: 0xffe2b0,
-      shield_ring: 0xd6e4ff,
-      cryo_ring: 0xb7f6ff,
-    };
+    } else slot = rings[index];
+    if (!slot) return;
     slot.active = true;
+    slot.focused = focused;
     slot.maxLife = item.kind === 'break_ring' || item.kind === 'shock_ring' || item.kind === 'shield_ring' ? 0.42 : 0.28;
     slot.life = slot.maxLife;
     slot.grow = item.kind === 'shock_ring' ? 6.5 : item.kind === 'shield_ring' ? 5.4 : 4.2;
-    slot.material.color.setHex(colors[item.kind] ?? 0xffffff);
+    slot.material.color.setHex(RING_COLORS[item.kind] ?? 0xffffff);
     slot.material.opacity = 0.85;
     slot.mesh.visible = true;
     slot.mesh.position.set(item.x, 0.06, item.z);
@@ -598,10 +727,15 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
     live: readonly { id: number }[],
     apply: (slot: BoundSlot, item: { id: number }) => void,
   ): void => {
-    idScratch.clear();
-    for (let i = 0; i < live.length; i += 1) idScratch.add(live[i]!.id);
     for (const slot of slots) {
-      if (slot.id >= 0 && !idScratch.has(slot.id)) {
+      if (slot.id < 0) continue;
+      let stillLive = false;
+      for (const item of live) {
+        if (item.id !== slot.id) continue;
+        stillLive = true;
+        break;
+      }
+      if (!stillLive) {
         slot.id = -1;
         slot.pulseElapsed = -1;
         slot.mesh.visible = false;
@@ -630,7 +764,6 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
       }
       apply(slot, item);
     }
-    idScratch.clear();
   };
 
   const stepParticles = (step: number): void => {
@@ -640,9 +773,7 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
         if (!slot.active) continue;
         slot.life -= step;
         if (slot.life <= 0) {
-          slot.active = false;
-          slot.sprite.visible = false;
-          pool.list.release(slot.index);
+          releaseParticle(family, slot);
           continue;
         }
         slot.vy -= slot.gravity * step;
@@ -676,7 +807,7 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
     }
   };
 
-  const paintZone = (slot: BoundSlot, zone: GroundZoneState): void => {
+  const paintZone = (slot: BoundSlot, zone: Zone): void => {
     const radius = Math.max(zone.radius, 0.2);
     const pulse = Math.sin(clock * 6 + zone.id) * 0.04;
     const kind = zone.kind;
@@ -707,6 +838,7 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
       // pulseElapsed 存脈衝序號。渲染少跑了整除幀時，序號仍增加，補噴一次。
       if (index > slot.pulseElapsed) {
         slot.pulseElapsed = index;
+        focused = frameContext?.focusSlots?.includes(zone.owner) ?? true;
         emitAt('arc', zone.position.x, 0.35, zone.position.z);
       }
     } else if (kind === 'oil_slick') {
@@ -726,7 +858,7 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
     slot.mesh.visible = true;
   };
 
-  const paintBeam = (context: VfxContext, slot: BoundSlot, projectile: ProjectileState): void => {
+  const paintBeam = (context: VfxContext, slot: BoundSlot, projectile: Projectile): void => {
     let color = 0x9fdfff;
     let radius = 0.07;
     let opacity = 0.5;
@@ -757,7 +889,7 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
       default:
         break;
     }
-    context.rigs[projectile.owner].getPropAnchorWorldPosition(prop, 'tip', scratch);
+    context.rigs[projectile.owner]!.getPropAnchorWorldPosition(prop, 'tip', scratch);
     beamFrom.x = scratch.x;
     beamFrom.y = scratch.y;
     beamFrom.z = scratch.z;
@@ -769,7 +901,7 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
     }
   };
 
-  const paintDrop = (slot: BoundSlot, projectile: ProjectileState): void => {
+  const paintDrop = (slot: BoundSlot, projectile: Projectile): void => {
     let color = 0xff8a2a;
     let scale = 0.7 + projectile.radius;
     if (projectile.kind === 'flashbang') {
@@ -787,48 +919,54 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
 
   let frameContext: VfxContext | null = null;
   const applyZone = (slot: BoundSlot, item: { id: number }): void => {
-    paintZone(slot, item as GroundZoneState);
+    paintZone(slot, item as Zone);
   };
   const applyBeam = (slot: BoundSlot, item: { id: number }): void => {
-    if (frameContext) paintBeam(frameContext, slot, item as ProjectileState);
+    if (frameContext) paintBeam(frameContext, slot, item as Projectile);
   };
   const applyDrop = (slot: BoundSlot, item: { id: number }): void => {
-    paintDrop(slot, item as ProjectileState);
+    paintDrop(slot, item as Projectile);
   };
 
-  let activeParticles = 0;
   const recount = (): void => {
-    let count = placerCursor;
-    for (const family of FAMILIES) count += pools[family].list.activeCount;
-    count += ringList.activeCount + zoneList.activeCount + beamList.activeCount + dropList.activeCount;
-    for (const pair of halos) {
-      for (const mesh of pair) if (mesh.visible) count += 1;
-    }
-    activeParticles = count;
+    stats.activeParticles = totalActive();
+    stats.activeZones = zoneList.activeCount;
+    stats.activeBeams = beamList.activeCount;
   };
 
-  const emitProp = (context: VfxContext, slot: 0 | 1, propId: string, kind: BurstKind): void => {
-    context.rigs[slot].getPropAnchorWorldPosition(propId, 'tip', scratch);
+  let eventOrigin: Vec3 | undefined;
+  const emitEventBurst = (kind: BurstKind, position: Vec3, direction?: Vec3): void => {
+    const item = fillBurst(burstScratch, kind, position, direction);
+    if (eventOrigin) {
+      item.x += eventOrigin.x;
+      item.y += eventOrigin.y;
+      item.z += eventOrigin.z;
+    }
+    if (isRingBurst(kind)) spawnRing(item);
+    else spawnParticles(item);
+  };
+
+  const emitProp = (context: VfxContext, slot: FighterSlot, propId: string, kind: BurstKind): void => {
+    context.rigs[slot]!.getPropAnchorWorldPosition(propId, 'tip', scratch);
     emitAt(kind, scratch.x, scratch.y, scratch.z);
   };
 
-  const emitSocket = (context: VfxContext, slot: 0 | 1, socket: 'chest' | 'foot_r' | 'hand_l', kind: BurstKind): void => {
-    context.rigs[slot].getSocketWorldPosition(socket, scratch);
+  const emitSocket = (context: VfxContext, slot: FighterSlot, socket: 'chest' | 'foot_r' | 'hand_l', kind: BurstKind): void => {
+    context.rigs[slot]!.getSocketWorldPosition(socket, scratch);
     emitAt(kind, scratch.x, scratch.y, scratch.z);
   };
 
   const api: VfxSystem = {
     root,
-    get stats() {
-      return { activeParticles, pooledObjects };
-    },
+    stats,
     handleEvent(event, context) {
       if (disposed) return;
-      for (const raw of burstsForEvent(event)) {
-        const item = placeBurst(event, raw, context.state);
-        if (isRingBurst(item.kind)) spawnRing(item);
-        else spawnParticles(item);
-      }
+      focused = !multiplayer || eventInFocus(event, context.focusSlots);
+      eventOrigin = event.type === 'status_applied' || event.type === 'ultimate_start' || event.type === 'wakeup'
+        ? context.state.fighters[event.slot]?.position
+        : undefined;
+      emitBurstsForEvent(event, emitEventBurst);
+      eventOrigin = undefined;
       recount();
     },
     update(context, dt) {
@@ -840,72 +978,68 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
       stepRings(step);
       hidePlacers();
 
+      for (const mesh of halos) mesh.visible = false;
+      haloCursor = 0;
+      orderedSlots.length = 0;
+      if (multiplayer && context.focusSlots) {
+        for (const slot of context.focusSlots) if (context.rigs[slot]) orderedSlots.push(slot);
+      }
+      for (let i = 0; i < context.rigs.length; i += 1) {
+        const slot = i as FighterSlot;
+        if (!orderedSlots.includes(slot)) orderedSlots.push(slot);
+      }
+
       zoneLive.length = 0;
       beamLive.length = 0;
       dropLive.length = 0;
-      for (const fighter of context.state.fighters) {
-        for (const zone of fighter.zones) zoneLive.push(zone);
+      for (const slot of orderedSlots) {
+        const fighter = context.state.fighters[slot]!;
+        for (const zone of fighter.zones) {
+          if (zoneLive.length >= caps.zones && multiplayer) break;
+          zoneLive.push(zone);
+        }
         for (const projectile of fighter.projectiles) {
-          if (projectileBody(projectile.kind) === 'beam') beamLive.push(projectile);
-          else dropLive.push(projectile);
+          if (projectileBody(projectile.kind) === 'beam') {
+            if (beamLive.length < caps.beams || !multiplayer) beamLive.push(projectile);
+          } else if (dropLive.length < caps.drops || !multiplayer) dropLive.push(projectile);
         }
       }
 
       syncBound(zoneList, zones, zoneLive, applyZone);
       syncBound(beamList, beams, beamLive, applyBeam);
       syncBound(dropList, drops, dropLive, applyDrop);
+      while (totalActive() > limit && evictTransient()) { /* 持續效果優先於瞬間粒子 */ }
 
-      for (const slot of SLOTS) {
-        const fighter = context.state.fighters[slot];
-        let adrenaline = false;
-        let armor = false;
-        let chill = false;
-        let fortify = false;
+      for (const slot of orderedSlots) {
+        const fighter = context.state.fighters[slot]!;
+        const rig = context.rigs[slot]!;
+        if (!rig.root.visible || (multiplayer && fighter.eliminated)) continue;
+        let aura = 0;
         let paralyzed = false;
-        for (let i = 0; i < fighter.statusEffects.length; i += 1) {
-          const kind = fighter.statusEffects[i]!.kind;
-          if (kind === 'adrenaline') adrenaline = true;
-          else if (kind === 'super_armor') armor = true;
-          else if (kind === 'chill_slow') chill = true;
-          else if (kind === 'fortify') fortify = true;
-          else if (kind === 'paralysis') paralyzed = true;
+        for (const effect of fighter.statusEffects) {
+          if (effect.kind === 'adrenaline') aura |= 1;
+          else if (effect.kind === 'super_armor') aura |= 2;
+          else if (effect.kind === 'chill_slow') aura |= 4;
+          else if (effect.kind === 'fortify') aura |= 8;
+          else if (effect.kind === 'paralysis') paralyzed = true;
         }
-        const rigRoot = context.rigs[slot].root;
-        const halo = halos[slot];
-        const adrenalineMesh = halo[0];
-        const armorMesh = halo[1];
-        const chillMesh = halo[2];
-        const fortifyMesh = halo[3];
-        if (adrenalineMesh) {
-          adrenalineMesh.visible = adrenaline;
-          const pulse = 0.72 + Math.sin(clock * 5 + slot) * 0.08;
-          adrenalineMesh.position.set(rigRoot.position.x, 0.08, rigRoot.position.z);
-          adrenalineMesh.scale.set(pulse, 1, pulse);
-        }
-        if (armorMesh) {
-          armorMesh.visible = armor;
-          armorMesh.position.set(rigRoot.position.x, 0.1, rigRoot.position.z);
-          armorMesh.scale.set(0.85, 1, 0.85);
-        }
-        if (chillMesh) {
-          chillMesh.visible = chill;
-          const pulse = 0.74 + Math.sin(clock * 3.2 + slot) * 0.1;
-          chillMesh.position.set(rigRoot.position.x, 0.09, rigRoot.position.z);
-          chillMesh.scale.set(pulse, 1, pulse);
-        }
-        if (fortifyMesh) {
-          fortifyMesh.visible = fortify;
-          fortifyMesh.position.set(rigRoot.position.x, 0.12, rigRoot.position.z);
-          fortifyMesh.scale.set(1.08, 1, 1.08);
+        for (let kind = 0; kind < HALO_COUNT && haloCursor < halos.length; kind += 1) {
+          if (!(aura & (1 << kind))) continue;
+          if (totalActive() >= limit && !evictTransient()) break;
+          const halo = halos[haloCursor++]!;
+          halo.material = haloMaterials[kind]!;
+          halo.visible = true;
+          const pulse = kind === 0 ? Math.sin(clock * 5 + slot) * 0.08 : kind === 2 ? Math.sin(clock * 3.2 + slot) * 0.1 : 0;
+          const scale = auraScales[kind]! + pulse;
+          halo.position.set(rig.root.position.x, auraHeights[kind]!, rig.root.position.z);
+          halo.scale.set(scale, 1, scale);
         }
         if (paralyzed) {
-          context.rigs[slot].getSocketWorldPosition('chest', scratch);
-          const chestX = scratch.x;
-          const chestY = scratch.y;
-          const chestZ = scratch.z;
-          for (let i = 0; i < 5; i += 1) {
+          rig.getSocketWorldPosition('chest', scratch);
+          const sparks = Math.max(1, Math.round(5 * emissionScale));
+          for (let i = 0; i < sparks; i += 1) {
             const angle = clock * 9 + i * 1.3;
-            placeSprite(chestX + Math.cos(angle) * 0.22, chestY + Math.sin(clock * 14 + i) * 0.28, chestZ + Math.sin(angle) * 0.22, 0.16);
+            placeSprite(scratch.x + Math.cos(angle) * 0.22, scratch.y + Math.sin(clock * 14 + i) * 0.28, scratch.z + Math.sin(angle) * 0.22, 0.16);
           }
         }
       }
@@ -914,26 +1048,32 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
         emitClock += step;
         if (emitClock >= 0.05) {
           emitClock = 0;
-          for (const slot of SLOTS) {
-            const fighter = context.state.fighters[slot];
+          emitNonFocus = !emitNonFocus;
+          for (const slot of orderedSlots) {
+            focused = !multiplayer || (context.focusSlots?.includes(slot) ?? true);
+            if (!focused && !emitNonFocus) continue;
+            const fighter = context.state.fighters[slot]!;
+            if (multiplayer && (fighter.eliminated || !context.rigs[slot]!.root.visible)) continue;
             const id = fighter.fighterId;
             const state = fighter.action.state;
             const phase = fighter.action.phase;
             const live = phase === 'active' || phase === 'startup';
             if (id === 'worker' && state === 'skill_2' && phase !== 'none') emitProp(context, slot, 'impact_drill', 'metal');
             if (id === 'chef' && state === 'ultimate') emitProp(context, slot, 'wok', 'flame');
-            if (id === 'surgeon' && (state === 'skill_2' || state === 'ultimate') && live) {
-              context.rigs[slot].getPropAnchorWorldPosition('aed_paddles', 'tip', scratch);
+            const other = multiplayer ? fighter.targetSlot : slot === 0 ? 1 : 0;
+            if (id === 'surgeon' && (state === 'skill_2' || state === 'ultimate') && live &&
+              isAlive(context.state.fighters, other)) {
+              context.rigs[slot]!.getPropAnchorWorldPosition('aed_paddles', 'tip', scratch);
               const tipX = scratch.x;
               const tipY = scratch.y;
               const tipZ = scratch.z;
-              const other = slot === 0 ? 1 : 0;
-              context.rigs[other].getSocketWorldPosition('chest', scratch);
+              context.rigs[other]!.getSocketWorldPosition('chest', scratch);
               const chestX = scratch.x;
               const chestY = scratch.y;
               const chestZ = scratch.z;
-              for (let i = 0; i < 4; i += 1) {
-                const t = (i + 0.5) / 4;
+              const sparks = Math.max(1, Math.round(4 * emissionScale));
+              for (let i = 0; i < sparks; i += 1) {
+                const t = (i + 0.5) / sparks;
                 placeSprite(
                   tipX + (chestX - tipX) * t,
                   tipY + (chestY - tipY) * t,
@@ -971,6 +1111,8 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
         }
       }
 
+      frameContext = null;
+      if (multiplayer) syncParticleBatches();
       recount();
     },
     clear() {
@@ -983,6 +1125,7 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
         }
         pool.list.reset();
       }
+      for (const batch of particleBatches) batch.count = 0;
       for (const slot of rings) {
         slot.active = false;
         slot.mesh.visible = false;
@@ -995,13 +1138,17 @@ export const createVfxSystem: CreateVfxSystem = (options) => {
       beamList.reset();
       dropList.reset();
       hidePlacers();
-      for (const pair of halos) for (const mesh of pair) mesh.visible = false;
-      activeParticles = 0;
+      for (const mesh of halos) mesh.visible = false;
+      haloCursor = particleCountActive = stats.cappedEmissions = 0;
+      emitClock = 0;
+      emitNonFocus = false;
+      recount();
     },
     dispose() {
       if (disposed) return;
-      disposed = true;
       api.clear();
+      disposed = true;
+      for (const batch of particleBatches) batch.dispose();
       for (const geometry of geometries) geometry.dispose();
       for (const material of materials) material.dispose();
       for (const texture of textures) texture.dispose();

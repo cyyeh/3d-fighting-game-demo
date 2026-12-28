@@ -1,12 +1,12 @@
 /**
  * 區網對戰整合測試用的「迷你 app」：每一端都有自己的流程 reducer、LanController 與（真實模擬的）BattleSession，
- * 接線方式與 src/game/app.ts 相同；兩端透過 src/net 的真實 LanPeer＋test/net 的 Mock WebRTC 對接。
+ * 接線方式與 src/game/app.ts 相同；各端透過 src/net 的星狀房間與 test/net 的 Mock WebRTC 對接。
  */
 
-import { createCombatSimulation, createMatchConfig } from '../../src/core/index';
+import { createCombatSimulation } from '../../src/core/index';
 import { createPveController } from '../../src/ai/index';
-import { createLanHost, joinLanHost, type LanPeerOptions } from '../../src/net/index';
-import { FIXED_TIMESTEP_SECONDS, type FighterId } from '../../src/types/combat';
+import { createLanRoomHost, type LanRoomOptions } from '../../src/net/index';
+import { FIXED_TIMESTEP_SECONDS, type FighterId, type GuestSeatIndex } from '../../src/types/combat';
 import { neutralInput, type InputButton, type PlayerInputState } from '../../src/types/input';
 import type { StageSceneInstance } from '../../src/types/stage';
 import type { CharacterRigInstanceExt } from '../../src/assets/characters';
@@ -15,6 +15,7 @@ import { INITIAL_FLOW, isBattleScreen, reduceFlow, type FlowEvent, type FlowStat
 import { planInputs } from '../../src/game/input';
 import { createLanController, type LanController } from '../../src/game/lan';
 import { loadBattleSession, type BattleSession, type BattleSessionDeps } from '../../src/game/session';
+import { makeMinimalSdp } from '../net/sdpFixtures';
 import { createMockRtcHarness, type MockDataChannel, type MockPeerConnection, type MockRtcHarness } from '../net/mockRtc';
 
 export type InputScript = (tick: number) => PlayerInputState;
@@ -34,7 +35,7 @@ export interface SideOptions {
   build?: string;
   /** 這一端鏡頭的 inputYaw（兩端畫面比例不同時不會相同）。 */
   inputYaw?: number;
-  createHost?: (options: LanPeerOptions) => ReturnType<typeof createLanHost>;
+  createHost?: (options?: LanRoomOptions) => ReturnType<typeof createLanRoomHost>;
 }
 
 export interface Side {
@@ -48,6 +49,8 @@ export interface Side {
   readonly pcs: MockPeerConnection[];
   /** 釋放紀錄（view／rig／stage／input）。 */
   readonly released: string[];
+  readonly inputsCreated: number;
+  readonly events: string[];
   canPause: boolean;
   script: InputScript;
   /** 非 null 時載入停在這個閘門，resolve 後才完成。 */
@@ -66,6 +69,10 @@ export interface LanRig {
   readonly rtc: MockRtcHarness;
   readonly host: Side;
   readonly guest: Side;
+  readonly guests: Side[];
+  openLobby(side: Side): void;
+  pair(seat: GuestSeatIndex, side?: Side): Promise<Side>;
+  startSelect(): void;
   /** 訊息單程延遲（ms）；0 = 同步送達。 */
   delayMs: number;
   /** false = 房主套用 Answer 後不接通（測連線逾時）。 */
@@ -77,7 +84,7 @@ export interface LanRig {
   advance(ms: number): void;
   /** 兩端各推進 frames 個渲染幀，每幀之間前進 msPerFrame。 */
   run(frames: number, msPerFrame?: number): void;
-  /** 模式選擇 → 大廳 → 交換連線碼 → 雙方進選角。 */
+  /** 模式選擇 → 大廳 → 交換連線碼 → 雙方進房。 */
   connect(): Promise<void>;
   /** connect() 之後：雙方鎖定角色進選場地。 */
   lockFighters(hostFighter?: FighterId, guestFighter?: FighterId): void;
@@ -88,7 +95,7 @@ export interface LanRig {
 
 const renderer = { renderer: {} } as unknown as GameRenderer;
 
-function fakeSessionDeps(side: { released: string[]; inputYaw: number; script: () => InputScript }, gate: () => Promise<void> | null, shouldFail: () => boolean): BattleSessionDeps {
+function fakeSessionDeps(side: { released: string[]; inputYaw: number; script: () => InputScript; inputsCreated: number }, gate: () => Promise<void> | null, shouldFail: () => boolean): BattleSessionDeps {
   return {
     loadCharacterRig: async (id, options) =>
       ({ fighterId: id, dispose: () => side.released.push(`rig:${id}:${options.variant}`) }) as unknown as CharacterRigInstanceExt,
@@ -108,10 +115,13 @@ function fakeSessionDeps(side: { released: string[]; inputYaw: number; script: (
       }) as unknown as BattleView,
     createCombatSimulation,
     createPveController,
-    createSlotInput: () => ({
-      poll: (tick) => side.script()(tick),
-      dispose: () => side.released.push('input'),
-    }),
+    createSlotInput: () => {
+      side.inputsCreated++;
+      return {
+        poll: (tick) => side.script()(tick),
+        dispose: () => side.released.push('input'),
+      };
+    },
   };
 }
 
@@ -119,6 +129,8 @@ export function createLanRig(options: { host?: SideOptions; guest?: SideOptions;
   const rtc = createMockRtcHarness();
   const channels: LanRig['channels'] = [];
   let seedCounter = 1000;
+  let rtcCounter = 0;
+  let pairing: Side | null = null;
 
   const rig = {
     rtc,
@@ -129,17 +141,20 @@ export function createLanRig(options: { host?: SideOptions; guest?: SideOptions;
 
   const makeSide = (name: 'host' | 'guest', sideOptions: SideOptions = {}): Side => {
     const pcs: MockPeerConnection[] = [];
-    const factory = rtc.createFactory(() =>
-      name === 'host'
-        ? {
-            onSetRemoteDescription: (pc: MockPeerConnection) => {
-              const guestPc = rig.guest.pcs.at(-1);
-              if (!rig.autoLink || !guestPc) return;
-              channels.push(rtc.linkPeers(pc, guestPc, { delayMs: rig.delayMs }));
-            },
-          }
-        : {},
-    );
+    const factory = rtc.createFactory(() => {
+      const tag = ++rtcCounter;
+      return {
+        offerSdp: makeMinimalSdp({ kind: 'offer', ufrag: `host${tag}`, pwd: `HostPassword0123456789${tag}` }),
+        answerSdp: makeMinimalSdp({ kind: 'answer', ufrag: `guest${tag}`, pwd: `GuestPassword0123456789${tag}` }),
+        ...(name === 'host' ? {
+          onSetRemoteDescription: (pc: MockPeerConnection) => {
+            const guestPc = (pairing ?? rig.guest).pcs.at(-1);
+            if (!rig.autoLink || !guestPc) return;
+            channels.push(rtc.linkPeers(pc, guestPc, { delayMs: rig.delayMs }));
+          },
+        } : {}),
+      };
+    });
     const trackedFactory = {
       create(config: { iceServers: [] }) {
         const pc = factory.create(config) as MockPeerConnection;
@@ -147,8 +162,8 @@ export function createLanRig(options: { host?: SideOptions; guest?: SideOptions;
         return pc;
       },
     };
-    const peerOptions: LanPeerOptions = { factory: trackedFactory, timers: rtc.clock };
-    const state = { released: [] as string[], inputYaw: sideOptions.inputYaw ?? Math.PI };
+    const peerOptions: LanRoomOptions = { factory: trackedFactory, timers: rtc.clock };
+    const state = { released: [] as string[], inputYaw: sideOptions.inputYaw ?? Math.PI, script: () => side.script, inputsCreated: 0 };
     let loadToken = 0;
 
     const side: Side = {
@@ -161,6 +176,8 @@ export function createLanRig(options: { host?: SideOptions; guest?: SideOptions;
       flowEvents: [],
       pcs,
       released: state.released,
+      get inputsCreated() { return state.inputsCreated; },
+      events: [],
       canPause: true,
       script: (tick) => neutralInput(tick, 'keyboard'),
       loadGate: null,
@@ -185,12 +202,12 @@ export function createLanRig(options: { host?: SideOptions; guest?: SideOptions;
       frame(dtSeconds = FIXED_TIMESTEP_SECONDS) {
         if (!side.session) return;
         if (side.flow.screen !== 'battle' && side.flow.screen !== 'result') return;
-        side.session.frame(dtSeconds, side.flow.paused);
+        side.events.push(...side.session.frame(dtSeconds, side.flow.paused).map((event) => event.type));
       },
     };
 
     const sessionDeps = fakeSessionDeps(
-      { released: state.released, inputYaw: state.inputYaw, script: () => side.script },
+      state,
       () => side.loadGate,
       () => {
         const fail = side.failNextLoad;
@@ -208,19 +225,21 @@ export function createLanRig(options: { host?: SideOptions; guest?: SideOptions;
     const startLoading = (): void => {
       disposeSession();
       const token = loadToken;
-      const [a, b] = side.flow.fighters;
       const lockstep = side.lan.driver;
-      if (!a || !b || !side.flow.stageId || !lockstep || side.flow.matchSeed === null) {
+      const room = side.lan.roomDriver;
+      const config = side.lan.matchConfig;
+      if (!config || (!lockstep && !room)) {
         side.lan.notifyLoadFailed();
         return;
       }
       loadBattleSession({
-        config: createMatchConfig({ mode: 'pvp', fighters: [a, b], stageId: side.flow.stageId, seed: side.flow.matchSeed }),
+        config,
         quality: 'low',
         gameRenderer: renderer,
         plans: planInputs('pvp', 'p1_first', { touch: true, localSlot: side.flow.localSlot }),
         deps: sessionDeps,
-        lockstep,
+        ...(lockstep ? { lockstep } : {}),
+        ...(room ? { room } : {}),
       }).then(
         (loaded) => {
           if (token !== loadToken) {
@@ -249,9 +268,9 @@ export function createLanRig(options: { host?: SideOptions; guest?: SideOptions;
 
     (side as { lan: LanController }).lan = createLanController(
       {
-        createHost: sideOptions.createHost ?? ((opts) => createLanHost(opts)),
-        joinHost: (code, opts) => joinLanHost(code, opts),
+        createHost: sideOptions.createHost,
         random: () => (seedCounter += 7919),
+        now: () => rtc.clock.now(),
         build: sideOptions.build ?? 'test-build',
         timers: rtc.clock,
         peerOptions,
@@ -269,6 +288,7 @@ export function createLanRig(options: { host?: SideOptions; guest?: SideOptions;
 
   rig.host = makeSide('host', options.host);
   rig.guest = makeSide('guest', options.guest);
+  rig.guests = [rig.guest];
 
   rig.settle = async () => {
     for (let i = 0; i < 40; i += 1) await Promise.resolve();
@@ -277,24 +297,39 @@ export function createLanRig(options: { host?: SideOptions; guest?: SideOptions;
   rig.run = (frames, msPerFrame = 16) => {
     for (let i = 0; i < frames; i += 1) {
       rig.host.frame();
-      rig.guest.frame();
+      for (const guest of rig.guests) guest.frame();
       rtc.clock.advance(msPerFrame);
     }
   };
+  rig.openLobby = (side) => {
+    side.intent({ type: 'open_mode_select' });
+    side.intent({ type: 'select_mode', mode: 'pvp', aiDifficulty: null });
+  };
+  rig.pair = async (seat, side) => {
+    const guest = side ?? makeSide('guest');
+    if (!rig.guests.includes(guest)) rig.guests.push(guest);
+    if (guest.flow.screen === 'title') rig.openLobby(guest);
+    rig.host.intent({ type: 'lan_open_seat', seat });
+    await rig.settle();
+    guest.intent({ type: 'lan_join' });
+    guest.intent({ type: 'lan_submit_code', text: rig.host.lobby.localCode ?? '' });
+    await rig.settle();
+    pairing = guest;
+    rig.host.intent({ type: 'lan_submit_code', text: guest.lobby.localCode ?? '' });
+    await rig.settle();
+    pairing = null;
+    rig.advance(rig.delayMs * 4 + 1);
+    await rig.settle();
+    return guest;
+  };
+  rig.startSelect = () => {
+    rig.host.intent({ type: 'lan_start_select' });
+    rig.advance(rig.delayMs + 1);
+  };
   rig.connect = async () => {
-    for (const side of [rig.host, rig.guest]) {
-      side.intent({ type: 'open_mode_select' });
-      side.intent({ type: 'select_mode', mode: 'pvp', aiDifficulty: null });
-    }
+    rig.openLobby(rig.host);
     rig.host.intent({ type: 'lan_create' });
-    await rig.settle();
-    rig.guest.intent({ type: 'lan_join' });
-    rig.guest.intent({ type: 'lan_submit_code', text: rig.host.lobby.localCode ?? '' });
-    await rig.settle();
-    rig.host.intent({ type: 'lan_submit_code', text: rig.guest.lobby.localCode ?? '' });
-    await rig.settle();
-    rig.advance(rig.delayMs * 2 + 1);
-    await rig.settle();
+    await rig.pair(1, rig.guest);
   };
   rig.lockFighters = (hostFighter = 'chef', guestFighter = 'police') => {
     rig.guest.intent({ type: 'lan_select_lock', fighterId: guestFighter, locked: true });
@@ -311,9 +346,11 @@ export function createLanRig(options: { host?: SideOptions; guest?: SideOptions;
   };
   rig.dispose = () => {
     rig.host.lan.dispose();
-    rig.guest.lan.dispose();
     rig.host.session?.dispose();
-    rig.guest.session?.dispose();
+    for (const guest of rig.guests) {
+      guest.lan.dispose();
+      guest.session?.dispose();
+    }
   };
   return rig as LanRig;
 }

@@ -4,17 +4,18 @@
 
 import {
   forwardFromYaw,
+  MAX_BATTLE_FIGHTERS,
   isAttackAction,
   yawFromDirection,
 } from '../types/combat';
 import type {
   ActionState,
-  CombatEvent,
+  FighterSlot,
+  MultiCombatEvent as CombatEvent,
   HitReaction,
   HitSource,
   ImpactStrength,
   MoveId,
-  PlayerSlot,
   ProjectileKind,
   ProjectileState,
   StatusEffectKind,
@@ -26,7 +27,7 @@ import {
   syncActionProgress,
 } from './actions';
 import { CORE_CONSTANTS, makeFeedback } from './constants';
-import type { InternalFighter } from './fighter';
+import { isOpponent, type InternalFighter } from './fighter';
 import {
   checkHitWindowGeometry,
   checkProjectileGeometry,
@@ -45,7 +46,7 @@ import {
   onExpansionHitTaken,
   onExpansionMeleeContact,
 } from './mechanics';
-import { endProjectile, spawnProjectile } from './projectiles';
+import { detonateFlashbang, endProjectile, spawnProjectile } from './projectiles';
 import type { ProjectileIdAllocator } from './projectiles';
 import type { ProjectileMeta } from './fighter';
 import {
@@ -58,8 +59,8 @@ import {
 import { spawnGroundZone } from './zones';
 
 interface PendingHit {
-  attackerSlot: PlayerSlot;
-  defenderSlot: PlayerSlot;
+  attackerSlot: FighterSlot;
+  defenderSlot: FighterSlot;
   source: HitSource;
   moveId: MoveId;
   isSkillOrUlt: boolean;
@@ -104,6 +105,9 @@ interface DefenderPreSnapshot {
   inCounterStance: boolean;
   grounded: boolean;
   facingYaw: number;
+  position: Readonly<Vec3>;
+  verticalVelocity: number;
+  superArmor: boolean;
 }
 
 function takePreSnapshot(internal: InternalFighter): DefenderPreSnapshot {
@@ -120,6 +124,9 @@ function takePreSnapshot(internal: InternalFighter): DefenderPreSnapshot {
     inCounterStance,
     grounded: f.grounded,
     facingYaw: f.facingYaw,
+    position: cloneVec3(f.position),
+    verticalVelocity: f.velocity.y,
+    superArmor: hasStatus(f, 'super_armor'),
   };
 }
 
@@ -207,8 +214,9 @@ function collectMeleeHits(
   tick: number,
   events: CombatEvent[],
   out: PendingHit[],
+  duel: boolean,
 ): void {
-  if (attacker.inHitstopThisTick) return;
+  if (attacker.inHitstopThisTick || attacker.state.eliminated) return;
   const att = attacker.state;
   const def = defender.state;
   const move = attacker.activeMoveData;
@@ -245,9 +253,10 @@ function collectMeleeHits(
       });
     }
 
-    const maxHits = w.maxHits ?? 1;
+    const maxHits = duel ? w.maxHits ?? 1 : 1;
     const interval = w.hitInterval ?? 1;
-    const rec = attacker.hitRecords.get(wi);
+    const recordKey = wi * MAX_BATTLE_FIGHTERS + def.slot;
+    const rec = attacker.hitRecords.get(recordKey);
     if (rec && (rec.count >= maxHits || frame - rec.lastActionFrame < interval)) {
       continue;
     }
@@ -274,7 +283,7 @@ function collectMeleeHits(
 
     if (!hit) continue;
 
-    attacker.hitRecords.set(wi, {
+    attacker.hitRecords.set(recordKey, {
       count: (rec?.count ?? 0) + 1,
       lastActionFrame: frame,
     });
@@ -313,7 +322,7 @@ function collectMeleeHits(
       launchVy: w.launchVy,
       guardBreak: w.guardBreak === true,
       unblockable: w.unblockable === true,
-      lockTrigger: w.lockTrigger === true,
+      lockTrigger: w.lockTrigger === true && (duel || att.targetSlot === def.slot),
       requiresLock: w.requiresLock === true,
       isFinalLockedHit: w.requiresLock === true && wi === lastLockedWindowIdx,
       contactPoint,
@@ -347,7 +356,7 @@ function scaleVec(v: Vec3, k: number): Vec3 {
 }
 
 /** 投射物每段命中參數（SPEC §6.5、docs/expansion-12-spec.md §4.3）。 */
-function projectileHitParams(proj: ProjectileState, meta: ProjectileMeta, dir: Vec3): ProjectileHitParams {
+function projectileHitParams(proj: ProjectileState<FighterSlot>, meta: ProjectileMeta, dir: Vec3): ProjectileHitParams {
   const isFinalHit = proj.hitsRemaining === 1;
   switch (proj.kind) {
     case 'oil_splash':
@@ -498,58 +507,99 @@ function projectileHitParams(proj: ProjectileState, meta: ProjectileMeta, dir: V
   }
 }
 
-function collectProjectileHits(
+function projectileContact(
+  proj: ProjectileState<FighterSlot>,
+  defender: InternalFighter,
+  snapshot: DefenderPreSnapshot,
+): Vec3 | undefined {
+  // A projectile can advance past a fighter in hitstop, but cannot hit that fighter again yet.
+  if (defender.inHitstopThisTick) return;
+  if (!snapshot.inCounterStance && isDefenderUnhittable(defender)) return;
+  const geom = checkProjectileGeometry(proj, defender.state);
+  return geom.hit ? geom.contactPoint : undefined;
+}
+
+function makeProjectileHit(
   attacker: InternalFighter,
   defender: InternalFighter,
-  defSnap: DefenderPreSnapshot,
-  out: PendingHit[],
-): void {
-  // 守方頓幀中投射物暫停，不再重複命中
-  if (defender.inHitstopThisTick) return;
+  proj: ProjectileState<FighterSlot>,
+  meta: ProjectileMeta,
+  contactPoint: Vec3,
+): PendingHit {
   const att = attacker.state;
   const def = defender.state;
+  const fwd = forwardFromYaw(att.facingYaw);
+  const dirXZ = normalizeXZ(proj.velocity.x, proj.velocity.z, fwd.x, fwd.z);
+  const dir: Vec3 = { x: dirXZ.x, y: 0, z: dirXZ.z };
+  // 爆閃中的 flashbang 已停住：方向改為爆心 → 守方
+  const hitDir =
+    proj.kind === 'flashbang' && meta.detonating
+      ? (() => {
+          const d = normalizeXZ(def.position.x - proj.position.x, def.position.z - proj.position.z, dir.x, dir.z);
+          return { x: d.x, y: 0, z: d.z };
+        })()
+      : dir;
+  const params = projectileHitParams(proj, meta, hitDir);
 
-  for (const proj of att.projectiles) {
+  return {
+    attackerSlot: att.slot,
+    defenderSlot: def.slot,
+    source: 'projectile',
+    moveId: meta.moveId,
+    isSkillOrUlt: true,
+    guardBreak: false,
+    unblockable: false,
+    lockTrigger: false,
+    requiresLock: false,
+    isFinalLockedHit: false,
+    contactPoint,
+    threatOrigin: cloneVec3(proj.position),
+    hitDirection: hitDir,
+    projectileId: proj.id,
+    projectileKind: proj.kind,
+    projectileWeak: meta.weak,
+    projectileVelocity: cloneVec3(proj.velocity),
+    ...params,
+  };
+}
+
+function collectProjectileHits(
+  attacker: InternalFighter,
+  fighters: readonly InternalFighter[],
+  snapshots: readonly DefenderPreSnapshot[],
+  out: PendingHit[],
+): void {
+  if (!attacker.state.projectiles.length) return;
+
+  const opponents = fighters.filter((defender) => isOpponent(attacker, defender));
+  for (const proj of attacker.state.projectiles) {
     const meta = attacker.projectileMeta.get(proj.id);
     if (!meta || proj.hitsRemaining <= 0 || meta.hitCooldown > 0) continue;
-    if (!defSnap.inCounterStance && isDefenderUnhittable(defender)) continue;
 
-    const geom = checkProjectileGeometry(proj, def);
-    if (!geom.hit) continue;
+    if (fighters.length > 2 && proj.kind === 'flashbang' && !meta.detonating &&
+      opponents.some((defender) => projectileContact(proj, defender, snapshots[defender.state.slot]!))) {
+      detonateFlashbang(proj, meta, 'hit');
+    }
 
-    const fwd = forwardFromYaw(att.facingYaw);
-    const dirXZ = normalizeXZ(proj.velocity.x, proj.velocity.z, fwd.x, fwd.z);
-    const dir: Vec3 = { x: dirXZ.x, y: 0, z: dirXZ.z };
-    // 爆閃中的 flashbang 已停住：方向改為爆心 → 守方
-    const hitDir =
-      proj.kind === 'flashbang' && meta.detonating
-        ? (() => {
-            const d = normalizeXZ(def.position.x - proj.position.x, def.position.z - proj.position.z, dir.x, dir.z);
-            return { x: d.x, y: 0, z: d.z };
-          })()
-        : dir;
-    const params = projectileHitParams(proj, meta, hitDir);
-
-    out.push({
-      attackerSlot: att.slot,
-      defenderSlot: def.slot,
-      source: 'projectile',
-      moveId: meta.moveId,
-      isSkillOrUlt: true,
-      guardBreak: false,
-      unblockable: false,
-      lockTrigger: false,
-      requiresLock: false,
-      isFinalLockedHit: false,
-      contactPoint: geom.contactPoint,
-      threatOrigin: cloneVec3(proj.position),
-      hitDirection: hitDir,
-      projectileId: proj.id,
-      projectileKind: proj.kind,
-      projectileWeak: meta.weak,
-      projectileVelocity: cloneVec3(proj.velocity),
-      ...params,
-    });
+    // One pass per projectile segment gives each defender at most one contact.
+    const single = proj.kind === 'oil_splash' || proj.kind === 'arc_bolt' || proj.kind === 'cryo_flask';
+    let nearest: PendingHit | undefined;
+    let distance = Infinity;
+    for (const defender of opponents) {
+      const contactPoint = projectileContact(proj, defender, snapshots[defender.state.slot]!);
+      if (!contactPoint) continue;
+      if (!single) {
+        out.push(makeProjectileHit(attacker, defender, proj, meta, contactPoint));
+      } else {
+        const pos = defender.state.position;
+        const next = Math.hypot(pos.x - proj.position.x, pos.z - proj.position.z);
+        if (next < distance) {
+          nearest = makeProjectileHit(attacker, defender, proj, meta, contactPoint);
+          distance = next;
+        }
+      }
+    }
+    if (nearest) out.push(nearest);
   }
 }
 
@@ -610,32 +660,56 @@ function consumeProjectileHit(
   }
 }
 
-/** 步驟 7–8：先收集雙方本 tick 全部命中，再統一結算（支援互換傷害 trade）。 */
+const REACTION_RANK: Readonly<Record<HitReaction, number>> = {
+  hit_light: 1,
+  hit_heavy: 2,
+  knockdown: 3,
+  launch: 4,
+};
+
+function applyDamage(defender: InternalFighter, amount: number, by: FighterSlot): void {
+  if (amount > 0 && defender.state.hp > 0) defender.lastDamagedBy = by;
+  defender.state.hp = Math.max(0, defender.state.hp - amount);
+}
+
+/** 步驟 7–8：先收集本 tick 全部命中，再依攻守欄位統一結算。 */
 export function resolveCombatHits(
-  fighters: readonly [InternalFighter, InternalFighter],
+  fighters: readonly InternalFighter[],
   allocator: ProjectileIdAllocator,
   tick: number,
   events: CombatEvent[],
-): void {
-  const snaps: readonly [DefenderPreSnapshot, DefenderPreSnapshot] = [
-    takePreSnapshot(fighters[0]),
-    takePreSnapshot(fighters[1]),
-  ];
-
+): boolean {
+  const snaps = fighters.map(takePreSnapshot);
   const pending: PendingHit[] = [];
+  const duel = fighters.length === 2;
 
-  // 先 slot 0 再 slot 1 收集命中
-  collectMeleeHits(fighters[0], fighters[1], snaps[1], tick, events, pending);
-  collectProjectileHits(fighters[0], fighters[1], snaps[1], pending);
-  collectMeleeHits(fighters[1], fighters[0], snaps[0], tick, events, pending);
-  collectProjectileHits(fighters[1], fighters[0], snaps[0], pending);
+  for (const attacker of fighters) {
+    for (const defender of fighters) {
+      if (!isOpponent(attacker, defender)) continue;
+      collectMeleeHits(attacker, defender, snaps[defender.state.slot]!, tick, events, pending, duel);
+    }
+    collectProjectileHits(attacker, fighters, snaps, pending);
+  }
+  if (!duel) {
+    pending.sort((a, b) => a.attackerSlot - b.attackerSlot || a.defenderSlot - b.defenderSlot);
+  }
+  const usedProjectiles = new Set<number>();
+  const reactions: number[] = [];
+  const sameTickLocks: (InternalFighter | undefined)[] = [];
+  let groundedByLock = false;
+  const consume = (attacker: InternalFighter, id: number | undefined, reason: 'hit' | 'guarded'): void => {
+    if (id === undefined || usedProjectiles.has(id)) return;
+    usedProjectiles.add(id);
+    consumeProjectileHit(attacker, id, reason, allocator, tick, events);
+  };
 
   for (const h of pending) {
-    const attacker = fighters[h.attackerSlot];
-    const defender = fighters[h.defenderSlot];
-    const defSnap = snaps[h.defenderSlot];
+    const attacker = fighters[h.attackerSlot]!;
+    const defender = fighters[h.defenderSlot]!;
+    const defSnap = snaps[h.defenderSlot]!;
     const att = attacker.state;
     const def = defender.state;
+    if (!duel && defender.juggleInvulnerable && !h.requiresLock) continue;
 
     // 1. 反制架式（SPEC §5.2 外科醫師必殺；docs/expansion-12-spec.md §2.3 警員防線反制、咖啡師旋風打發）
     if (defSnap.inCounterStance && !h.requiresLock) {
@@ -659,7 +733,7 @@ export function resolveCombatHits(
           );
         }
       }
-      consumeProjectileHit(attacker, h.projectileId, 'hit', allocator, tick, events);
+      consume(attacker, h.projectileId, 'hit');
       continue;
     }
 
@@ -669,8 +743,9 @@ export function resolveCombatHits(
     const isUnblockable = h.unblockable || (h.lockTrigger && attacker.counterTriggered);
     let guarded = false;
     if (defSnap.actionState === 'guard' && !isUnblockable && !h.requiresLock) {
-      let dx = h.threatOrigin.x - def.position.x;
-      let dz = h.threatOrigin.z - def.position.z;
+      const position = duel ? def.position : defSnap.position;
+      let dx = h.threatOrigin.x - position.x;
+      let dz = h.threatOrigin.z - position.z;
       if (Math.hypot(dx, dz) <= 1e-6) {
         dx = -h.hitDirection.x;
         dz = -h.hitDirection.z;
@@ -697,7 +772,7 @@ export function resolveCombatHits(
         guardDamage *= CORE_CONSTANTS.POLICE_RIOT_GUARD_DAMAGE_TAKEN_RATIO;
       }
       guardDamage = Math.round(guardDamage * fortify);
-      def.hp = Math.max(0, def.hp - chipDamage);
+      applyDamage(defender, chipDamage, att.slot);
       def.guard = Math.max(0, def.guard - guardDamage);
       defender.framesSinceGuardDamage = 0;
       if (stillGuarding) {
@@ -760,12 +835,12 @@ export function resolveCombatHits(
         syncActionProgress(attacker);
       }
 
-      consumeProjectileHit(attacker, h.projectileId, 'guarded', allocator, tick, events);
+      consume(attacker, h.projectileId, 'guarded');
       continue;
     }
 
     // 3. 霸體吸收判定（必殺技可擊破霸體，SPEC §5.3 & §6.3）
-    if (!h.isUltimate && hasStatus(def, 'super_armor')) {
+    if (!h.isUltimate && (duel ? hasStatus(def, 'super_armor') : defSnap.superArmor)) {
       // 安全帽耐久只作用於建築工人；其他職業霸體不消耗機制（absorbWithWorkerHelmet 內判斷）
       const survived = absorbWithWorkerHelmet(defender, h.rawDamage, tick, events);
       if (survived) {
@@ -774,7 +849,7 @@ export function resolveCombatHits(
         const armorMove = defender.activeMoveData;
         const ratio = armorMove?.armorDamageRatio ?? CORE_CONSTANTS.DEFAULT_ARMOR_DAMAGE_RATIO;
         const dmg = Math.round(h.rawDamage * ratio * incomingDamageFactor(def));
-        def.hp = Math.max(0, def.hp - dmg);
+        applyDamage(defender, dmg, att.slot);
 
         addMeter(attacker, dmg * CORE_CONSTANTS.METER_ON_HIT, tick, events);
         addMeter(defender, dmg * CORE_CONSTANTS.METER_ON_TAKEN, tick, events);
@@ -805,7 +880,7 @@ export function resolveCombatHits(
           syncSuperArmorStatus(defender, tick, events);
         }
 
-        consumeProjectileHit(attacker, h.projectileId, 'hit', allocator, tick, events);
+        consume(attacker, h.projectileId, 'hit');
         continue;
       }
       // 耐久歸零：霸體已失效，該擊照常結算
@@ -823,13 +898,14 @@ export function resolveCombatHits(
     if (isStanceCounter) attacker.counterArmed = false;
 
     const continuesCombo = defSnap.inReaction || isReactionAction(def.action.state);
-    if (continuesCombo) {
+    if (continuesCombo && (duel || attacker.comboTarget === def.slot)) {
       att.combo.hits += 1;
     } else {
       att.combo.hits = 1;
       att.combo.damage = 0;
     }
 
+    attacker.comboTarget = def.slot;
     const n = att.combo.hits;
     const counterMult = !counter
       ? 1
@@ -842,7 +918,7 @@ export function resolveCombatHits(
     const comboScale = n <= 2 ? 1 : Math.max(minScale, 1 - CORE_CONSTANTS.COMBO_SCALING_STEP * (n - 2));
 
     const finalDamage = Math.round(h.rawDamage * counterMult * comboScale * incomingDamageFactor(def));
-    def.hp = Math.max(0, def.hp - finalDamage);
+    applyDamage(defender, finalDamage, att.slot);
     att.combo.damage += finalDamage;
 
     if (h.source === 'melee') {
@@ -851,7 +927,7 @@ export function resolveCombatHits(
     }
 
     // 氣量（必殺技命中不回氣）
-    if (!h.isUltimate) {
+    if (!h.isUltimate && !att.eliminated) {
       addMeter(attacker, finalDamage * CORE_CONSTANTS.METER_ON_HIT, tick, events);
     }
     addMeter(defender, finalDamage * CORE_CONSTANTS.METER_ON_TAKEN, tick, events);
@@ -876,9 +952,19 @@ export function resolveCombatHits(
     // 守方被打斷時解除守方原本可能持有的必殺鎖定
     defender.ultimateLockedTarget = null;
 
-    // 必殺鎖定管理
-    if (h.lockTrigger) {
+    // 必殺鎖定管理。較強受擊反應可蓋過本 tick 較早套用的鎖定。
+    const rank = REACTION_RANK[h.reaction];
+    const controlsReaction = duel || rank > (reactions[def.slot] ?? 0);
+    const previousLocker = sameTickLocks[def.slot];
+    if (!duel && controlsReaction && previousLocker?.ultimateLockedTarget === def.slot) {
+      previousLocker.ultimateLockedTarget = null;
+    }
+    const canLock = h.lockTrigger && (duel ||
+      (controlsReaction && att.action.moveId === h.moveId && attacker.ultimateLockedTarget === null &&
+       !fighters.some((other) => other.ultimateLockedTarget === def.slot)));
+    if (canLock) {
       attacker.ultimateLockedTarget = def.slot;
+      sameTickLocks[def.slot] = attacker;
     }
     if (h.isFinalLockedHit) {
       attacker.ultimateLockedTarget = null;
@@ -899,45 +985,49 @@ export function resolveCombatHits(
     }
 
     // 進入受擊反應與速度
-    if (attacker.ultimateLockedTarget === def.slot) {
-      enterAction(defender, 'hit_heavy', null, 60);
-      def.stunFrames = 60;
-      def.grounded = true;
-      def.position.y = 0;
-      def.velocity.x = 0;
-      def.velocity.y = 0;
-      def.velocity.z = 0;
-    } else if (h.reaction === 'launch' || wasAirborneKnockdown) {
-      enterAction(defender, 'knockdown', null, CORE_CONSTANTS.KNOCKDOWN_TOTAL_FRAMES);
-      def.stunFrames = 0;
-      def.grounded = false;
-      const vy =
-        h.reaction === 'launch'
-          ? (h.launchVy ?? CORE_CONSTANTS.LAUNCH_VY)
-          : Math.max(def.velocity.y, CORE_CONSTANTS.JUGGLE_POP_VY);
-      const vh = h.launchVh ?? (h.knockback > 0 ? h.knockback : CORE_CONSTANTS.LAUNCH_VH);
-      def.velocity.x = h.hitDirection.x * vh;
-      def.velocity.y = vy;
-      def.velocity.z = h.hitDirection.z * vh;
-    } else if (h.reaction === 'knockdown') {
-      enterAction(defender, 'knockdown', null, CORE_CONSTANTS.KNOCKDOWN_TOTAL_FRAMES);
-      def.stunFrames = 0;
-      def.grounded = false;
-      const vh = h.knockback > 0 ? h.knockback : CORE_CONSTANTS.KNOCKDOWN_VH;
-      def.velocity.x = h.hitDirection.x * vh;
-      def.velocity.y = CORE_CONSTANTS.KNOCKDOWN_VY;
-      def.velocity.z = h.hitDirection.z * vh;
-    } else {
-      const stun = h.hitstun + (counter ? CORE_CONSTANTS.COUNTER_HITSTUN_BONUS : 0);
-      enterAction(defender, h.reaction, null, stun);
-      def.stunFrames = stun;
-
-      if (h.pushVelocity) {
-        def.velocity.x = h.pushVelocity.x;
-        def.velocity.z = h.pushVelocity.z;
+    if (controlsReaction) {
+      reactions[def.slot] = rank;
+      if (attacker.ultimateLockedTarget === def.slot) {
+        groundedByLock ||= !def.grounded;
+        enterAction(defender, 'hit_heavy', null, 60);
+        def.stunFrames = 60;
+        def.grounded = true;
+        def.position.y = 0;
+        def.velocity.x = 0;
+        def.velocity.y = 0;
+        def.velocity.z = 0;
+      } else if (h.reaction === 'launch' || wasAirborneKnockdown) {
+        enterAction(defender, 'knockdown', null, CORE_CONSTANTS.KNOCKDOWN_TOTAL_FRAMES);
+        def.stunFrames = 0;
+        def.grounded = false;
+        const vy =
+          h.reaction === 'launch'
+            ? (h.launchVy ?? CORE_CONSTANTS.LAUNCH_VY)
+            : Math.max(duel ? def.velocity.y : defSnap.verticalVelocity, CORE_CONSTANTS.JUGGLE_POP_VY);
+        const vh = h.launchVh ?? (h.knockback > 0 ? h.knockback : CORE_CONSTANTS.LAUNCH_VH);
+        def.velocity.x = h.hitDirection.x * vh;
+        def.velocity.y = vy;
+        def.velocity.z = h.hitDirection.z * vh;
+      } else if (h.reaction === 'knockdown') {
+        enterAction(defender, 'knockdown', null, CORE_CONSTANTS.KNOCKDOWN_TOTAL_FRAMES);
+        def.stunFrames = 0;
+        def.grounded = false;
+        const vh = h.knockback > 0 ? h.knockback : CORE_CONSTANTS.KNOCKDOWN_VH;
+        def.velocity.x = h.hitDirection.x * vh;
+        def.velocity.y = CORE_CONSTANTS.KNOCKDOWN_VY;
+        def.velocity.z = h.hitDirection.z * vh;
       } else {
-        def.velocity.x = h.hitDirection.x * h.knockback;
-        def.velocity.z = h.hitDirection.z * h.knockback;
+        const stun = h.hitstun + (counter ? CORE_CONSTANTS.COUNTER_HITSTUN_BONUS : 0);
+        enterAction(defender, h.reaction, null, stun);
+        def.stunFrames = stun;
+
+        if (h.pushVelocity) {
+          def.velocity.x = h.pushVelocity.x;
+          def.velocity.z = h.pushVelocity.z;
+        } else {
+          def.velocity.x = h.hitDirection.x * h.knockback;
+          def.velocity.z = h.hitDirection.z * h.knockback;
+        }
       }
     }
 
@@ -972,6 +1062,7 @@ export function resolveCombatHits(
       feedback,
     });
 
-    consumeProjectileHit(attacker, h.projectileId, 'hit', allocator, tick, events);
+    consume(attacker, h.projectileId, 'hit');
   }
+  return !duel && groundedByLock;
 }

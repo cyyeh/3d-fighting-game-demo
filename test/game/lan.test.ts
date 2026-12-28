@@ -1,11 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { NetError, hashMatchState } from '../../src/net/index';
-import type { MatchState } from '../../src/types/combat';
-import { INITIAL_FLOW } from '../../src/game/flow';
+import { GUEST_SEAT_INDICES, type BattleFormat, type MatchState } from '../../src/types/combat';
+import { buildMatchSummary, createMatchStats } from '../../src/game/summary';
 import {
-  LAN_READY_TIMEOUT_MS,
   LAN_WAIT_HINT_STEPS,
-  createLanController,
+  LAN_READY_TIMEOUT_MS,
   resolveSubmittedCode,
 } from '../../src/game/lan';
 import { createLanRig, scriptedInput, type LanRig, type Side } from './lanHarness';
@@ -17,6 +16,7 @@ const screens = (rig: LanRig): string[] => both(rig).map((side) => side.flow.scr
 async function battleRig(options: Parameters<typeof createLanRig>[0] = {}): Promise<LanRig> {
   const rig = createLanRig(options);
   await rig.connect();
+  rig.startSelect();
   rig.lockFighters();
   await rig.startBattle();
   expect(screens(rig)).toEqual(['battle', 'battle']);
@@ -75,82 +75,16 @@ describe('區網大廳', () => {
       localCode: null,
       matchId: null,
       lastError: null,
+      room: null,
     });
     expect(rig.host.lobby).toEqual({ step: 'choose', role: null, localCode: null, expects: null, error: null });
     expect(rig.host.status).toBeNull();
     expect(rig.host.lan.driver).toBeNull();
-    // 非區網流程：lan_* 意圖被吞掉，其餘照常交給流程。
-    expect(rig.host.lan.handleIntent({ type: 'lan_create' })).toBe(true);
+    // 非區網流程不啟動房間控制器。
+    expect(rig.host.lan.handleIntent({ type: 'lan_create' })).toBe(false);
     expect(rig.host.lan.handleIntent({ type: 'open_mode_select' })).toBe(false);
     expect(rig.host.lobby.step).toBe('choose');
     rig.dispose();
-  });
-
-  it('建立房間 → Offer；加入房間 → 貼 Offer → Answer；房主貼 Answer → 雙方連線並進選角（localSlot 0／1）', async () => {
-    const rig = createLanRig({ delayMs: 5 });
-    const { host, guest } = rig;
-    for (const side of both(rig)) {
-      side.intent({ type: 'open_mode_select' });
-      side.intent({ type: 'select_mode', mode: 'pvp', aiDifficulty: null });
-      expect(side.flow.screen).toBe('lan_lobby');
-    }
-
-    host.intent({ type: 'lan_create' });
-    expect(host.lobby).toMatchObject({ step: 'host_gathering', role: 'host', localCode: null, expects: null });
-    expect(host.lan.snapshot().connectionState).toBe('gathering');
-    await rig.settle();
-    expect(host.lobby).toMatchObject({ step: 'host_offer', role: 'host', expects: 'answer', error: null });
-    expect(host.lobby.localCode?.startsWith('AR1O.')).toBe(true);
-    expect(host.lan.snapshot()).toMatchObject({
-      role: 'host',
-      connectionState: 'awaiting_answer',
-      dataChannelState: 'connecting',
-      localCode: host.lobby.localCode,
-    });
-
-    guest.intent({ type: 'lan_join' });
-    expect(guest.lobby).toMatchObject({ step: 'guest_scan', role: 'guest', localCode: null, expects: 'offer' });
-    guest.intent({ type: 'lan_submit_code', text: `掃到的網址 https://example.test/#${host.lobby.localCode}` });
-    expect(guest.lobby.step).toBe('guest_gathering');
-    await rig.settle();
-    expect(guest.lobby).toMatchObject({ step: 'guest_answer', expects: null, error: null });
-    expect(guest.lobby.localCode?.startsWith('AR1A.')).toBe(true);
-    expect(guest.lan.snapshot()).toMatchObject({ role: 'guest', connectionState: 'connecting', dataChannelState: 'connecting' });
-
-    host.intent({ type: 'lan_submit_code', text: guest.lobby.localCode ?? '' });
-    expect(host.lobby.step).toBe('host_connecting');
-    expect(host.lan.snapshot().connectionState).toBe('connecting');
-    await rig.settle();
-    // DataChannel 已開、hello 握手還在路上：仍在大廳等待。
-    expect(screens(rig)).toEqual(['lan_lobby', 'lan_lobby']);
-    expect(host.lobby.step).toBe('host_connecting');
-    rig.advance(6);
-
-    expect(screens(rig)).toEqual(['character_select', 'character_select']);
-    expect(host.flow.localSlot).toBe(0);
-    expect(guest.flow.localSlot).toBe(1);
-    expect(host.lobby.step).toBe('connected');
-    expect(host.status).toMatchObject({
-      role: 'host',
-      localSlot: 0,
-      connection: 'open',
-      inputDelayFrames: 3,
-      remoteSelect: { cursor: null, locked: false },
-      stageCursor: null,
-      wait: 'none',
-      pausedBy: null,
-      votes: [null, null],
-    });
-    expect(guest.status).toMatchObject({ role: 'guest', localSlot: 1, connection: 'open' });
-    expect(host.lan.snapshot()).toMatchObject({ connectionState: 'open', dataChannelState: 'open', localSlot: 0, localCode: null });
-    expect(guest.lan.snapshot()).toMatchObject({ connectionState: 'open', dataChannelState: 'open', localSlot: 1 });
-    // 先推狀態再換頁：UI 建立選角畫面時已拿到 LanStatus。
-    expect(host.statuses.length).toBeGreaterThanOrEqual(1);
-    expect(host.flowEvents.at(-1)).toEqual({ type: 'lan_connected', localSlot: 0 });
-    // 連線碼只含區網直連資訊：factory 一律收到空的 iceServers。
-    expect(rig.rtc.configs).toEqual([{ iceServers: [] }, { iceServers: [] }]);
-    rig.dispose();
-    expectNoLeak(rig);
   });
 
   it('連線碼貼錯／貼反是可恢復錯誤：步驟與房間保留（不重建 peer），改貼正確的碼即可連線', async () => {
@@ -191,7 +125,7 @@ describe('區網大廳', () => {
     host.intent({ type: 'lan_submit_code', text: answer });
     expect(host.lobby.error).toBeNull();
     await rig.settle();
-    expect(screens(rig)).toEqual(['character_select', 'character_select']);
+    expect(screens(rig)).toEqual(['lan_lobby', 'lan_lobby']);
     expect(host.lan.snapshot().lastError).toBeNull();
     rig.dispose();
     expectNoLeak(rig);
@@ -226,7 +160,7 @@ describe('區網大廳', () => {
     // 新 Answer 仍可與房主目前的 Offer 連線。
     host.intent({ type: 'lan_submit_code', text: guest.lobby.localCode ?? '' });
     await rig.settle();
-    expect(screens(rig)).toEqual(['character_select', 'character_select']);
+    expect(screens(rig)).toEqual(['lan_lobby', 'lan_lobby']);
 
     // 收集途中重設：過期的 createLanHost 結果會被釋放，不會復活。
     const other = createLanRig();
@@ -296,7 +230,7 @@ describe('區網大廳', () => {
 
   it('環境不支援 WebRTC 與雙方版本不同：failed 並帶對應錯誤碼', async () => {
     const unsupported = createLanRig({
-      host: { createHost: () => Promise.reject(new NetError('webrtc_unsupported')) },
+      host: { createHost: () => { throw new NetError('webrtc_unsupported'); } },
     });
     unsupported.host.intent({ type: 'open_mode_select' });
     unsupported.host.intent({ type: 'select_mode', mode: 'pvp', aiDifficulty: null });
@@ -304,7 +238,7 @@ describe('區網大廳', () => {
     await unsupported.settle();
     expect(unsupported.host.lobby).toMatchObject({ step: 'failed', role: 'host' });
     expect(unsupported.host.lobby.error).toMatchObject({ code: 'webrtc_unsupported', category: 'environment', recoverable: false });
-    expect(unsupported.host.lan.snapshot().dataChannelState).toBe('none');
+    expect(unsupported.host.lan.snapshot().dataChannelState).toBe('closed');
     unsupported.dispose();
 
     const mismatch = createLanRig({ delayMs: 5, host: { build: 'index-aaa.js' }, guest: { build: 'index-bbb.js' } });
@@ -323,6 +257,7 @@ describe('雙端同步選角與選場地（房主權威）', () => {
   it('游標與鎖定即時同步到對手；只有本機欄位可操作，鎖定後游標不再移動', async () => {
     const rig = createLanRig({ delayMs: 5 });
     await rig.connect();
+    rig.startSelect();
     const { host, guest } = rig;
 
     host.intent({ type: 'lan_select_cursor', fighterId: 'chef' });
@@ -356,6 +291,7 @@ describe('雙端同步選角與選場地（房主權威）', () => {
     ] as const) {
       const rig = createLanRig({ delayMs: 5 });
       await rig.connect();
+      rig.startSelect();
       const { host, guest } = rig;
       host.intent({ type: 'lan_select_lock', fighterId: hostFighter, locked: true });
       rig.advance(6);
@@ -374,19 +310,20 @@ describe('雙端同步選角與選場地（房主權威）', () => {
   it('競態：加入方在房主換頁的同一刻解除鎖定 → 房主退回選角，兩端最終一致且可重新鎖定', async () => {
     const rig = createLanRig({ delayMs: 20 });
     await rig.connect();
+    rig.startSelect();
     const { host, guest } = rig;
     guest.intent({ type: 'lan_select_lock', fighterId: 'police', locked: true });
     rig.advance(21);
     host.intent({ type: 'lan_select_lock', fighterId: 'chef', locked: true });
-    expect(host.flow.screen).toBe('stage_select'); // 房主已換頁，return_to 還在路上
+    expect(host.flow.screen).toBe('stage_select'); // 新名冊仍在路上
     guest.intent({ type: 'lan_select_lock', fighterId: 'police', locked: false });
     rig.advance(21);
-    // 加入方收到 return_to 時已解除：不跟進；房主收到解除：退回選角。
-    expect(screens(rig)).toEqual(['character_select', 'character_select']);
+    // 房主收到解除並發布新名冊，加入方收到後跟隨回選角。
+    expect(host.flow.screen).toBe('character_select');
     rig.advance(100);
     expect(screens(rig)).toEqual(['character_select', 'character_select']);
     expect(host.status?.remoteSelect.locked).toBe(false);
-    expect(guest.status?.remoteSelect.locked).toBe(false);
+    expect(guest.status?.remoteSelect.locked).toBe(true);
 
     rig.lockFighters('chef', 'boxer');
     rig.advance(100);
@@ -395,9 +332,10 @@ describe('雙端同步選角與選場地（房主權威）', () => {
     rig.dispose();
   });
 
-  it('競態：加入方解除後又立刻重新鎖定 → 兩端對彼此鎖定狀態的認知仍一致，房主再鎖定即可前進', async () => {
+  it('競態：加入方解除後又立刻重新鎖定 → 兩端對彼此鎖定狀態的認知仍一致，依最後一份有效名冊前進', async () => {
     const rig = createLanRig({ delayMs: 20 });
     await rig.connect();
+    rig.startSelect();
     const { host, guest } = rig;
     guest.intent({ type: 'lan_select_lock', fighterId: 'police', locked: true });
     rig.advance(21);
@@ -405,91 +343,20 @@ describe('雙端同步選角與選場地（房主權威）', () => {
     guest.intent({ type: 'lan_select_lock', fighterId: 'police', locked: false });
     guest.intent({ type: 'lan_select_lock', fighterId: 'courier', locked: true });
     rig.advance(200);
-    expect(screens(rig)).toEqual(['character_select', 'character_select']);
-    // 兩端都回到選角且鎖定全部清除：房主不會誤以為加入方（較早送出的重新鎖定）仍鎖定。
-    expect(host.status?.remoteSelect).toEqual({ cursor: 'courier', locked: false });
-    expect(guest.status?.remoteSelect.locked).toBe(false);
-
-    // 房主單方鎖定不會前進（加入方的鎖定已清除）；加入方再鎖定後才一起進選場地。
-    host.intent({ type: 'lan_select_lock', fighterId: 'chef', locked: true });
-    rig.advance(200);
-    expect(screens(rig)).toEqual(['character_select', 'character_select']);
+    expect(screens(rig)).toEqual(['stage_select', 'stage_select']);
+    expect(host.status?.remoteSelect).toEqual({ cursor: 'courier', locked: true });
     expect(guest.status?.remoteSelect).toEqual({ cursor: 'chef', locked: true });
-    guest.intent({ type: 'lan_select_lock', fighterId: 'courier', locked: true });
-    rig.advance(200);
-    expect(screens(rig)).toEqual(['stage_select', 'stage_select']);
-    for (const side of both(rig)) expect(side.flow.fighters).toEqual(['chef', 'courier']);
+    expect(guest.flow.roomFighters).toEqual(['chef', 'courier']);
     rig.dispose();
   });
 
-  it('選場地：房主游標即時同步給加入方（加入方唯讀）；返回由房主執行、加入方只能提出請求', async () => {
-    const rig = createLanRig({ delayMs: 5 });
-    await rig.connect();
-    rig.lockFighters();
-    rig.advance(20);
-    const { host, guest } = rig;
-    expect(screens(rig)).toEqual(['stage_select', 'stage_select']);
-
-    host.intent({ type: 'lan_stage_cursor', stageId: 'warehouse' });
-    expect(host.status?.stageCursor).toBe('warehouse');
-    rig.advance(6);
-    expect(guest.status?.stageCursor).toBe('warehouse');
-
-    // 加入方不能移動場地游標、不能開戰。
-    guest.intent({ type: 'lan_stage_cursor', stageId: 'kitchen' });
-    guest.intent({ type: 'confirm_stage', stageId: 'kitchen' });
-    rig.advance(20);
-    expect(host.status?.stageCursor).toBe('warehouse');
-    expect(guest.status?.stageCursor).toBe('warehouse');
-    expect(screens(rig)).toEqual(['stage_select', 'stage_select']);
-
-    // 加入方按返回：自己不換頁，等房主退回。
-    guest.intent({ type: 'back' });
-    expect(guest.flow.screen).toBe('stage_select');
-    rig.advance(6);
-    expect(host.flow.screen).toBe('character_select');
-    rig.advance(6);
-    expect(screens(rig)).toEqual(['character_select', 'character_select']);
-    for (const side of both(rig)) {
-      expect(side.flow.fighters).toEqual(['chef', 'police']); // 回選角時保留上一輪選擇作為初始游標
-      expect(side.status?.remoteSelect.locked).toBe(false);
-      expect(side.status?.stageCursor).toBeNull();
-    }
-
-    // 房主按返回：立即退回並通知加入方。
-    rig.lockFighters('worker', 'boxer');
-    rig.advance(20);
-    expect(screens(rig)).toEqual(['stage_select', 'stage_select']);
-    host.intent({ type: 'back' });
-    expect(host.flow.screen).toBe('character_select');
-    rig.advance(6);
-    expect(screens(rig)).toEqual(['character_select', 'character_select']);
-    rig.dispose();
-  });
-
-  it('選角畫面按返回＝離開房間：自己回大廳起點，對手顯示「對手已離開」', async () => {
-    const rig = createLanRig({ delayMs: 5 });
-    await rig.connect();
-    const { host, guest } = rig;
-    guest.intent({ type: 'back' });
-    expect(guest.flow).toMatchObject({ screen: 'lan_lobby', localSlot: 0 });
-    expect(guest.lobby).toEqual({ step: 'choose', role: null, localCode: null, expects: null, error: null });
-    expect(guest.status).toBeNull();
-    rig.advance(6);
-    expect(host.flow.screen).toBe('lan_lobby');
-    expect(host.lobby.step).toBe('failed');
-    expect(host.lobby.error).toMatchObject({ code: 'peer_left', category: 'network', recoverable: false, phase: 'match' });
-    expect(host.status).toBeNull();
-    expect(host.statuses.at(-1)).toBeNull();
-    expectNoLeak(rig);
-    rig.dispose();
-  });
 });
 
 describe('match_start 與 match_ready 握手', () => {
   it('房主確認場地 → 雙端以同一份 match_start（角色、場地、種子、延遲幀）載入；雙方都就緒才同時開打', async () => {
     const rig = createLanRig({ delayMs: 5 });
     await rig.connect();
+    rig.startSelect();
     rig.lockFighters('chef', 'police');
     rig.advance(20);
     const { host, guest } = rig;
@@ -521,8 +388,8 @@ describe('match_start 與 match_ready 握手', () => {
 
     releaseGuest();
     await rig.settle();
-    expect(guest.flow.screen).toBe('battle'); // 已收到房主的 ready，本機一就緒就開打
-    rig.advance(6);
+    expect(guest.flow.screen).toBe('loading'); // 加入方等待房主廣播 room_go。
+    rig.advance(12);
     expect(screens(rig)).toEqual(['battle', 'battle']);
     for (const side of both(rig)) {
       expect(side.status?.wait).toBe('none');
@@ -539,56 +406,6 @@ describe('match_start 與 match_ready 握手', () => {
     expectNoLeak(rig);
   });
 
-  it('對手遲遲沒有 match_ready：逾時後安全離場（peer_timeout、phase match），對手收到離開通知', async () => {
-    const rig = createLanRig({ delayMs: 5 });
-    await rig.connect();
-    rig.lockFighters();
-    rig.advance(20);
-    const { host, guest } = rig;
-    guest.loadGate = new Promise<void>(() => undefined); // 永遠載入不完
-    host.intent({ type: 'confirm_stage', stageId: 'kitchen' });
-    rig.advance(6);
-    await rig.settle();
-    expect(screens(rig)).toEqual(['loading', 'loading']);
-
-    rig.advance(LAN_READY_TIMEOUT_MS - 1000);
-    expect(screens(rig)).toEqual(['loading', 'loading']);
-    rig.advance(2000);
-    for (const side of both(rig)) {
-      expect(side.flow.screen).toBe('lan_lobby');
-      expect(side.lobby.step).toBe('failed');
-      expect(side.lobby.error?.phase).toBe('match');
-      expect(side.session).toBeNull();
-    }
-    // 兩端的逾時計時器同時到期：各自以 peer_timeout 離場。
-    expect(host.lobby.error?.code).toBe('peer_timeout');
-    expect(host.released).toEqual(['view', 'rig:chef:primary', 'rig:police:primary', 'stage:kitchen', 'input']);
-    expectNoLeak(rig);
-    rig.dispose();
-  });
-
-  it('本機素材載入失敗：釋放連線回大廳並說明原因；對手收到離開通知也回大廳', async () => {
-    const rig = createLanRig({ delayMs: 5 });
-    await rig.connect();
-    rig.lockFighters();
-    rig.advance(20);
-    const { host, guest } = rig;
-    guest.failNextLoad = true;
-    host.intent({ type: 'confirm_stage', stageId: 'kitchen' });
-    rig.advance(6);
-    await rig.settle();
-    expect(guest.flow.screen).toBe('lan_lobby');
-    expect(guest.lobby.error).toMatchObject({ code: 'invalid_state', category: 'local', phase: 'match', recoverable: false });
-    expect(guest.lobby.error?.message).toContain('載入失敗');
-    expect(guest.session).toBeNull();
-    rig.advance(6);
-    expect(host.flow.screen).toBe('lan_lobby');
-    expect(host.lobby.error).toMatchObject({ code: 'peer_left', phase: 'match' });
-    expect(host.session).toBeNull();
-    expect(host.released).toContain('view');
-    expectNoLeak(rig);
-    rig.dispose();
-  });
 });
 
 describe('固定輸入延遲 Lockstep 對戰（兩端各跑一個真實模擬）', () => {
@@ -713,412 +530,360 @@ describe('固定輸入延遲 Lockstep 對戰（兩端各跑一個真實模擬）
   });
 });
 
-describe('同步暫停（雙方各一個旗標，只有暫停方能恢復）', () => {
-  const tickOf = (side: Side): number => side.session?.state.tick ?? -1;
 
-  it('任一方暫停 → 兩端同時停止推進並標示暫停者；對手不能代為恢復；雙方都暫停時要兩邊都恢復', async () => {
+const roster = (side: Side) => side.lan.snapshot().room!;
+const lock = (side: Side, fighterId = 'chef' as const) =>
+  side.intent({ type: 'lan_select_lock', fighterId, locked: true });
+
+describe('8 席名冊與房主權限', () => {
+  it('逐席配對 1 到 7，房主可收合配對面板、重配與移除任一席', async () => {
+    const rig = createLanRig();
+    await rig.connect();
+    const { host } = rig;
+    host.intent({ type: 'lan_open_seat', seat: 4 });
+    await rig.settle();
+    const firstOffer = host.lobby.localCode;
+    expect(roster(host).seats[4]?.state).toBe('offering');
+    host.intent({ type: 'lan_close_pairing' });
+    expect(host.lobby.step).toBe('room');
+    host.intent({ type: 'lan_open_seat', seat: 4 });
+    expect(host.lobby.localCode).toBe(firstOffer);
+    host.intent({ type: 'lan_regenerate' });
+    await rig.settle();
+    expect(host.lobby.localCode).not.toBe(firstOffer);
+    expect(host.pcs[1]?.closeCount).toBe(1);
+
+    for (const seat of GUEST_SEAT_INDICES.slice(1)) {
+      const peer = await rig.pair(seat);
+      expect(roster(peer).selfSeat).toBe(seat);
+      expect(peer.lobby.step).toBe('room');
+    }
+    for (const side of [host, ...rig.guests]) {
+      expect(roster(side).seats).toHaveLength(8);
+      expect(roster(side).memberCount).toBe(8);
+      expect(roster(side).seats.every((seat) => seat.state === 'open')).toBe(true);
+      expect(side.flow.screen).toBe('lan_lobby');
+    }
+    const removed = rig.guests[3]!;
+    host.intent({ type: 'lan_release_seat', seat: 4 });
+    expect(removed.lobby.error?.code).toBe('room_kicked');
+    expect(roster(host).seats[4]?.state).toBe('empty');
+    expect(roster(rig.guests[5]!).memberCount).toBe(7);
+    const replacement = await rig.pair(4);
+    expect(roster(replacement).selfSeat).toBe(4);
+    expect(roster(host).memberCount).toBe(8);
+    expect(rig.rtc.configs.every((config) => config.iceServers.length === 0)).toBe(true);
+    rig.dispose();
+    expectNoLeak(rig);
+  });
+
+  it('少於兩位參戰者或不合隊伍編制時阻擋開始，觀戰可在選角階段改為參戰', async () => {
+    const rig = createLanRig();
+    await rig.connect();
+    const { host, guest } = rig;
+    guest.intent({ type: 'lan_set_role', role: 'spectator' });
+    expect(roster(host)).toMatchObject({ fighterCount: 1, spectatorCount: 1, lineupIssue: 'too_few_fighters', canStart: false });
+    rig.startSelect();
+    expect(screens(rig)).toEqual(['lan_lobby', 'lan_lobby']);
+    guest.intent({ type: 'lan_set_role', role: 'fighter' });
+    const observer = await rig.pair(3);
+    observer.intent({ type: 'lan_set_role', role: 'spectator' });
+    host.intent({ type: 'lan_set_format', format: 'team_2v2' });
+    expect(roster(host).canStart).toBe(false);
+    rig.startSelect();
+    expect(host.flow.screen).toBe('lan_lobby');
+    guest.intent({ type: 'lan_set_format', format: 'team_4v4' });
+    expect(roster(host).format).toBe('team_2v2');
+    host.intent({ type: 'lan_set_format', format: 'ffa' });
+    rig.startSelect();
+    lock(observer);
+    expect(roster(host).seats[3]).toMatchObject({ role: 'spectator', locked: false });
+    observer.intent({ type: 'lan_set_role', role: 'fighter' });
+    lock(host);
+    lock(guest);
+    expect(host.flow.screen).toBe('character_select');
+    lock(observer);
+    expect(host.flow.screen).toBe('stage_select');
+    expect(host.flow.roomFighters).toHaveLength(3);
+    rig.dispose();
+    expectNoLeak(rig);
+  });
+
+  it.each([
+    ['team_2v2', 4], ['team_3v3', 6], ['team_4v4', 8],
+  ] as const)('驗證 %s 隊伍並建立全員場次', async (format: BattleFormat, size) => {
+    const rig = createLanRig();
+    await rig.connect();
+    const { host } = rig;
+    for (const seat of GUEST_SEAT_INDICES.slice(1, size - 1)) await rig.pair(seat);
+    host.intent({ type: 'lan_set_format', format });
+    expect(roster(host).lineupIssue).toBe('teams_required');
+    const sides = [host, ...rig.guests];
+    for (const side of sides) side.intent({ type: 'lan_set_team', team: 0 });
+    expect(roster(host).lineupIssue).toBe('team_size_mismatch');
+    for (let i = size / 2; i < size; i++) sides[i]!.intent({ type: 'lan_set_team', team: 1 });
+    expect(roster(host).canStart).toBe(true);
+    rig.startSelect();
+    for (const side of sides) lock(side);
+    await rig.startBattle();
+    expect(sides.every((side) => side.flow.screen === 'battle')).toBe(true);
+    expect(host.session?.state.fighters).toHaveLength(size);
+    expect(host.session?.config.teams).toEqual(sides.map((_, i) => i < size / 2 ? 0 : 1));
+    rig.run(110);
+    expect(rig.guests.at(-1)?.session?.state.fighters).toHaveLength(size);
+    rig.dispose();
+    expectNoLeak(rig);
+  });
+});
+
+describe('房主權威模擬與對局生命週期', () => {
+  it('3 位參戰＋觀戰端對接，遠端移動／目標切換生效，觀戰不建輸入也不送出輸入', async () => {
+    const rig = createLanRig({ delayMs: 5 });
+    await rig.connect();
+    const third = await rig.pair(3);
+    const spectator = await rig.pair(7);
+    const { host, guest } = rig;
+    spectator.intent({ type: 'lan_set_role', role: 'spectator' });
+    rig.advance(11);
+    rig.startSelect();
+    for (const side of [host, guest, third]) lock(side);
+    rig.advance(11);
+    await rig.startBattle();
+    expect(host.flow.room).toMatchObject({ slotSeats: [0, 1, 3], syncMode: 'host_snapshot', localSlot: 0 });
+    expect(spectator.flow.room?.localSlot).toBeNull();
+    expect(spectator.inputsCreated).toBe(0);
+    expect(guest.inputsCreated).toBe(1);
+    rig.run(110);
+    const before = { ...host.session!.state.fighters[2]!.position };
+    third.script = (tick) => ({ ...scriptedInput(tick, { x: -1, y: 0 }), targetSelect: 0 });
+    rig.run(50);
+    expect(host.session?.state.tick).toBe(160);
+    expect(host.session?.state.fighters[2]?.targetSlot).toBe(0);
+    expect(host.session?.state.fighters[2]?.position).not.toEqual(before);
+    expect(spectator.session?.state.fighters[2]?.targetSlot).toBe(0);
+    expect(roster(spectator).snapshotSeq).toBeGreaterThan(70);
+    expect(roster(spectator).interpDelayTicks).toBeGreaterThanOrEqual(4);
+    expect(roster(host).interpDelayTicks).toBeNull();
+    expect(rig.channels[2]?.guestDc.sent.every((raw) => !raw.includes('"room_input"'))).toBe(true);
+    expect(rig.channels[1]?.guestDc.sent.some((raw) => raw.includes('"room_input"'))).toBe(true);
+    expect(spectator.events.filter((event) => event === 'round_fight')).toHaveLength(1);
+    rig.dispose();
+    expectNoLeak(rig);
+  });
+
+  it('房主觀戰時兩個非連續席位可參戰，觀戰端尚未載入不阻擋已就緒的參戰者', async () => {
+    const rig = createLanRig();
+    await rig.connect();
+    const third = await rig.pair(4);
+    const observer = await rig.pair(7);
+    rig.host.intent({ type: 'lan_set_role', role: 'spectator' });
+    observer.intent({ type: 'lan_set_role', role: 'spectator' });
+    let release = () => {};
+    observer.loadGate = new Promise<void>((resolve) => { release = resolve; });
+    rig.startSelect();
+    lock(rig.guest);
+    lock(third);
+    await rig.startBattle();
+    expect(rig.host.flow.room).toMatchObject({ localSlot: null, slotSeats: [1, 4], syncMode: 'host_snapshot' });
+    expect(rig.host.inputsCreated).toBe(0);
+    expect(rig.host.flow.screen).toBe('battle');
+    expect(observer.flow.screen).toBe('loading');
+    rig.run(20);
+    release();
+    await rig.settle();
+    rig.run(20);
+    expect(observer.flow.screen).toBe('battle');
+    expect(observer.session?.state.tick).toBeGreaterThan(25);
+    expect(observer.inputsCreated).toBe(0);
+    rig.dispose();
+    expectNoLeak(rig);
+  });
+
+  it('席 3 斷線只淘汰對應 fighter slot；再次失去一位參戰者才結算，連線可賽後換位再戰', async () => {
+    const rig = createLanRig();
+    await rig.connect();
+    const third = await rig.pair(3);
+    const spectator = await rig.pair(7);
+    spectator.intent({ type: 'lan_set_role', role: 'spectator' });
+    const { host, guest } = rig;
+    rig.startSelect();
+    for (const side of [host, guest, third]) lock(side);
+    await rig.startBattle();
+    rig.run(110);
+    third.intent({ type: 'lan_leave' });
+    rig.run(12);
+    expect(host.flow.screen).toBe('battle');
+    expect(host.session?.state.phase).toBe('fighting');
+    expect(roster(host).seats[3]).toMatchObject({ state: 'closed', fighterSlot: 2 });
+    expect(spectator.session?.state.fighters[2]?.elimination?.reason).toBe('disconnect');
+    guest.intent({ type: 'lan_leave' });
+    rig.run(12);
+    const final = host.session!.state;
+    expect(final.phase).toBe('match_end');
+    expect(spectator.session?.state.phase).toBe('match_end');
+    expect(spectator.events.filter((event) => event === 'match_end')).toHaveLength(1);
+    expect(buildMatchSummary(final, createMatchStats(3), host.flow.room).players.map((p) => p.seat)).toEqual([0, 1, 3]);
+    host.dispatch({ type: 'match_finished' });
+    spectator.dispatch({ type: 'match_finished' });
+    spectator.intent({ type: 'lan_set_role', role: 'fighter' });
+    expect(roster(host).seats[7]?.role).toBe('fighter');
+    spectator.intent({ type: 'rematch' });
+    expect(host.flow.screen).toBe('result');
+    host.intent({ type: 'rematch' });
+    expect(host.flow.screen).toBe('character_select');
+    lock(host);
+    lock(spectator);
+    await rig.startBattle();
+    expect(host.flow.room).toMatchObject({ localSlot: 0, slotSeats: [0, 7], syncMode: 'lockstep' });
+    expect(spectator.flow.room?.localSlot).toBe(1);
+    expect(spectator.pcs).toHaveLength(1);
+    rig.run(16);
+    expect(host.session?.state.tick).toBeGreaterThan(10);
+    rig.dispose();
+    expectNoLeak(rig);
+  });
+
+  it('參戰方 20 秒未就緒時僅移除該席並以斷線淘汰，房主仍可完成 2P 結算', async () => {
+    const rig = createLanRig();
+    await rig.connect();
+    rig.startSelect();
+    rig.lockFighters();
+    let release = () => {};
+    rig.guest.loadGate = new Promise<void>((resolve) => { release = resolve; });
+    await rig.startBattle();
+    expect(rig.host.flow.screen).toBe('loading');
+    rig.advance(LAN_READY_TIMEOUT_MS);
+    expect(rig.host.flow.screen).toBe('battle');
+    expect(rig.guest.flow.screen).toBe('lan_lobby');
+    release();
+    await rig.settle();
+    rig.run(110);
+    expect(rig.host.session?.state.phase).toBe('match_end');
+    expect(rig.host.session?.state.fighters[1].elimination?.reason).toBe('disconnect');
+    expect(rig.guest.session).toBeNull();
+    rig.dispose();
+    expectNoLeak(rig);
+  });
+
+  it('房主離開後各加入方安全退回大廳，釋放對戰資源、連線與計時器', async () => {
+    const rig = createLanRig({ delayMs: 5 });
+    await rig.connect();
+    const observer = await rig.pair(2);
+    observer.intent({ type: 'lan_set_role', role: 'spectator' });
+    rig.advance(11);
+    rig.startSelect();
+    rig.lockFighters();
+    await rig.startBattle();
+    rig.host.intent({ type: 'lan_leave' });
+    rig.advance(11);
+    for (const guest of rig.guests) {
+      expect(guest.flow.screen).toBe('lan_lobby');
+      expect(guest.lobby.error?.code).toBe('room_host_left');
+      expect(guest.session).toBeNull();
+      expect(guest.released).toContain('view');
+    }
+    expect(rig.host.session).toBeNull();
+    expectNoLeak(rig);
+    rig.dispose();
+  });
+
+  it('Lockstep 結算等加入方確認並送達在途封包，房主可單獨發起再戰', async () => {
+    const rig = await battleRig({ delayMs: 9 });
+    rig.run(155);
+    rig.host.dispatch({ type: 'match_finished' });
+    rig.guest.frame();
+    rig.guest.dispatch({ type: 'match_finished' });
+    rig.advance(30);
+    expect(roster(rig.host).phase).toBe('result');
+    expect(rig.guest.lobby.error).toBeNull();
+    rig.guest.intent({ type: 'rematch' });
+    expect(rig.host.flow.screen).toBe('result');
+    rig.host.intent({ type: 'rematch' });
+    rig.advance(10);
+    await rig.settle();
+    rig.advance(30);
+    await rig.settle();
+    expect(screens(rig)).toEqual(['battle', 'battle']);
+    expect(rig.host.lan.snapshot().matchId).toBe(2);
+    rig.run(70);
+    expect(rig.host.lan.snapshot().lastSyncedTick).toBeGreaterThanOrEqual(60);
+    rig.dispose();
+    expectNoLeak(rig);
+  });
+});
+
+describe('區網恢復與資源釋放', () => {
+  it('加入方暫停鈕只開本機選單，房主暫停同步至各端，僅房主能恢復', async () => {
     const rig = await battleRig({ delayMs: 5 });
     const { host, guest } = rig;
-    rig.run(90);
-
-    guest.intent({ type: 'pause' }); // 觸控暫停鈕
-    expect(guest.flow.paused).toBe(true);
-    expect(guest.status?.pausedBy).toBe(1);
+    guest.intent({ type: 'pause' });
+    expect(guest.lan.localPaused).toBe(true);
+    expect(guest.flow.paused).toBe(false);
+    expect(host.flow.paused).toBe(false);
+    host.intent({ type: 'pause' });
     rig.advance(6);
-    expect(host.flow.paused).toBe(true);
-    expect(host.status?.pausedBy).toBe(1);
-    expect(host.lan.snapshot().pausedBy).toBe(1);
-    expect(host.lan.localPaused).toBe(false);
-
-    const frozen = [tickOf(host), tickOf(guest)];
-    rig.run(30);
-    expect([tickOf(host), tickOf(guest)]).toEqual(frozen);
-
-    // 房主（非暫停方）按恢復：無效。
+    expect(both(rig).map((side) => side.flow.paused)).toEqual([true, true]);
+    const tick = host.session?.state.tick;
+    guest.intent({ type: 'resume' });
+    rig.run(10);
+    expect(host.session?.state.tick).toBe(tick);
+    expect(guest.lan.localPaused).toBe(false);
     host.intent({ type: 'resume' });
     rig.advance(6);
-    expect(screens(rig)).toEqual(['battle', 'battle']);
-    expect(both(rig).map((side) => side.flow.paused)).toEqual([true, true]);
-
-    // 房主也按 Esc：變成雙方暫停。
-    host.lan.togglePause();
-    rig.advance(6);
-    expect(both(rig).map((side) => side.status?.pausedBy)).toEqual(['both', 'both']);
-
-    guest.intent({ type: 'resume' });
-    rig.advance(6);
-    expect(both(rig).map((side) => side.flow.paused)).toEqual([true, true]);
-    expect(both(rig).map((side) => side.status?.pausedBy)).toEqual([0, 0]);
-
-    host.lan.togglePause(); // 房主再按 Esc 恢復
-    rig.advance(6);
     expect(both(rig).map((side) => side.flow.paused)).toEqual([false, false]);
-    expect(both(rig).map((side) => side.status?.pausedBy)).toEqual([null, null]);
-
-    rig.run(90);
-    expect(tickOf(host)).toBeGreaterThan(frozen[0] ?? 0);
-    expect(Math.abs(tickOf(host) - tickOf(guest))).toBeLessThanOrEqual(3);
-    for (const side of both(rig)) expect(side.lan.snapshot().desynced).toBe(false);
-    rig.dispose();
-  });
-
-  it('切頁隱藏／轉直向／WebGL context lost 都以本機暫停送出；match_end 演出期間不可暫停', async () => {
-    const rig = await battleRig({ delayMs: 5 });
-    const { host, guest } = rig;
-    rig.run(30);
-    for (const reason of ['hidden', 'orientation', 'context_lost'] as const) {
-      guest.lan.requestPause(reason);
-      guest.lan.requestPause(reason); // 重複要求不重送
-      rig.advance(6);
-      expect(both(rig).map((side) => side.status?.pausedBy)).toEqual([1, 1]);
-      guest.intent({ type: 'resume' });
-      rig.advance(6);
-      expect(both(rig).map((side) => side.flow.paused)).toEqual([false, false]);
-    }
-    host.canPause = false;
-    host.lan.requestPause('user');
-    host.lan.togglePause();
-    host.intent({ type: 'pause' });
-    rig.advance(6);
-    expect(both(rig).map((side) => side.flow.paused)).toEqual([false, false]);
-    expect(host.lan.localPaused).toBe(false);
-    rig.dispose();
-  });
-
-  it('暫停選單不提供再戰／換角／換場地（區網只有結算畫面可投票）；暫停中離開房間會通知對手', async () => {
-    const rig = await battleRig({ delayMs: 5 });
-    const { host, guest } = rig;
-    rig.run(30);
-    host.intent({ type: 'pause' });
-    rig.advance(6);
-    for (const type of ['rematch', 'reselect_fighters', 'reselect_stage'] as const) host.intent({ type });
-    rig.advance(6);
-    expect(screens(rig)).toEqual(['battle', 'battle']);
-    expect(host.status?.votes).toEqual([null, null]);
-
-    host.intent({ type: 'lan_leave' });
-    expect(host.flow).toMatchObject({ screen: 'lan_lobby', paused: false });
-    expect(host.lobby.step).toBe('choose');
-    expect(host.session).toBeNull();
-    rig.advance(6);
-    expect(guest.flow).toMatchObject({ screen: 'lan_lobby', paused: false });
-    expect(guest.lobby.error).toMatchObject({ code: 'peer_left', phase: 'match' });
-    expect(guest.session).toBeNull();
-    expectNoLeak(rig);
-    rig.dispose();
-  });
-});
-
-describe('結算投票：再戰、重新選角、更換場地', () => {
-  async function resultRig(delayMs = 5): Promise<LanRig> {
-    const rig = await battleRig({ delayMs });
-    rig.run(60);
-    for (const side of both(rig)) side.dispatch({ type: 'match_finished' });
-    expect(screens(rig)).toEqual(['result', 'result']);
-    return rig;
-  }
-
-  it('再戰需雙方同意：房主分發新 matchId 與新種子，兩端只重置不重新載入，握手後繼續同步', async () => {
-    const rig = await resultRig();
-    const { host, guest } = rig;
-    const firstSeed = host.flow.matchSeed;
-    const sessions = [host.session, guest.session];
-
-    guest.intent({ type: 'rematch' });
-    expect(guest.status?.votes).toEqual([null, 'rematch']);
-    rig.advance(6);
-    expect(host.status?.votes).toEqual([null, 'rematch']);
-    expect(screens(rig)).toEqual(['result', 'result']);
-
-    host.intent({ type: 'rematch' });
-    rig.advance(20);
-    expect(screens(rig)).toEqual(['battle', 'battle']);
-    for (const side of both(rig)) {
-      expect(side.flow).toMatchObject({ rematchId: 1, battleId: 1, paused: false });
-      expect(side.lan.snapshot()).toMatchObject({ matchId: 2, desynced: false, lastSyncedTick: null });
-      expect(side.status?.votes).toEqual([null, null]);
-      expect(side.status?.wait).toBe('none');
-      expect(side.session?.state.tick).toBe(0);
-    }
-    expect([host.session, guest.session]).toEqual(sessions); // 同一個 BattleSession（資源沿用）
-    expect(host.flow.matchSeed).toBe(guest.flow.matchSeed);
-    expect(host.flow.matchSeed).not.toBe(firstSeed);
-    expect(host.session?.config.seed).toBe(host.flow.matchSeed);
-    expect(guest.session?.config.seed).toBe(host.flow.matchSeed);
-
-    host.script = (tick) => scriptedInput(tick, { x: 1, y: 0 });
-    rig.run(200);
-    expect(host.session?.state.tick).toBeGreaterThan(150);
-    for (const side of both(rig)) {
-      expect(side.lan.snapshot().desynced).toBe(false);
-      expect(side.lan.snapshot().lastSyncedTick).toBeGreaterThanOrEqual(150);
-    }
+    rig.run(10);
+    expect(host.session?.state.tick).toBeGreaterThan(tick ?? 0);
     rig.dispose();
     expectNoLeak(rig);
   });
 
-  it('任一方選重新選角即由房主執行（鎖定清除、保留上一輪角色作為初始游標），並釋放對戰資源', async () => {
-    const rig = await resultRig();
-    const { host, guest } = rig;
-    guest.intent({ type: 'reselect_fighters' });
-    rig.advance(20);
-    expect(screens(rig)).toEqual(['character_select', 'character_select']);
-    for (const side of both(rig)) {
-      expect(side.flow.fighters).toEqual(['chef', 'police']);
-      expect(side.status?.remoteSelect.locked).toBe(false);
-      expect(side.status?.votes).toEqual([null, null]);
-      expect(side.session).toBeNull();
-      expect(side.lan.driver).toBeNull();
-      expect(side.lan.snapshot().matchId).toBeNull();
-    }
-    expect(host.released).toEqual(['view', 'rig:chef:primary', 'rig:police:primary', 'stage:kitchen', 'input']);
-    rig.dispose();
-  });
-
-  it('任一方選更換場地即回選場地（角色保留）；房主再開戰會重新載入並用新的 matchId', async () => {
-    const rig = await resultRig();
-    const { host, guest } = rig;
-    host.intent({ type: 'reselect_stage' });
-    expect(host.flow.screen).toBe('stage_select');
-    rig.advance(6);
-    expect(screens(rig)).toEqual(['stage_select', 'stage_select']);
-    for (const side of both(rig)) expect(side.flow.fighters).toEqual(['chef', 'police']);
-
-    host.intent({ type: 'confirm_stage', stageId: 'warehouse' });
-    rig.advance(6);
-    await rig.settle();
-    rig.advance(20);
-    await rig.settle();
-    expect(screens(rig)).toEqual(['battle', 'battle']);
-    for (const side of both(rig)) {
-      expect(side.flow).toMatchObject({ stageId: 'warehouse', battleId: 2 });
-      expect(side.lan.snapshot().matchId).toBe(2);
-    }
-    rig.run(120);
-    expect(guest.lan.snapshot().desynced).toBe(false);
-    rig.dispose();
-  });
-
-  it('重新選角優先於更換場地；單方投再戰不會開局；過期對局的投票被忽略', async () => {
-    const rig = await resultRig(20);
-    const { host, guest } = rig;
-    // 兩邊幾乎同時投不同選項：房主的重新選角生效。
-    guest.intent({ type: 'reselect_stage' });
-    host.intent({ type: 'reselect_fighters' });
-    rig.advance(200);
-    expect(screens(rig)).toEqual(['character_select', 'character_select']);
-    rig.dispose();
-
-    const other = await resultRig(20);
-    // 加入方的更換場地先送達房主後才被房主的重新選角覆蓋：最終仍一致。
-    other.guest.intent({ type: 'reselect_stage' });
-    other.advance(21);
-    expect(other.host.flow.screen).toBe('stage_select');
-    other.advance(200);
-    expect(screens(other)).toEqual(['stage_select', 'stage_select']);
-    other.dispose();
-
-    const third = await resultRig(5);
-    third.host.intent({ type: 'rematch' });
-    third.advance(50);
-    expect(screens(third)).toEqual(['result', 'result']);
-    expect(third.guest.status?.votes).toEqual(['rematch', null]);
-    third.dispose();
-  });
-});
-
-describe('斷線、心跳逾時與 desync：安全停戰並釋放資源', () => {
-  it('desync：兩端都顯示「不同步」（不是「對手離開」），回大廳、清空對戰資源', async () => {
+  it('雜湊不一致安全停戰，房主保留 desync 診斷', async () => {
     const rig = await battleRig({ delayMs: 5 });
-    const { host } = rig;
     rig.run(45);
-    // 竄改房主端的模擬狀態（模擬浮點或邏輯分歧）。
-    (host.session?.state as unknown as MatchState).fighters[0].hp -= 7;
+    const state = rig.host.session!.state as MatchState;
+    state.fighters[0].hp -= 7;
     rig.run(60);
-
-    for (const side of both(rig)) {
-      expect(side.flow).toMatchObject({ screen: 'lan_lobby', paused: false, localSlot: 0 });
-      expect(side.lobby.step).toBe('failed');
-      expect(side.lobby.error).toMatchObject({ code: 'desync', category: 'sync', recoverable: false, phase: 'match' });
-      expect(side.lobby.error?.message).toContain('不同步');
-      expect(side.session).toBeNull();
-      expect(side.status).toBeNull();
-      expect(side.lan.driver).toBeNull();
-      expect(side.lan.snapshot()).toMatchObject({
-        desynced: true,
-        lastError: 'desync',
-        lobbyStep: 'failed',
-        connectionState: 'closed',
-        dataChannelState: 'closed',
-        pausedBy: null,
-        waitingRemote: false,
-      });
-      // 不同步之前最後一次雙方一致的雜湊幀仍保留供檢核。
-      expect(side.lan.snapshot().lastSyncedTick).toBe(30);
-      expect(side.released).toEqual(['view', 'rig:chef:primary', 'rig:police:primary', 'stage:kitchen', 'input']);
-    }
-    expectNoLeak(rig);
-
-    // 返回大廳（重設）後可重新建立房間，不同步旗標清除。
-    host.intent({ type: 'lan_reset' });
-    expect(host.lan.snapshot()).toMatchObject({ desynced: false, lastError: null, lobbyStep: 'choose', lastSyncedTick: null });
+    expect(rig.host.lan.snapshot()).toMatchObject({ desynced: true, lastError: 'desync' });
+    expect(screens(rig)).toEqual(['lan_lobby', 'lan_lobby']);
+    expect(both(rig).every((side) => side.session === null)).toBe(true);
     rig.dispose();
-  });
-
-  it('心跳逾時：對手完全沒有回應 → peer_timeout，停戰回大廳', async () => {
-    const rig = await battleRig({ delayMs: 5 });
-    const { host, guest } = rig;
-    rig.run(30);
-    const channel = rig.channels.at(-1);
-    if (channel) {
-      channel.guestDc.dropOutbound = true; // 加入方送出的封包全部遺失
-      channel.hostDc.dropOutbound = true;
-    }
-    rig.run(450); // 7.2 秒
-    for (const side of both(rig)) {
-      expect(side.flow.screen).toBe('lan_lobby');
-      expect(side.lobby.error).toMatchObject({ code: 'peer_timeout', category: 'network', phase: 'match' });
-      expect(side.session).toBeNull();
-    }
-    expect(host.lan.snapshot()).toMatchObject({ desynced: false, lastError: 'peer_timeout' });
-    expectNoLeak(rig);
-    expect(guest.lan.handleIntent({ type: 'lan_reset' })).toBe(true);
-    rig.dispose();
-  });
-
-  it('對手對戰中回標題（離開房間）：本機立即停戰、顯示對手已離開', async () => {
-    const rig = await battleRig({ delayMs: 5 });
-    const { host, guest } = rig;
-    rig.run(30);
-    guest.intent({ type: 'to_title' });
-    expect(guest.flow.screen).toBe('title');
-    expect(guest.session).toBeNull();
-    expect(guest.lobby.step).toBe('choose');
-    rig.advance(6);
-    expect(host.flow.screen).toBe('lan_lobby');
-    expect(host.lobby.error).toMatchObject({ code: 'peer_left', phase: 'match' });
-    expect(host.session).toBeNull();
-    expectNoLeak(rig);
-    rig.dispose();
-  });
-
-  it('同步協定錯誤（幀號超出視窗）：立即停止並以對應錯誤碼離場', async () => {
-    const rig = await battleRig({ delayMs: 5 });
-    const { host, guest } = rig;
-    rig.run(30);
-    const channel = rig.channels.at(-1);
-    channel?.hostDc.injectIncoming(
-      JSON.stringify({ type: 'input_frame', matchId: 1, frame: 9000, move: [0, 0], buttons: 0, viewYaw: 0 }),
-    );
-    expect(host.flow.screen).toBe('lan_lobby');
-    expect(host.lobby.error).toMatchObject({ code: 'lockstep_frame_out_of_window', category: 'sync', phase: 'match' });
-    rig.advance(6);
-    expect(guest.lobby.error).toMatchObject({ code: 'peer_left', phase: 'match' });
-    // 舊對局（matchId 不符）的殘留輸入不影響下一場：另開一個房間驗證忽略行為。
-    const other = await battleRig({ delayMs: 5 });
-    other.run(10);
-    other.channels
-      .at(-1)
-      ?.hostDc.injectIncoming(JSON.stringify({ type: 'input_frame', matchId: 99, frame: 9000, move: [0, 0], buttons: 0, viewYaw: 0 }));
-    expect(other.host.flow.screen).toBe('battle');
-    other.dispose();
-    expectNoLeak(rig);
-    rig.dispose();
-  });
-});
-
-describe('生命週期與同步送達', () => {
-  it('dispose：釋放 peer、Lockstep 與所有計時器，可重複呼叫；之後的意圖與回呼都不再生效', async () => {
-    const rig = await battleRig({ delayMs: 5 });
-    const { host, guest } = rig;
-    rig.run(20);
-    const statusCount = host.statuses.length;
-    host.lan.dispose();
-    host.lan.dispose();
-    expect(host.lan.handleIntent({ type: 'lan_reset' })).toBe(false);
-    expect(host.lan.driver).toBeNull();
-    host.lan.requestPause('user');
-    host.lan.notifyLocalReady();
-    host.lan.syncPause();
-    expect(host.statuses.length).toBe(statusCount);
-    // 釋放時對手收到 leave。
-    rig.advance(6);
-    expect(guest.lobby.error).toMatchObject({ code: 'peer_left' });
-    guest.lan.dispose();
     expectNoLeak(rig);
   });
 
-  it('尚未連線就 dispose：收集途中的 peer 在完成後被釋放', async () => {
+  it('重設或釋放中的配對不會恢復已取消的房間', async () => {
     const rig = createLanRig();
-    rig.host.intent({ type: 'open_mode_select' });
-    rig.host.intent({ type: 'select_mode', mode: 'pvp', aiDifficulty: null });
+    rig.openLobby(rig.host);
     rig.host.intent({ type: 'lan_create' });
+    rig.host.intent({ type: 'lan_release_seat', seat: 1 });
+    rig.host.intent({ type: 'lan_open_seat', seat: 1 });
+    await rig.settle();
+    expect(rig.host.lobby.step).toBe('host_offer');
+    expect(rig.host.pcs[0]?.closeCount).toBe(1);
+    rig.openLobby(rig.guest);
+    rig.guest.intent({ type: 'lan_join' });
+    rig.guest.intent({ type: 'lan_submit_code', text: rig.host.lobby.localCode! });
+    rig.guest.intent({ type: 'lan_reset' });
+    rig.host.lan.dispose();
     rig.host.lan.dispose();
     await rig.settle();
+    expect(rig.guest.lobby.step).toBe('choose');
+    expect(rig.host.lan.snapshot().room).toBeNull();
     expectNoLeak(rig);
+    rig.dispose();
   });
 
-  it('訊息同步送達（零延遲）也不會亂序：連線、選角、開戰、同步推進與再戰都成立', async () => {
-    const rig = await battleRig({ delayMs: 0 });
-    const { host, guest } = rig;
-    host.script = (tick) => scriptedInput(tick, { x: 1, y: 0 }, tick % 30 === 0 ? ['light'] : []);
-    guest.script = (tick) => scriptedInput(tick, { x: -1, y: 0 });
-    rig.run(150);
-    expect(host.session?.state.tick).toBeGreaterThan(140);
-    expect(Math.abs((host.session?.state.tick ?? 0) - (guest.session?.state.tick ?? 0))).toBeLessThanOrEqual(3);
-    for (const side of both(rig)) expect(side.lan.snapshot()).toMatchObject({ desynced: false, lastSyncedTick: 150 });
-
+  it('房主賽後回房間大廳，保留已連線的成員與可用席位', async () => {
+    const rig = await battleRig();
     for (const side of both(rig)) side.dispatch({ type: 'match_finished' });
-    host.intent({ type: 'rematch' });
-    guest.intent({ type: 'rematch' });
-    expect(screens(rig)).toEqual(['battle', 'battle']);
-    for (const side of both(rig)) expect(side.lan.snapshot().matchId).toBe(2);
-    rig.run(90);
-    expect(host.session?.state.tick).toBeGreaterThan(80);
-    for (const side of both(rig)) expect(side.lan.snapshot().desynced).toBe(false);
-
-    // 對戰中（非結算）投票無效；結算後重新選角、鎖定、返回在零延遲下同樣收斂。
-    guest.intent({ type: 'reselect_fighters' });
-    expect(screens(rig)).toEqual(['battle', 'battle']);
-    for (const side of both(rig)) side.dispatch({ type: 'match_finished' });
-    guest.intent({ type: 'reselect_fighters' });
-    expect(screens(rig)).toEqual(['character_select', 'character_select']);
-    rig.lockFighters('worker', 'boxer');
-    expect(screens(rig)).toEqual(['stage_select', 'stage_select']);
-    guest.intent({ type: 'back' });
-    expect(screens(rig)).toEqual(['character_select', 'character_select']);
+    expect(rig.host.status?.room?.phase).toBe('result');
+    rig.host.intent({ type: 'lan_return_room' });
+    expect(screens(rig)).toEqual(['lan_lobby', 'lan_lobby']);
+    expect(both(rig).every((side) => side.session === null)).toBe(true);
+    expect(roster(rig.host).memberCount).toBe(2);
+    expect(roster(rig.guest).seats[1]?.locked).toBe(false);
+    expect(roster(rig.guest).seats[1]?.fighterId).toBe('police');
+    expect(rig.guest.pcs[0]?.closeCount).toBe(0);
     rig.dispose();
     expectNoLeak(rig);
-  });
-
-  it('控制器不依賴全域計時器或 DOM：以注入的 timers 與 peer 工廠即可在 Node 建立', () => {
-    const scheduled: number[] = [];
-    const lan = createLanController(
-      {
-        createHost: () => Promise.reject(new NetError('webrtc_unsupported')),
-        joinHost: () => Promise.reject(new NetError('webrtc_unsupported')),
-        random: () => 1,
-        build: '',
-        timers: {
-          setTimeout: (_callback, ms) => {
-            scheduled.push(ms);
-            return scheduled.length;
-          },
-          clearTimeout: () => undefined,
-        },
-      },
-      {
-        getFlow: () => INITIAL_FLOW,
-        dispatch: () => undefined,
-        onLobby: () => undefined,
-        onStatus: () => undefined,
-        canPause: () => false,
-      },
-    );
-    expect(lan.connected).toBe(false);
-    expect(lan.localPaused).toBe(false);
-    expect(lan.snapshot().lobbyStep).toBe('choose');
-    lan.dispose();
-    expect(scheduled).toEqual([]);
   });
 });

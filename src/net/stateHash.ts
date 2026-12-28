@@ -1,10 +1,11 @@
 /**
- * MatchState 決定性 32-bit FNV-1a 狀態雜湊（src/net/SPEC.md §7）。
- * 涵蓋 MatchState 與雙角色 FighterState 全部欄位，數值先 ×4096 量化後以 LE 位元組餵入。
+ * MatchState 決定性 32-bit FNV-1a 狀態雜湊（src/net/SPEC.md §7、docs/lan-8p-spec.md §2.2 / §4.9）。
+ * 涵蓋 2–8 人 MatchState 與全部 FighterState 欄位（含 2–8 人擴充欄位），數值先 ×4096 量化後以 LE 位元組餵入。
  */
 
 import type {
   DeepReadonly,
+  FighterSlot,
   FighterState,
   MatchState,
   Vec3,
@@ -36,7 +37,10 @@ export const HASHED_MATCH_STATE_KEYS = [
   'fighters',
   'winner',
   'timeScale',
-] as const satisfies readonly (keyof MatchState)[];
+  'placements',
+  'teamRoundWins',
+  'winnerTeam',
+] as const satisfies readonly (keyof MatchState<FighterSlot>)[];
 
 export const HASHED_FIGHTER_STATE_KEYS = [
   'slot',
@@ -60,7 +64,11 @@ export const HASHED_FIGHTER_STATE_KEYS = [
   'zones',
   'projectiles',
   'combo',
-] as const satisfies readonly (keyof FighterState)[];
+  'targetSlot',
+  'teamId',
+  'eliminated',
+  'elimination',
+] as const satisfies readonly (keyof FighterState<FighterSlot>)[];
 
 function mixUint32(h: number, word: number): number {
   const w = word >>> 0;
@@ -123,7 +131,7 @@ function mixVec3(h: number, v: DeepReadonly<Vec3>): number {
   return mixNumber(h, v.z);
 }
 
-function mixFighterState(h: number, f: DeepReadonly<FighterState>): number {
+function mixFighterState(h: number, f: DeepReadonly<FighterState<FighterSlot>>): number {
   h = mixNumber(h, f.slot);
   h = mixString(h, f.fighterId);
   h = mixVec3(h, f.position);
@@ -205,11 +213,25 @@ function mixFighterState(h: number, f: DeepReadonly<FighterState>): number {
   h = mixNumber(h, f.combo.hits);
   h = mixNumber(h, f.combo.damage);
 
+  // 2–8 人擴充欄位 (4 欄)
+  h = mixNullableNumber(h, f.targetSlot ?? null);
+  h = mixNullableNumber(h, f.teamId ?? null);
+  h = mixBool(h, f.eliminated ?? false);
+  const elim = f.elimination ?? null;
+  if (elim === null) {
+    h = mixUint32(h, NULL_SENTINEL);
+  } else {
+    h = mixNumber(h, elim.tick);
+    h = mixString(h, elim.reason);
+    h = mixNumber(h, elim.placement);
+    h = mixNullableNumber(h, elim.by);
+  }
+
   return h;
 }
 
-/** 對 MatchState 計算決定性無號 32-bit FNV-1a 雜湊（純函式，不修改輸入）。 */
-export function hashMatchState(state: DeepReadonly<MatchState>): number {
+/** 對 2–8 人 MatchState 計算決定性無號 32-bit FNV-1a 雜湊（純函式，不修改輸入）。 */
+export function hashMatchState(state: DeepReadonly<MatchState<FighterSlot>>): number {
   let h = FNV_OFFSET_BASIS;
 
   // config
@@ -217,15 +239,27 @@ export function hashMatchState(state: DeepReadonly<MatchState>): number {
   h = mixString(h, c.mode);
   h = mixNullableString(h, c.aiDifficulty);
   h = mixUint32(h, c.controllers.length);
-  h = mixString(h, c.controllers[0]);
-  h = mixString(h, c.controllers[1]);
+  for (let i = 0; i < c.controllers.length; i++) {
+    h = mixString(h, c.controllers[i]!);
+  }
   h = mixUint32(h, c.fighters.length);
-  h = mixString(h, c.fighters[0]);
-  h = mixString(h, c.fighters[1]);
+  for (let i = 0; i < c.fighters.length; i++) {
+    h = mixString(h, c.fighters[i]!);
+  }
   h = mixString(h, c.stageId);
   h = mixNumber(h, c.rules.roundsToWin);
   h = mixNumber(h, c.rules.roundTimeSeconds);
   h = mixNumber(h, c.seed);
+  h = mixString(h, c.format ?? 'ffa');
+  const teams = c.teams ?? null;
+  if (teams === null) {
+    h = mixUint32(h, NULL_SENTINEL);
+  } else {
+    h = mixUint32(h, teams.length);
+    for (let i = 0; i < teams.length; i++) {
+      h = mixNumber(h, teams[i]!);
+    }
+  }
 
   // match 頂層欄位
   h = mixNumber(h, state.tick);
@@ -234,8 +268,9 @@ export function hashMatchState(state: DeepReadonly<MatchState>): number {
   h = mixNumber(h, state.round);
   h = mixNumber(h, state.roundTimerFrames);
   h = mixUint32(h, state.roundWins.length);
-  h = mixNumber(h, state.roundWins[0]);
-  h = mixNumber(h, state.roundWins[1]);
+  for (let i = 0; i < state.roundWins.length; i++) {
+    h = mixNumber(h, state.roundWins[i]!);
+  }
 
   // results
   h = mixUint32(h, state.results.length);
@@ -245,17 +280,48 @@ export function hashMatchState(state: DeepReadonly<MatchState>): number {
     h = mixNullableNumber(h, r.winner);
     h = mixString(h, r.reason);
     h = mixUint32(h, r.remainingHp.length);
-    h = mixNumber(h, r.remainingHp[0]);
-    h = mixNumber(h, r.remainingHp[1]);
+    for (let j = 0; j < r.remainingHp.length; j++) {
+      h = mixNumber(h, r.remainingHp[j]!);
+    }
+    const rPlace = r.placements ?? null;
+    if (rPlace === null) {
+      h = mixUint32(h, NULL_SENTINEL);
+    } else {
+      h = mixUint32(h, rPlace.length);
+      for (let j = 0; j < rPlace.length; j++) {
+        h = mixNumber(h, rPlace[j]!);
+      }
+    }
+    h = mixNullableNumber(h, r.winnerTeam ?? null);
   }
 
   h = mixNullableNumber(h, state.winner);
   h = mixNumber(h, state.timeScale);
 
-  // fighters[0], fighters[1]
+  // 2–8 人頂層擴充欄位
+  const placements = state.placements ?? null;
+  if (placements === null) {
+    h = mixUint32(h, NULL_SENTINEL);
+  } else {
+    h = mixUint32(h, placements.length);
+    for (let i = 0; i < placements.length; i++) {
+      h = mixNumber(h, placements[i]!);
+    }
+  }
+  const teamRoundWins = state.teamRoundWins ?? null;
+  if (teamRoundWins === null) {
+    h = mixUint32(h, NULL_SENTINEL);
+  } else {
+    h = mixNumber(h, teamRoundWins[0]);
+    h = mixNumber(h, teamRoundWins[1]);
+  }
+  h = mixNullableNumber(h, state.winnerTeam ?? null);
+
+  // fighters[0..n-1]
   h = mixUint32(h, state.fighters.length);
-  h = mixFighterState(h, state.fighters[0]);
-  h = mixFighterState(h, state.fighters[1]);
+  for (let i = 0; i < state.fighters.length; i++) {
+    h = mixFighterState(h, state.fighters[i]!);
+  }
 
   return h >>> 0;
 }

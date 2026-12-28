@@ -218,6 +218,7 @@ describe('驗收 11：PvE AI 12 職業決定性、可用性、完賽、強弱差
     expect(runSeq('police', 'barista', 888)).toBe(runSeq('police', 'barista', 888));
   });
 
+  // 共模擬 18 場對局，為全套併行執行時的 CPU 競爭預留時間。
   it('全 12 職業 AI 對 AI（含 basic 與 advanced）皆只出 canStartMove 為真的招，且在 30,000 tick 內決定性打到 match_end', () => {
     const pairs: readonly [FighterId, FighterId][] = [
       ['chef', 'firefighter'],
@@ -249,7 +250,7 @@ describe('驗收 11：PvE AI 12 職業決定性、可用性、完賽、強弱差
       expect(basicRes.invalidMoves, `basic ${f0} vs ${f1} should never attempt unavailable moves`).toBe(0);
     }
     expect(covered.size).toBe(FIGHTER_IDS.length);
-  });
+  }, 15_000);
 
   it('首版 4 職業 advanced 對 basic 打 10 場固定 seed 比賽，至少贏 7 場', () => {
     let advancedWins = 0;

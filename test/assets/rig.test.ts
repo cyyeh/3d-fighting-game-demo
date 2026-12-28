@@ -306,3 +306,68 @@ describe('alternate variants and instance lifecycle', () => {
     expect(() => rig.setVisualFlags({ burn: true })).toThrow();
   });
 });
+
+it('reducedDetail hides brows and only stowed attachments, then restores their visibility', async () => {
+  const { rig } = await createTestRig('firefighter');
+  try {
+    const brows = rig.root.getObjectByName('Eyebrows')!;
+    const eyes = rig.root.getObjectByName('Eyes')!;
+    const nozzle = rig.root.getObjectByName('Prop_water_nozzle')!;
+    expect(brows.visible).toBe(true);
+    expect(nozzle.visible).toBe(true);
+    rig.setVisualFlags({ reducedDetail: true, castShadow: false });
+    expect(brows.visible).toBe(false);
+    expect(eyes.visible).toBe(true);
+    expect(nozzle.visible).toBe(false);
+    play(rig, 'skill_1', 0.5);
+    expect(nozzle.visible).toBe(true);
+    play(rig, 'idle', 0);
+    expect(nozzle.visible).toBe(false);
+    rig.setVisualFlags({ reducedDetail: false });
+    expect(brows.visible).toBe(true);
+    expect(nozzle.visible).toBe(true);
+  } finally {
+    rig.dispose();
+  }
+});
+
+it('crowd GPU palette uploads only after playState while the root maintains per-frame motion', async () => {
+  const { rig } = await createTestRig('chef');
+  try {
+    const body = rig.root.getObjectByProperty('isSkinnedMesh', true) as THREE.SkinnedMesh;
+    const before = body.onBeforeRender;
+    const { skeleton } = body;
+    const texture = skeleton.computeBoneTexture().boneTexture!;
+    rig.setSkeletonUploadThrottled?.(true);
+    skeleton.update();
+    const first = texture.version;
+    const previousMeshWorld = body.matrixWorld.clone();
+
+    rig.root.position.x += 2;
+    rig.root.rotation.y += 0.2;
+    rig.root.updateMatrixWorld(true);
+    skeleton.update();
+    expect(texture.version).toBe(first);
+    const renderer = {} as THREE.WebGLRenderer;
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera();
+    const material = body.material as THREE.Material;
+    const group = new THREE.Group();
+    body.onBeforeRender(renderer, scene, camera, body.geometry, material, group);
+    const offset = body.matrixWorld.clone().multiply(body.bindMatrixInverse);
+    const expected = body.matrixWorld.clone().multiply(previousMeshWorld.invert());
+    expect(offset.elements).toEqual(expected.elements);
+    body.onAfterRender(renderer, scene, camera, body.geometry, material, group);
+    expect(body.bindMatrixInverse.elements).toEqual(body.matrixWorld.clone().invert().elements);
+
+    play(rig, 'heavy', 0.5);
+    skeleton.update();
+    expect(texture.version).toBe(first + 1);
+    rig.setSkeletonUploadThrottled?.(false);
+    expect(body.onBeforeRender).toBe(before);
+    skeleton.update();
+    expect(texture.version).toBe(first + 2);
+  } finally {
+    rig.dispose();
+  }
+});

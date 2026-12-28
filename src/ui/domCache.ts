@@ -6,7 +6,12 @@
 
 import { STATUS_EFFECT_KINDS, type StatusEffectKind } from '../types/combat';
 import { INPUT_BUTTONS, type InputButton, type TouchControlsSnapshot } from '../types/input';
-import type { HudAnnouncementSnapshot, HudFighterSnapshot } from './hudModel';
+import type {
+  HudAnnouncementSnapshot,
+  HudFighterSnapshot,
+  HudMiniBarSnapshot,
+  SpectatorBarView,
+} from './hudModel';
 import { computeStickKnobOffset } from './touchModel';
 
 export interface ClassListLike {
@@ -510,4 +515,156 @@ export function applyTouchOverlayCached(
   }
 
   return stickReset;
+}
+
+// ---------------------------------------------------------------------------
+// 3–8 人迷你血條列與觀戰視角列之每幀 DOM 寫入快取
+// ---------------------------------------------------------------------------
+
+export interface MiniBarDomTargets {
+  readonly root: ClassNodeLike & {
+    readonly dataset: Record<string, string | undefined>;
+    disabled: boolean;
+  };
+  readonly hpFill: StyleWidthClassNodeLike;
+  readonly hpText: TextNodeLike;
+  readonly stateBadge: TextNodeLike & ClassNodeLike;
+  readonly meterDot: ClassNodeLike;
+}
+
+export interface MiniBarWriteCache {
+  hpWidth: string | null;
+  lowHp: boolean | null;
+  hpText: string | null;
+  state: string | null;
+  target: string | null;
+  followed: boolean | null;
+  meterFull: string | null;
+  team: string | null;
+  disabled: boolean | null;
+}
+
+export function createMiniBarWriteCache(): MiniBarWriteCache {
+  return {
+    hpWidth: null,
+    lowHp: null,
+    hpText: null,
+    state: null,
+    target: null,
+    followed: null,
+    meterFull: null,
+    team: null,
+    disabled: null,
+  };
+}
+
+export function applyMiniBarCached(
+  dom: MiniBarDomTargets,
+  cache: MiniBarWriteCache,
+  snap: HudMiniBarSnapshot,
+): void {
+  const hpWidth = formatPctWidth(snap.hpPct);
+  if (cache.hpWidth !== hpWidth) {
+    cache.hpWidth = hpWidth;
+    dom.hpFill.style.width = hpWidth;
+  }
+
+  const lowHp = snap.state === 'alive' && snap.hpPct <= 25;
+  if (cache.lowHp !== lowHp) {
+    cache.lowHp = lowHp;
+    dom.hpFill.classList.toggle('is-low', lowHp);
+  }
+
+  const hpText = snap.state === 'alive' ? `${Math.round(snap.hpPct)}%` : snap.state === 'disconnect' ? '斷線' : 'KO';
+  if (cache.hpText !== hpText) {
+    cache.hpText = hpText;
+    dom.hpText.textContent = hpText;
+  }
+
+  if (cache.state !== snap.state) {
+    cache.state = snap.state;
+    dom.root.dataset.state = snap.state;
+    dom.root.classList.toggle('is-out', snap.state !== 'alive');
+    dom.root.classList.toggle('is-disconnect', snap.state === 'disconnect');
+    const showBadge = snap.state !== 'alive';
+    dom.stateBadge.classList.toggle('is-hidden', !showBadge);
+    dom.stateBadge.textContent = snap.state === 'disconnect' ? '斷線' : snap.state === 'ko' ? '淘汰' : '';
+  }
+
+  const targetStr = String(snap.isTarget);
+  if (cache.target !== targetStr) {
+    cache.target = targetStr;
+    dom.root.dataset.target = targetStr;
+    dom.root.classList.toggle('is-target', snap.isTarget);
+  }
+
+  if (cache.followed !== snap.isFollowed) {
+    cache.followed = snap.isFollowed;
+    dom.root.classList.toggle('is-followed', snap.isFollowed);
+  }
+
+  const meterFullStr = String(snap.meterFull);
+  if (cache.meterFull !== meterFullStr) {
+    cache.meterFull = meterFullStr;
+    dom.root.dataset.meterFull = meterFullStr;
+    dom.meterDot.classList.toggle('is-hidden', !snap.meterFull);
+  }
+
+  if (cache.team !== snap.team) {
+    cache.team = snap.team;
+    dom.root.dataset.team = snap.team;
+  }
+
+  const disabled = !snap.clickableTarget;
+  if (cache.disabled !== disabled) {
+    cache.disabled = disabled;
+    dom.root.disabled = disabled;
+    dom.root.classList.toggle('is-selectable', snap.clickableTarget);
+  }
+}
+
+export interface SpectatorBarDomTargets {
+  readonly root: { readonly dataset: Record<string, string | undefined> };
+  readonly summary: TextNodeLike;
+  readonly overviewBtn: ClassNodeLike & { setAttribute(name: string, value: string): void };
+  readonly followBtn: ClassNodeLike & { setAttribute(name: string, value: string): void };
+  readonly autoBtn: ClassNodeLike & { setAttribute(name: string, value: string): void };
+}
+
+export interface SpectatorBarWriteCache {
+  mode: string | null;
+  follow: string | null;
+  summary: string | null;
+}
+
+export function createSpectatorBarWriteCache(): SpectatorBarWriteCache {
+  return { mode: null, follow: null, summary: null };
+}
+
+export function applySpectatorBarCached(
+  dom: SpectatorBarDomTargets,
+  cache: SpectatorBarWriteCache,
+  view: SpectatorBarView,
+): void {
+  if (cache.mode !== view.mode) {
+    cache.mode = view.mode;
+    dom.root.dataset.mode = view.mode;
+    const isOv = view.mode === 'overview';
+    const isFl = view.mode === 'follow';
+    const isAu = view.mode === 'auto';
+    dom.overviewBtn.classList.toggle('is-active', isOv);
+    dom.overviewBtn.setAttribute('aria-pressed', String(isOv));
+    dom.followBtn.classList.toggle('is-active', isFl);
+    dom.followBtn.setAttribute('aria-pressed', String(isFl));
+    dom.autoBtn.classList.toggle('is-active', isAu);
+    dom.autoBtn.setAttribute('aria-pressed', String(isAu));
+  }
+  if (cache.follow !== view.followAttr) {
+    cache.follow = view.followAttr;
+    dom.root.dataset.follow = view.followAttr;
+  }
+  if (cache.summary !== view.summaryText) {
+    cache.summary = view.summaryText;
+    dom.summary.textContent = view.summaryText;
+  }
 }

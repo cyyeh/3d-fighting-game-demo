@@ -22,5 +22,5 @@ export type {
   MoveSpawn,
 } from './frameData';
 export { canStartMove } from './availability';
-export { createCombatSimulation, createMatchConfig } from './simulation';
-export type { MatchConfigPartial } from './simulation';
+export { createCombatSimulation, createMatchConfig, createMultiMatchConfig } from './simulation';
+export type { MatchConfigPartial, MultiMatchConfigPartial } from './simulation';

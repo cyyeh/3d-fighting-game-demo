@@ -633,8 +633,8 @@
 }
 
 .ui-lan-qr-box {
-  width: clamp(148px, min(42vw, 56vh), 300px);
-  height: clamp(148px, min(42vw, 56vh), 300px);
+  width: clamp(168px, min(42vw, 56vh), 300px);
+  height: clamp(168px, min(42vw, 56vh), 300px);
   max-width: 100%;
   padding: 8px;
   border-radius: var(--ui-radius-md);
@@ -6211,6 +6211,1150 @@
   .ui-install-svg .ig-flow-arrow,
   .ui-install-svg .ig-app-launch,
   .ui-lan-spinner {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+
+/* ==========================================================================
+ * 2–8 人房間（8 席名冊、選角條、多人 HUD、迷你血條列、觀戰視角列、名次表與六視口適配）
+ * 全數新覆層零 backdrop-filter（行動端高效能不透明底色）。
+ * ========================================================================== */
+
+/* --- 8 席星狀大廳名冊 --- */
+
+.ui-lan-room-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--ui-radius-lg);
+  background: #121824;
+  border: 1px solid var(--ui-border);
+  min-width: 0;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.ui-lan-room-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ui-lan-room-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ui-lan-room-counts {
+  font-size: 13px;
+  font-weight: 800;
+  color: #f8fafc;
+}
+
+.ui-lan-sync-badge {
+  font-size: 11px;
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.42);
+  color: #bae6fd;
+}
+
+.ui-lan-format-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ui-lan-format-btn {
+  padding: 5px 11px;
+  border-radius: var(--ui-radius-sm);
+  border: 1px solid var(--ui-border-strong);
+  background: #0c111b;
+  color: var(--ui-text-muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+.ui-lan-format-btn:hover:not(:disabled) {
+  border-color: rgba(255, 255, 255, 0.42);
+  color: var(--ui-text);
+}
+
+.ui-lan-format-btn.is-active {
+  background: rgba(255, 122, 26, 0.22);
+  border-color: var(--ui-accent-bright);
+  color: #fff7ed;
+}
+
+.ui-lan-format-btn:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.ui-lan-seat-notice {
+  padding: 7px 12px;
+  border-radius: var(--ui-radius-sm);
+  background: #0e1d2f;
+  border: 1px solid rgba(56, 189, 248, 0.5);
+  color: #bae6fd;
+  font-size: 12.5px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.ui-lan-lineup-issue {
+  padding: 8px 12px;
+  border-radius: var(--ui-radius-sm);
+  background: #241a0d;
+  border: 1px solid rgba(245, 158, 11, 0.68);
+  color: #fde68a;
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.ui-lan-lineup-inline {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #fde68a;
+  line-height: 1.35;
+}
+
+.ui-lan-roster-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+  max-block-size: min(52dvh, 560px);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  align-content: start;
+}
+
+.ui-lan-seat-row {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 11px;
+  border-radius: var(--ui-radius-md);
+  background: #0d121d;
+  border: 1px solid var(--ui-border);
+  min-width: 0;
+}
+
+.ui-lan-seat-row.is-open {
+  background: #131b2b;
+  border-color: rgba(148, 163, 184, 0.34);
+}
+
+.ui-lan-seat-row.is-self {
+  border-color: rgba(255, 176, 58, 0.72);
+  box-shadow: inset 0 0 0 1px rgba(255, 176, 58, 0.2);
+}
+
+.ui-lan-seat-row.is-pairing {
+  border-color: rgba(56, 189, 248, 0.78);
+  background: #101d30;
+}
+
+.ui-lan-seat-row.is-closed {
+  opacity: 0.72;
+  border-color: rgba(239, 68, 68, 0.48);
+}
+
+.ui-lan-seat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ui-lan-seat-id,
+.ui-lan-seat-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ui-lan-seat-tag {
+  font-size: 12.5px;
+  font-weight: 800;
+  color: #f1f5f9;
+  white-space: nowrap;
+}
+
+.ui-lan-seat-tag.is-host {
+  color: #fed7aa;
+}
+
+.ui-lan-self-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--ui-accent);
+  color: #0b0e14;
+  font-size: 10.5px;
+  font-weight: 900;
+}
+
+.ui-lan-seat-state {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ui-text-muted);
+  white-space: nowrap;
+}
+
+.ui-lan-seat-row.is-open .ui-lan-seat-state {
+  color: #86efac;
+}
+
+.ui-lan-seat-row.is-closed .ui-lan-seat-state {
+  color: #fca5a5;
+}
+
+.ui-lan-seat-rtt {
+  font-size: 11px;
+  color: #93c5fd;
+  white-space: nowrap;
+}
+
+.ui-lan-seat-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ui-lan-seat-role-slot:empty,
+.ui-lan-seat-team-slot:empty {
+  display: none;
+}
+
+.ui-lan-seat-role-badge,
+.ui-lan-seat-team-badge {
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  background: rgba(30, 41, 59, 0.85);
+  border: 1px solid var(--ui-border);
+  color: #e2e8f0;
+  white-space: nowrap;
+}
+
+.ui-lan-seat-role-badge.is-spectator {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #bae6fd;
+}
+
+.ui-lan-seat-team-badge[data-team='a'] {
+  background: rgba(232, 71, 59, 0.22);
+  border-color: rgba(232, 71, 59, 0.72);
+  color: #fecaca;
+}
+
+.ui-lan-seat-team-badge[data-team='b'] {
+  background: rgba(59, 130, 232, 0.22);
+  border-color: rgba(59, 130, 232, 0.72);
+  color: #bfdbfe;
+}
+
+.ui-lan-seat-seg {
+  display: inline-flex;
+  border-radius: var(--ui-radius-sm);
+  overflow: hidden;
+  border: 1px solid var(--ui-border-strong);
+  background: #090c12;
+  flex-shrink: 0;
+}
+
+.ui-lan-seg-btn {
+  padding: 4px 9px;
+  border: none;
+  background: transparent;
+  color: var(--ui-text-muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ui-lan-seg-btn + .ui-lan-seg-btn {
+  border-left: 1px solid var(--ui-border);
+}
+
+.ui-lan-seg-btn.is-active {
+  background: var(--ui-accent);
+  color: #0b0e14;
+}
+
+.ui-lan-seg-btn.is-team-a.is-active {
+  background: #e8473b;
+  color: #ffffff;
+}
+
+.ui-lan-seg-btn.is-team-b.is-active {
+  background: #3b82e8;
+  color: #ffffff;
+}
+
+.ui-lan-room-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 4px;
+  border-top: 1px solid var(--ui-border);
+}
+
+/* --- 2–8 人選角房間名冊條 --- */
+
+.ui-select-room-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px max(16px, var(--safe-right)) 6px max(16px, var(--safe-left));
+  background: rgba(9, 13, 20, 0.94);
+  border-bottom: 1px solid var(--ui-border);
+  pointer-events: auto;
+  flex-shrink: 0;
+  min-width: 0;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.ui-select-roster-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  touch-action: pan-x pan-y;
+}
+
+.ui-select-roster-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.ui-select-seat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: var(--ui-radius-sm);
+  border: 1px solid var(--ui-border);
+  background: #121824;
+  color: var(--ui-text);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.ui-select-seat-chip.is-self {
+  border-color: rgba(255, 176, 58, 0.78);
+}
+
+.ui-select-seat-chip.is-focus {
+  border-color: rgba(56, 189, 248, 0.85);
+  background: #102033;
+}
+
+.ui-select-seat-chip.is-locked {
+  border-color: rgba(45, 212, 136, 0.72);
+}
+
+.ui-select-seat-chip.is-spectator {
+  opacity: 0.82;
+  border-style: dashed;
+}
+
+.ui-select-seat-id {
+  color: var(--ui-text-muted);
+  font-family: var(--ui-font-mono);
+  font-size: 10.5px;
+}
+
+.ui-select-seat-team {
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 800;
+  color: #ffffff;
+}
+
+.ui-select-seat-team.is-a {
+  background: #e8473b;
+}
+
+.ui-select-seat-team.is-b {
+  background: #3b82e8;
+}
+
+.ui-select-role-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.ui-select-format-badge {
+  font-size: 11px;
+  font-weight: 700;
+  color: #cbd5e1;
+  white-space: nowrap;
+}
+
+.ui-roster-cards.is-readonly {
+  opacity: 0.72;
+}
+
+.ui-dossier-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px 4px;
+}
+
+/* --- 3–8 人實戰 Crowd HUD、迷你血條列與觀戰視角列 --- */
+
+.hud-top-bar.is-spectator {
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: center;
+}
+
+.hud-top-bar.is-spectator .hud-center-col {
+  min-width: 116px;
+}
+
+.hud-fighter-cluster.is-no-target .hud-hp-track,
+.hud-fighter-cluster.is-no-target .hud-subbars,
+.hud-fighter-cluster.is-no-target .hud-status-row {
+  opacity: 0.4;
+}
+
+.hud-desktop-target-btn {
+  align-self: flex-end;
+  pointer-events: auto;
+  margin-top: 2px;
+  padding: 2px 8px;
+  font-size: 10.5px;
+  background: rgba(9, 13, 20, 0.84);
+  border-color: rgba(56, 189, 248, 0.5);
+  color: #e0f2fe;
+}
+
+.ui-root.is-touch-active .hud-desktop-target-btn {
+  display: none;
+}
+
+.hud-minibar-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px max(16px, var(--safe-right)) 0 max(16px, var(--safe-left));
+  max-width: 1380px;
+  width: 100%;
+  margin: 0 auto;
+  pointer-events: none;
+}
+
+.hud-minibar {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 104px;
+  max-width: 158px;
+  flex: 1 1 112px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: rgba(9, 13, 20, 0.88);
+  border: 1.5px solid rgba(148, 163, 184, 0.34);
+  border-left: 4px solid var(--mb-color, #38bdf8);
+  color: #f8fafc;
+  font-family: inherit;
+  text-align: left;
+  pointer-events: auto;
+  cursor: default;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.hud-minibar.is-selectable {
+  cursor: pointer;
+}
+
+.hud-minibar.is-selectable:hover {
+  border-color: rgba(255, 255, 255, 0.72);
+}
+
+.hud-minibar.is-self {
+  border-color: rgba(255, 176, 58, 0.78);
+}
+
+.hud-minibar.is-target,
+.hud-minibar.is-followed {
+  border-color: #38bdf8;
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.55);
+  background: rgba(13, 27, 44, 0.94);
+}
+
+.hud-minibar.is-out {
+  opacity: 0.54;
+  background: rgba(18, 13, 16, 0.84);
+}
+
+.hud-minibar.is-disconnect {
+  border-style: dashed;
+  border-color: rgba(239, 68, 68, 0.65);
+}
+
+.hud-minibar-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  line-height: 1.15;
+  min-width: 0;
+}
+
+.hud-minibar-swatch {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--mb-color, #38bdf8);
+  flex-shrink: 0;
+}
+
+.hud-minibar-tag {
+  font-family: var(--ui-font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  color: #cbd5e1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.hud-minibar-name {
+  font-weight: 800;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.hud-minibar-max {
+  padding: 0 4px;
+  border-radius: 3px;
+  background: #f59e0b;
+  color: #0b0e14;
+  font-family: var(--ui-font-mono);
+  font-size: 9px;
+  font-weight: 900;
+  flex-shrink: 0;
+}
+
+.hud-minibar-state {
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(239, 68, 68, 0.3);
+  color: #fecaca;
+  font-size: 9.5px;
+  font-weight: 800;
+  flex-shrink: 0;
+}
+
+.hud-minibar-hp {
+  font-size: 10px;
+  font-weight: 700;
+  color: #e2e8f0;
+  flex-shrink: 0;
+}
+
+.hud-minibar-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+}
+
+.hud-minibar-fill {
+  height: 100%;
+  width: 100%;
+  background: linear-gradient(90deg, #16a34a 0%, #4ade80 100%);
+}
+
+.hud-minibar-fill.is-low {
+  background: linear-gradient(90deg, #dc2626 0%, #f97316 100%);
+}
+
+.hud-bottom-bar.is-crowd {
+  grid-template-columns: minmax(220px, 340px) minmax(0, 1fr);
+}
+
+.ui-root.is-touch-active .hud-bottom-bar.is-crowd {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* --- 行動觸控「切換目標」鈕（位於右側 9 鍵上方，零遮擋） --- */
+
+.ui-touch-target-btn {
+  position: absolute;
+  right: max(18px, var(--safe-right));
+  bottom: calc(max(14px, var(--safe-bottom)) + 180px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 104px;
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 12px;
+  border: 1.5px solid rgba(56, 189, 248, 0.78);
+  background: rgba(11, 24, 38, 0.88);
+  color: #e0f2fe;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.48);
+  pointer-events: auto;
+  touch-action: none;
+  cursor: pointer;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.ui-touch-target-btn.is-held {
+  transform: scale(0.93);
+  background: rgba(56, 189, 248, 0.9);
+  border-color: #ffffff;
+  color: #0b0e14;
+}
+
+/* --- 觀戰視角切換列 --- */
+
+.hud-spectator-bar {
+  position: relative;
+  z-index: 5;
+  align-self: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  margin: auto auto max(14px, var(--safe-bottom));
+  padding: 8px 14px;
+  max-width: calc(100% - max(20px, var(--safe-left)) - max(20px, var(--safe-right)));
+  border-radius: var(--ui-radius-lg);
+  background: rgba(9, 13, 20, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.52);
+  pointer-events: auto;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.hud-spectator-summary {
+  font-size: 12px;
+  font-weight: 800;
+  color: #e0f2fe;
+  text-align: center;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud-spectator-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+
+.hud-spec-btn {
+  min-height: 36px;
+  padding: 5px 11px;
+  font-size: 12px;
+  background: #141c2c;
+  border-color: rgba(148, 163, 184, 0.36);
+  color: #f1f5f9;
+}
+
+.hud-spec-btn.is-active {
+  background: rgba(56, 189, 248, 0.28);
+  border-color: #38bdf8;
+  color: #ffffff;
+}
+
+/* --- 結算 2–8 人名次表與賽後不斷線切換列 --- */
+
+.ui-result-winner-team {
+  display: inline-block;
+  margin: 2px auto 6px;
+  padding: 3px 12px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  background: rgba(251, 191, 36, 0.2);
+  border: 1px solid rgba(251, 191, 36, 0.72);
+  color: #fef08a;
+}
+
+.ui-result-winner-team[data-lan-winner-team='a'] {
+  background: rgba(232, 71, 59, 0.24);
+  border-color: rgba(232, 71, 59, 0.8);
+  color: #fecaca;
+}
+
+.ui-result-winner-team[data-lan-winner-team='b'] {
+  background: rgba(59, 130, 232, 0.24);
+  border-color: rgba(59, 130, 232, 0.8);
+  color: #bfdbfe;
+}
+
+.ui-result-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ui-standings-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.ui-standing-row {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: var(--ui-radius-md);
+  background: #121824;
+  border: 1px solid var(--ui-border);
+  min-width: 0;
+}
+
+.ui-standing-row.is-winner {
+  border-color: rgba(251, 191, 36, 0.76);
+  background: #1b1912;
+}
+
+.ui-standing-row.is-local {
+  box-shadow: inset 0 0 0 1px rgba(255, 176, 58, 0.42);
+}
+
+.ui-standing-row.is-dc {
+  border-style: dashed;
+  border-color: rgba(239, 68, 68, 0.58);
+}
+
+.ui-standing-rank {
+  font-size: 16px;
+  font-weight: 900;
+  color: var(--ui-accent-bright);
+  text-align: center;
+}
+
+.ui-standing-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ui-standing-tags {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ui-standing-slot {
+  font-family: var(--ui-font-mono);
+  font-size: 11px;
+  font-weight: 800;
+  color: #cbd5e1;
+}
+
+.ui-standing-name {
+  font-size: 14.5px;
+  font-weight: 800;
+  color: #f8fafc;
+}
+
+.ui-standing-status {
+  font-size: 11.5px;
+  color: #86efac;
+}
+
+.ui-standing-status.is-out {
+  color: #fca5a5;
+}
+
+.ui-standing-stats {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: #e2e8f0;
+  white-space: nowrap;
+}
+
+.ui-result-room-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: var(--ui-radius-md);
+  background: #101624;
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  min-width: 0;
+}
+
+.ui-result-room-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ui-result-room-title {
+  font-size: 12.5px;
+  font-weight: 800;
+  color: #e0f2fe;
+}
+
+.ui-result-room-counts {
+  font-size: 11.5px;
+  color: var(--ui-text-muted);
+}
+
+.ui-result-room-switches {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ui-result-role-slot:empty,
+.ui-result-team-slot:empty {
+  display: none;
+}
+
+/* --- 行動端零 backdrop-filter 保底（所有 2–8 人新覆層） --- */
+
+.ui-root.is-touch-device .ui-lan-room-panel,
+.ui-root.is-touch-device .ui-select-room-bar,
+.ui-root.is-touch-device .hud-minibar,
+.ui-root.is-touch-device .hud-spectator-bar,
+.ui-root.is-touch-device .ui-touch-target-btn,
+.ui-root.is-touch-device .ui-result-room-bar {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+@media (max-width: 900px), (max-height: 520px) and (orientation: landscape) {
+  .ui-lan-room-panel,
+  .ui-select-room-bar,
+  .hud-minibar,
+  .hud-spectator-bar,
+  .ui-touch-target-btn,
+  .ui-result-room-bar {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+/* --- 響應式六視口適配：平板／直向手機 (max-width: 900px / 390×844) --- */
+
+@media (max-width: 900px) {
+  .ui-lan-roster-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ui-select-room-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 5px;
+    padding: 5px max(10px, var(--safe-right)) 5px max(10px, var(--safe-left));
+  }
+  .ui-select-role-controls {
+    justify-content: space-between;
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 560px) {
+  .ui-lan-room-panel {
+    padding: 10px 11px;
+    gap: 8px;
+  }
+  .ui-lan-format-group {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+  }
+  .ui-lan-format-btn {
+    text-align: center;
+    padding: 6px 6px;
+    font-size: 11.5px;
+  }
+  .ui-lan-seat-row {
+    padding: 8px 9px;
+  }
+  .ui-standing-row {
+    grid-template-columns: 34px minmax(0, 1fr);
+    row-gap: 4px;
+    padding: 8px 10px;
+  }
+  .ui-standing-stats {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding-left: 44px;
+    font-size: 11px;
+  }
+  .hud-minibar {
+    min-width: 86px;
+    flex: 1 1 88px;
+    padding: 3px 5px;
+  }
+  .hud-spectator-bar {
+    padding: 6px 8px;
+  }
+  .hud-spec-btn {
+    min-height: 34px;
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+  .ui-touch-target-btn {
+    right: max(8px, var(--safe-right));
+    bottom: calc(max(8px, var(--safe-bottom)) + 150px);
+    min-width: 86px;
+    min-height: 36px;
+    font-size: 11px;
+  }
+}
+
+/* --- 低高度手機橫屏 (844×390: max-height: 520px and landscape) --- */
+
+@media (max-height: 520px) and (orientation: landscape) {
+  .ui-lan-room-panel {
+    padding: 9px 11px;
+    gap: 7px;
+  }
+  .ui-lan-roster-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .ui-lan-seat-row {
+    padding: 6px 8px;
+    gap: 5px;
+  }
+  .ui-lan-seat-tag,
+  .ui-lan-seat-state,
+  .ui-lan-seat-rtt {
+    font-size: 10.5px;
+  }
+  .ui-lan-seg-btn {
+    padding: 3px 7px;
+    font-size: 10.5px;
+  }
+  .ui-select-room-bar {
+    flex-direction: row;
+    align-items: center;
+    padding: 3px max(10px, var(--safe-right)) 3px max(10px, var(--safe-left));
+    gap: 6px;
+  }
+  .ui-select-seat-chip {
+    padding: 2px 6px;
+    font-size: 10.5px;
+  }
+  .ui-select-format-badge {
+    display: none;
+  }
+  .hud-minibar-strip {
+    flex-wrap: nowrap;
+    justify-content: center;
+    overflow-x: auto;
+    gap: 4px;
+    padding: 2px max(10px, var(--safe-right)) 0 max(10px, var(--safe-left));
+    scrollbar-width: none;
+  }
+  .hud-minibar-strip::-webkit-scrollbar {
+    display: none;
+  }
+  .hud-minibar {
+    min-width: 84px;
+    max-width: 124px;
+    flex: 1 1 90px;
+    padding: 2px 5px;
+    gap: 2px;
+  }
+  .hud-minibar-head {
+    font-size: 9.5px;
+  }
+  .hud-minibar-track {
+    height: 4px;
+  }
+  .ui-touch-target-btn {
+    right: max(10px, var(--safe-right));
+    bottom: calc(max(8px, var(--safe-bottom)) + 150px);
+    min-width: 88px;
+    min-height: 36px;
+    height: 36px;
+    padding: 0 10px;
+    font-size: 11.5px;
+    border-radius: 10px;
+  }
+  .hud-spectator-bar {
+    flex-direction: row;
+    flex-wrap: nowrap;
+    gap: 8px;
+    margin-bottom: max(8px, var(--safe-bottom));
+    padding: 5px 10px;
+  }
+  .hud-spectator-summary {
+    font-size: 11px;
+    max-width: 240px;
+  }
+  .hud-spectator-actions {
+    flex-wrap: nowrap;
+    gap: 4px;
+  }
+  .hud-spec-btn {
+    min-height: 32px;
+    padding: 4px 8px;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  .ui-standing-row {
+    padding: 6px 9px;
+    gap: 8px;
+  }
+  .ui-standing-rank {
+    font-size: 13.5px;
+  }
+  .ui-standing-name {
+    font-size: 12.5px;
+  }
+  .ui-standing-stats {
+    font-size: 11px;
+    gap: 7px;
+  }
+  .ui-result-room-bar {
+    padding: 7px 10px;
+  }
+}
+
+/* --- 超矮手機橫屏 (780×320: max-height: 360px and landscape) --- */
+
+@media (max-height: 360px) and (orientation: landscape) {
+  .ui-lan-room-panel {
+    padding: 6px 8px;
+    gap: 5px;
+  }
+  .ui-lan-format-btn {
+    padding: 3px 7px;
+    font-size: 10.5px;
+  }
+  .ui-lan-seat-row {
+    padding: 5px 7px;
+    gap: 4px;
+  }
+  .ui-select-room-bar {
+    padding: 2px max(8px, var(--safe-right)) 2px max(8px, var(--safe-left));
+  }
+  .ui-select-seat-chip {
+    padding: 1px 5px;
+    font-size: 10px;
+  }
+  .hud-minibar-strip {
+    gap: 3px;
+    padding: 1px max(8px, var(--safe-right)) 0 max(8px, var(--safe-left));
+  }
+  .hud-minibar {
+    min-width: 74px;
+    max-width: 106px;
+    flex: 1 1 78px;
+    padding: 2px 4px;
+  }
+  .hud-minibar-head {
+    font-size: 9px;
+    gap: 3px;
+  }
+  .hud-minibar-swatch {
+    width: 6px;
+    height: 6px;
+  }
+  .hud-minibar-track {
+    height: 3px;
+  }
+  .ui-touch-target-btn {
+    right: max(8px, var(--safe-right));
+    bottom: calc(max(6px, var(--safe-bottom)) + 144px);
+    min-width: 80px;
+    min-height: 32px;
+    height: 32px;
+    padding: 0 8px;
+    font-size: 10.5px;
+    border-radius: 9px;
+  }
+  .hud-spectator-bar {
+    gap: 6px;
+    margin-bottom: max(5px, var(--safe-bottom));
+    padding: 4px 8px;
+  }
+  .hud-spectator-summary {
+    font-size: 10.5px;
+    max-width: 190px;
+  }
+  .hud-spec-btn {
+    min-height: 28px;
+    padding: 3px 7px;
+    font-size: 10.5px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-lan-format-btn,
+  .ui-touch-target-btn {
     transition: none !important;
     animation: none !important;
   }

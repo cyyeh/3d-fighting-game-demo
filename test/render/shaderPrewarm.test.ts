@@ -12,6 +12,8 @@ import {
   type Material,
   type Object3D,
 } from 'three';
+import { RIG_OPACITY_VARIANTS } from '../../src/assets/characters/materials/rigFx';
+import { createCrowdMarkers } from '../../src/render/crowdMarkers';
 import { prewarmBattleShaders } from '../../src/render/shaderPrewarm';
 
 /** 記錄每次 compile 的目標，以及當下各材質的 transparent 狀態（模擬 three 依材質現況取 program）。 */
@@ -91,4 +93,18 @@ describe('對戰 shader 預熱（避免戰鬥中第一次切換透明／VFX 入�
     expect(prewarmBattleShaders(flaky, scene, camera, [root])).toBe(1);
     expect(body.transparent).toBe(false);
   });
+});
+
+it('context 恢復期間已淡出的動態骨架材質會預熱不透明版，兩個實例化物件走場景預熱', () => {
+  const scene = new Scene();
+  const body = new MeshStandardMaterial({ transparent: true, opacity: 0.5 });
+  body.userData[RIG_OPACITY_VARIANTS] = true;
+  const root = rig(body);
+  const markers = createCrowdMarkers();
+  scene.add(root, markers.root);
+  const renderer = recordingRenderer([body, markers.shadows.material, markers.rings.material]);
+  expect(prewarmBattleShaders(renderer, scene, new PerspectiveCamera(), [root])).toBe(1);
+  expect(renderer.calls.map((call) => call.transparent)).toEqual([[true, true, true], [false, true, true]]);
+  expect(body.transparent).toBe(true);
+  markers.dispose();
 });

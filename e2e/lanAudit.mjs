@@ -140,7 +140,7 @@ export function lanGuardsInit() {
     failNextRtc: false,
   };
 
-  const livePcs = new Set();
+  const livePcs = new Map();
 
   const OrigPC = window.RTCPeerConnection;
   if (typeof OrigPC === 'function') {
@@ -171,7 +171,7 @@ export function lanGuardsInit() {
       }
 
       const pc = new OrigPC(config, ...rest);
-      livePcs.add(pc);
+      livePcs.set(pc, pcIndex);
 
       const recordCand = (candObj) => {
         if (!candObj || !candObj.candidate) return;
@@ -274,13 +274,14 @@ export function lanGuardsInit() {
     async collectStats() {
       const candidates = [];
       const pairs = [];
-      for (const pc of [...livePcs]) {
+      for (const [pc, pcIndex] of [...livePcs]) {
         try {
           const report = await pc.getStats();
           report.forEach((stat) => {
             if (stat.type === 'local-candidate' || stat.type === 'remote-candidate') {
               const addr = stat.address || stat.ip || '';
               candidates.push({
+                pcIndex,
                 dir: stat.type,
                 candidateType: String(stat.candidateType ?? 'unknown').toLowerCase(),
                 protocol: String(stat.protocol ?? '').toLowerCase(),
@@ -304,6 +305,7 @@ export function lanGuardsInit() {
         ...this.snapshot(),
         statsCandidates: candidates,
         statsPairs: pairs,
+        livePcIds: [...livePcs.values()],
       };
     },
   };
@@ -314,14 +316,40 @@ function peerExtraInstrumentationInit() {
   if (!window.__e2eFrames) {
     const frames = [];
     let last = 0;
+    const nativeRaf = window.requestAnimationFrame.bind(window);
+    let frameWork = null;
+    window.requestAnimationFrame = function (callback) {
+      return nativeRaf((timestamp) => {
+        if (frameWork === null) {
+          callback(timestamp);
+          return;
+        }
+        const start = performance.now();
+        try {
+          callback(timestamp);
+        } finally {
+          const elapsed = performance.now() - start;
+          frameWork.set(timestamp, (frameWork.get(timestamp) ?? 0) + elapsed);
+        }
+      });
+    };
     const tick = (now) => {
       if (last) frames.push(now - last);
       last = now;
       if (frames.length > 60000) frames.splice(0, 30000);
-      requestAnimationFrame(tick);
+      nativeRaf(tick);
     };
-    requestAnimationFrame(tick);
+    nativeRaf(tick);
     window.__e2eFrames = {
+      startMeasurement() {
+        frames.length = 0;
+        frameWork = new Map();
+      },
+      finishMeasurement() {
+        const jsWork = [...(frameWork?.values() ?? [])];
+        frameWork = null;
+        return { frames: this.take(), jsWork };
+      },
       take() {
         const out = frames.slice();
         frames.length = 0;
@@ -460,6 +488,7 @@ function makeIssues() {
     workers: [],
     serviceWorkers: [],
     normalTextures: [],
+    crashes: [],
   };
 }
 
@@ -475,9 +504,11 @@ function makePeerObject({
   engine,
   origin,
   ownContext,
+  seatHint = null,
 }) {
   const peer = {
     label,
+    seat: seatHint,
     ctx,
     page,
     cdp,
@@ -518,6 +549,13 @@ function makePeerObject({
       const s = await peer.snap();
       return s?.lan ?? null;
     },
+
+    async room() { return (await peer.lan())?.room ?? null; },
+    async multi() { return (await peer.snap())?.multi ?? null; },
+    async crowd() { return (await peer.snap())?.crowd ?? null; },
+    async camera() { return (await peer.snap())?.camera ?? null; },
+    async pc() { return page.evaluate(() => window.__e2eLan.snapshot()); },
+    async gl() { return peer.glLive(); },
 
     async glLive() {
       return page.evaluate(() => (window.__e2eGl ? window.__e2eGl.live() : null));
@@ -599,7 +637,9 @@ export async function createPeer(browser, opts) {
   const {
     label = 'peer',
     origin,
-    viewport = { width: 1366, height: 768 },
+    light = false,
+    seatHint = null,
+    viewport = light ? { width: 640, height: 360 } : { width: 1366, height: 768 },
     isMobile = false,
     hasTouch = false,
     userAgent,
@@ -628,6 +668,11 @@ export async function createPeer(browser, opts) {
     ...(reducedMotion ? { reducedMotion } : {}),
   });
 
+  if (light) {
+    await ctx.addInitScript(() => {
+      localStorage.setItem('pro-arena-fighter.settings.v1', JSON.stringify({ quality: 'low' }));
+    });
+  }
   await ctx.addInitScript(peerExtraInstrumentationInit);
   await ctx.addInitScript(e2eGuardsInit, { logCsp: true });
   await ctx.addInitScript(lanGuardsInit);
@@ -681,6 +726,7 @@ export async function createPeer(browser, opts) {
     if (m.type() === 'error') issues.consoleErrors.push(entry);
     else if (m.type() === 'warning') issues.consoleWarnings.push(entry);
   });
+  page.on('crash', () => issues.crashes.push(label));
   page.on('pageerror', (e) => issues.pageErrors.push(`[${label}] ${String(e?.stack ?? e)}`));
   page.on('worker', (w) => issues.workers.push(`[${label}] ${w.url()}`));
   page.on('requestfailed', (r) => issues.requestFailed.push(`[${label}] ${r.url()} ${r.failure()?.errorText ?? ''}`));
@@ -714,6 +760,7 @@ export async function createPeer(browser, opts) {
     engine,
     origin: allowedOrigin,
     ownContext: true,
+    seatHint,
   });
 }
 
@@ -772,7 +819,7 @@ export async function gotoLanLobby(peer) {
     s = await peer.snap();
   }
   if (s?.screen === 'mode_select') {
-    await peer.tap(peer.page.locator('.ui-mode-card', { hasText: '同區網雙人對戰' }));
+    await peer.tap(peer.page.locator('.ui-mode-card', { hasText: '同區網雙人／多人房間' }));
     await peer.waitFor((x) => x.screen === 'lan_lobby', 'lan_lobby', 10000);
   }
 }
@@ -1107,24 +1154,24 @@ export async function auditScanFallback(peer, check, { label = peer.label, mode 
   if (peer.isMobile) check(`${label}：掃碼降級（${mode}）N8 零 backdrop-filter`, bf.length === 0, bf);
 }
 
-/**
- * 雙頁真實 WebRTC DataChannel 連線（iceServers: []）：
- * 房主建立 Offer（檢核 SVG QR 與 AR1O 碼，選配測一次錯碼 code_wrong_role 恢復）→
- * 加入方貼入 Offer 產生 Answer（檢核 SVG QR 與 AR1A 碼）→ 房主套用 Answer →
- * 雙方 connectionState/dataChannelState === 'open' 並自動進入選角。
- */
-export async function lanConnect(host, guest, { check, label = '區網連線', testWrongRole = true, onUncovered = null } = {}) {
-  const vis = await Promise.all([
-    host.page.evaluate(() => document.visibilityState),
-    guest.page.evaluate(() => document.visibilityState),
-  ]);
-  check(`${label}：雙頁皆為前景可見（visibilityState === 'visible'）`, vis[0] === 'visible' && vis[1] === 'visible', vis);
+/** 以真實 Offer／Answer 交換配對指定席位，保持已開通的其他通道。 */
+export async function roomPairSeat(host, guest, seat, {
+  check, label = `房間席 ${seat}`, testWrongRole = false, testRegenerate = false, onUncovered = null, onOffer,
+} = {}) {
+  const vis = await Promise.all([host, guest].map((peer) => peer.page.evaluate(() => document.visibilityState)));
+  check(`${label}：配對雙頁均為前景可見`, vis.every((state) => state === 'visible'), vis);
+  const room = await host.room();
+  if (!room) await gotoLanLobby(host);
+  else check(`${label}：配對前是空席`, room.seats[seat]?.state === 'empty');
+  await gotoLanLobby(guest);
 
-  await Promise.all([gotoLanLobby(host), gotoLanLobby(guest)]);
   const tStart = Date.now();
-
-  // 1. 房主建立房間（僅 ICE 收集／失敗歸類為 LanWebRtcConnectError）
-  await host.tap('[data-lan-action="create"]');
+  if (!room) {
+    if (seat !== 1) throw new Error('首次配對須從席 1 開始');
+    await host.tap('[data-lan-action="create"]');
+  } else {
+    await host.tap(`[data-lan-seat="${seat}"] [data-lan-action="open-seat"]`);
+  }
   let hostOffer;
   try {
     hostOffer = await host.waitFor(
@@ -1138,6 +1185,16 @@ export async function lanConnect(host, guest, { check, label = '區網連線', t
   if (hostOffer.lan?.lobbyStep === 'failed') {
     throw new LanWebRtcConnectError('host_offer_failed', `lastError=${hostOffer.lan?.lastError}`);
   }
+  if (testRegenerate) {
+    const oldCode = hostOffer.lan.localCode;
+    const oldPc = await host.pc();
+    await host.tap('[data-lan-action="regenerate"]');
+    hostOffer = await host.waitFor((s) => s.lan?.lobbyStep === 'host_offer' && s.lan.localCode && s.lan.localCode !== oldCode, '新席位 Offer', 15000);
+    const pc = await host.pc();
+    check(`${label}：重產 Offer 並關閉舊連線`, pc.created === oldPc.created + 1 && pc.closed === oldPc.closed + 1);
+  }
+  const pairingShown = await host.page.locator(`[data-lan-pairing-seat="${seat}"]`).isVisible();
+  check(`${label}：交換面板及 offering 對應指定席位`, pairingShown && hostOffer.lan.room?.seats[seat]?.state === 'offering');
   const offerCode = hostOffer.lan.localCode;
   const hostQr = await probeQr(host.page);
   check(
@@ -1145,6 +1202,8 @@ export async function lanConnect(host, guest, { check, label = '區網連線', t
     hostQr.exists && hostQr.paths === 1 && hostQr.square && hostQr.svgW >= 148 && hostQr.codeText === offerCode && /^AR1O\./.test(offerCode) && offerCode.length <= 240,
     { ...hostQr, codeText: undefined, offerLen: offerCode.length },
   );
+
+  if (onOffer) await onOffer(host, seat);
 
   // 錯碼負向測試：房主誤貼 Offer 給自己 → code_wrong_role 且房間保留可恢復
   if (testWrongRole) {
@@ -1185,53 +1244,53 @@ export async function lanConnect(host, guest, { check, label = '區網連線', t
     { ...guestQr, codeText: undefined, answerLen: answerCode.length },
   );
 
-  // 3. 房主貼入 Answer → 雙端連通進入選角（ICE／DataChannel 開通逾時歸類為 LanWebRtcConnectError）
+  // Immediately after the click handler, the native transport is accepting the Answer.
+  const submit = host.page.locator('[data-lan-action="submit"]');
   await host.page.locator('textarea[data-lan-code-input]').fill(answerCode);
-  await host.tap('[data-lan-action="submit"]');
-
+  await submit.evaluate((button, seatIndex) => {
+    button.addEventListener('click', () => {
+      const state = window.__ARENA__.snapshot();
+      window.__e2ePairingState = {
+        step: state.lan.lobbyStep,
+        state: state.lan.room.seats[seatIndex].state,
+      };
+    }, { once: true });
+  }, seat);
+  await host.tap(submit);
   let hOpen;
   let gOpen;
   try {
-    [hOpen, gOpen] = await Promise.all([
-      host.waitFor(
-        (s) =>
-          (s.lan?.connectionState === 'open' && s.lan?.dataChannelState === 'open' && s.screen === 'character_select') ||
-          (s.screen === 'lan_lobby' && s.lan?.lobbyStep === 'failed'),
-        'host open → character_select',
-        20000,
-      ),
-      guest.waitFor(
-        (s) =>
-          (s.lan?.connectionState === 'open' && s.lan?.dataChannelState === 'open' && s.screen === 'character_select') ||
-          (s.screen === 'lan_lobby' && s.lan?.lobbyStep === 'failed'),
-        'guest open → character_select',
-        20000,
-      ),
-    ]);
+    [hOpen, gOpen] = await Promise.all([host, guest].map((peer) => peer.waitFor(
+      (s) => s.lan?.lobbyStep === 'failed' ||
+        (s.screen === 'lan_lobby' && s.lan?.lobbyStep === 'room' && s.lan?.room?.seats[seat]?.state === 'open'),
+      'DataChannel open → room', 20000,
+    )));
   } catch (err) {
     throw new LanWebRtcConnectError('datachannel_open_timeout', String(err?.message ?? err));
   }
-  if (hOpen.lan?.lobbyStep === 'failed' || gOpen.lan?.lobbyStep === 'failed') {
-    throw new LanWebRtcConnectError(
-      'datachannel_open_failed',
-      `host=${hOpen.lan?.lastError ?? 'ok'}, guest=${gOpen.lan?.lastError ?? 'ok'}`,
-    );
+  if ([hOpen, gOpen].some((s) => s.lan.lobbyStep === 'failed')) {
+    throw new LanWebRtcConnectError('datachannel_open_failed', `host=${hOpen.lan.lastError}, guest=${gOpen.lan.lastError}`);
   }
+  const connecting = await host.page.evaluate(() => window.__e2ePairingState);
+  check(`${label}：Offer 已套用 Answer，指定席位先進入 connecting 再開通`,
+    connecting?.step === 'host_connecting' && connecting?.state === 'connecting', connecting);
+  host.seat = 0;
+  guest.seat = seat;
   const handshakeMs = Date.now() - tStart;
 
   // 等待至少一次心跳 RTT 量測（心跳週期 1000 ms）
   const rttDeadline = Date.now() + 3000;
-  let hostRtt = hOpen.lan.rttMs;
+  let hostRtt = hOpen.lan.room.seats[seat].rttMs;
   let guestRtt = gOpen.lan.rttMs;
   while (Date.now() < rttDeadline && (hostRtt === null || guestRtt === null)) {
     await sleep(200);
-    hostRtt = (await host.lan())?.rttMs ?? null;
+    hostRtt = (await host.room())?.seats[seat].rttMs ?? null;
     guestRtt = (await guest.lan())?.rttMs ?? null;
   }
 
   check(
-    `${label}：雙端 WebRTC DataChannel 開通（open）並同步進入選角（slot 0 / 1）`,
-    hOpen.lan.localSlot === 0 && gOpen.lan.localSlot === 1 && hOpen.lan.dataChannelState === 'open' && gOpen.lan.dataChannelState === 'open',
+    `${label}：雙端 WebRTC DataChannel 開通（open）並同步進入房間，席位與 RTT 正確`,
+    hOpen.lan.room.selfSeat === 0 && gOpen.lan.room.selfSeat === seat && hOpen.lan.dataChannelState === 'open' && gOpen.lan.dataChannelState === 'open' && hostRtt !== null && guestRtt !== null,
     { handshakeMs, offerLen: offerCode.length, answerLen: answerCode.length, hostRtt, guestRtt },
   );
 
@@ -1245,6 +1304,23 @@ export async function lanConnect(host, guest, { check, label = '區網連線', t
     rttMs: hostRtt,
     guestRttMs: guestRtt,
   };
+}
+
+export async function lanConnect(host, guest, {
+  check, label = '區網連線', testWrongRole = true, onUncovered = null, enterSelect = true,
+} = {}) {
+  const pairing = await roomPairSeat(host, guest, 1, { check, label, testWrongRole, onUncovered });
+  const rooms = await Promise.all([host.room(), guest.room()]);
+  check(`${label}：房主與加入方先留在大廳，2 名參戰使用 lockstep`,
+    rooms.every((room) => room.phase === 'lobby' && room.syncMode === 'lockstep' && room.fighterCount === 2));
+  if (enterSelect) {
+    await host.tap('[data-lan-action="start-select"]');
+    const states = await Promise.all([host, guest].map((peer) =>
+      peer.waitFor((s) => s.screen === 'character_select', '房主開始選角', 15000)));
+    check(`${label}：房主開始選角後雙頁同時進入選角（slot 0 / 1）`,
+      states.every((s, slot) => s.lan.localSlot === slot && s.lan.room.syncMode === 'lockstep'));
+  }
+  return pairing;
 }
 
 /**
@@ -1324,9 +1400,13 @@ export async function auditLanNetwork(peer, check, { label = peer.label, onUncov
   // WebKit 若僅因本機 mDNS 競速出現 prflx（零 srflx/relay/other），改標未覆蓋附計數、不計為通過。
   const localEventsAllHost = iceEvents.length > 0 && iceEvents.every((e) => e.type === 'host');
   const allStatsAreHost = cands.length > 0 && cands.every((c) => c.candidateType === 'host');
+  const allConnectionsHaveBothHosts = stats?.livePcIds?.length > 0 && stats.livePcIds.every((pcIndex) =>
+    ['local-candidate', 'remote-candidate'].every((dir) =>
+      cands.some((candidate) => candidate.pcIndex === pcIndex && candidate.dir === dir && candidate.candidateType === 'host')));
+
   const strictN2 =
     Boolean(stats) &&
-    allStatsAreHost &&
+    allStatsAreHost && allConnectionsHaveBothHosts &&
     counts.localHost >= 1 &&
     counts.remoteHost >= 1 &&
     counts.srflx === 0 &&
@@ -1698,25 +1778,41 @@ function mulberry32(seed) {
 }
 
 /** 給單一 Peer 使用的 solo 鍵盤機器人（slot = 0 房主或 1 加入方）。 */
-export function createLanKeyboardBot(peer, slot, seed = 17, { aggressive = false } = {}) {
+export function createLanKeyboardBot(peer, slot, seed = 17, { aggressive = false, skills = true, idle = false, openingMove = null } = {}) {
   const keys = SOLO_KEYS;
   const rng = mulberry32(seed);
   let held = [];
+  let openingDone = false;
+  const centerX = (peer.page.viewportSize()?.width ?? 1366) / 2;
   return {
     async step(snap) {
       const kb = peer.page.keyboard;
-      const me = snap?.fighterDetail?.[slot] ?? null;
-      const foe = snap?.fighterDetail?.[1 - slot] ?? null;
+      if (idle) return null;
+      const localSlot = snap?.lan?.room?.localFighterSlot ?? slot;
+      const target = snap?.multi?.targetSlots[localSlot] ?? 1 - localSlot;
+      const me = snap?.fighterDetail?.[localSlot] ?? null;
+      const foe = snap?.fighterDetail?.[target] ?? null;
+      const crowd = (snap?.multi?.fighterCount ?? 2) > 2;
       const meterFull = (me?.meter ?? 0) >= 100;
-      const towardRight = me?.chestScreen && foe?.chestScreen ? foe.chestScreen.x >= me.chestScreen.x : slot === 0;
+      const dist = me && foe ? Math.hypot(me.x - foe.x, me.z - foe.z) : null;
+      // The focused camera frames the local fighter and their target on either side of its centre.
+      const towardRight = me?.chestScreen && (foe?.chestScreen || crowd)
+        ? (foe?.chestScreen?.x ?? centerX) >= me.chestScreen.x
+        : crowd ? (Math.floor(snap.tick / 100) + localSlot) % 2 === 0 : slot === 0;
       const toward = towardRight ? keys.right : keys.left;
       const away = towardRight ? keys.left : keys.right;
 
-      if (rng() < 0.25 || held.length === 0) {
+      if (crowd && aggressive) {
+        const desired = dist === null || dist > 1.7 ? [toward] : [];
+        if (!same(desired, held)) {
+          for (const key of held) await kb.up(key);
+          for (const key of desired) await kb.down(key);
+          held = desired;
+        }
+      } else if (rng() < 0.25 || held.length === 0) {
         for (const k of held) await kb.up(k);
         if (aggressive) {
-          const dist = me && foe ? Math.hypot(me.x - foe.x, me.z - foe.z) : 5;
-          held = dist > 1.7 ? [toward] : rng() < 0.7 ? [toward] : [];
+          held = dist === null || dist > 1.7 ? [toward] : rng() < 0.7 ? [toward] : [];
         } else {
           const r = rng();
           held =
@@ -1735,7 +1831,17 @@ export function createLanKeyboardBot(peer, slot, seed = 17, { aggressive = false
         for (const k of held) await kb.down(k);
       }
 
+      if (crowd && aggressive) {
+        if (openingMove && !openingDone) {
+          openingDone = me?.action === 'skill_1';
+          // Close the initial gap before the ranged opener.
+          if (!openingDone) return snap.tick >= 155 ? openingMove : null;
+        }
+        if (dist !== null && dist > 2.2) return dist <= 4 && rng() < 0.22 ? keys.s1 : null;
+        if (dist === null && snap.tick % 190 < 90) return null;
+      }
       const r = rng();
+      if (!skills) return r < 0.6 ? keys.light : keys.heavy;
       if (aggressive) {
         return meterFull && r < 0.45
           ? keys.ult
@@ -2062,129 +2168,108 @@ export async function lanPauseResume(host, guest, check, { pauser = 'host', labe
   return probeB;
 }
 
-/**
- * 結算投票（plan §2 L7）：
- * - vote === 'rematch'：先只投房主，驗證不推進；加入方再投後雙端同步重開第 1 回合 0–0（matchId 遞增）。
- * - vote === 'character_select' | 'stage_select'：房主點選後雙端同步換頁。
- */
-export async function lanResultVote(host, guest, check, { vote = 'rematch', label = '區網結算投票' } = {}) {
-  await Promise.all([
-    host.waitFor((s) => s.screen === 'result', 'host result', 15000),
-    guest.waitFor((s) => s.screen === 'result', 'guest result', 15000),
-  ]);
-
-  if (vote === 'rematch') {
-    const prevMatchId = (await host.lan())?.matchId ?? 0;
-    await host.tap(host.page.getByRole('button', { name: '再戰一場', exact: true }));
-    await sleep(900);
-    const [hMid, gMid] = await Promise.all([host.snap(), guest.snap()]);
-    check(
-      `${label}：僅單方投「再戰一場」不推進（雙端仍停於結算畫面）`,
-      hMid.screen === 'result' && gMid.screen === 'result',
-      { host: hMid.screen, guest: gMid.screen },
-    );
-
-    await guest.tap(guest.page.getByRole('button', { name: '再戰一場', exact: true }));
-    const [hNext, gNext] = await Promise.all([
-      host.waitFor((s) => s.screen === 'battle' && s.round === 1 && s.roundWins?.[0] === 0 && s.roundWins?.[1] === 0, 'host rematch battle', 20000),
-      guest.waitFor((s) => s.screen === 'battle' && s.round === 1 && s.roundWins?.[0] === 0 && s.roundWins?.[1] === 0, 'guest rematch battle', 20000),
-    ]);
-    check(
-      `${label}：雙方皆投「再戰一場」後同步重開第 1 回合 0–0（matchId 遞增）`,
-      hNext.lan.matchId > prevMatchId && hNext.lan.matchId === gNext.lan.matchId,
-      { prevMatchId, hostMatchId: hNext.lan.matchId, guestMatchId: gNext.lan.matchId },
-    );
-    return;
-  }
-
-  const btnText = vote === 'character_select' ? '重新選角' : '更換場地';
-  const targetScreen = vote;
-  await host.tap(host.page.getByRole('button', { name: btnText, exact: true }));
-  const [hTarget, gTarget] = await Promise.all([
-    host.waitFor((s) => s.screen === targetScreen, `host ${targetScreen}`, 15000),
-    guest.waitFor((s) => s.screen === targetScreen, `guest ${targetScreen}`, 15000),
-  ]);
-  check(
-    `${label}：房主選擇「${btnText}」後雙端同步切換至 ${targetScreen}`,
-    hTarget.screen === targetScreen && gTarget.screen === targetScreen,
-    { host: hTarget.screen, guest: gTarget.screen },
-  );
+/** 2P 結算後由房主決定下一個畫面。 */
+export async function lanResultVote(host, guest, check, { vote = 'rematch', label = '區網賽後決定' } = {}) {
+  const [before] = await Promise.all([host, guest].map((peer) => peer.waitFor((s) => s.screen === 'result', 'result', 15000)));
+  await auditHostResultControls(host, [host, guest], check, label);
+  const button = { rematch: '再戰一場', character_select: '重新選角', stage_select: '更換場地' }[vote];
+  await host.tap(host.page.getByRole('button', { name: button, exact: true }));
+  const [h, g] = await Promise.all([host, guest].map((peer) => peer.waitFor((s) =>
+    vote === 'rematch' ? s.screen === 'battle' && s.round === 1 && s.roundWins?.every((wins) => wins === 0) : s.screen === vote,
+  button, 20000)));
+  check(`${label}：房主「${button}」同步推進雙端`, vote !== 'rematch' ||
+    (h.lan.matchId > before.lan.matchId && h.lan.matchId === g.lan.matchId), { host: h.lan.matchId, guest: g.lan.matchId });
 }
 
-/**
- * 稽核斷線與安全釋放（plan §2 L8）：
- * - mode === 'leave'：closer 主動離開房間（自按下「離開房間」起算）→ survivor ≤ 3 s 內回大廳 failed 且 lastError === 'peer_left'。
- * - mode === 'close'：直接關閉 closer.page → survivor 於心跳逾時窗（4–10 s）內回大廳 failed 且 lastError === 'peer_timeout'，[data-lan-error] 可見。
- */
-export async function auditLanDisconnect(survivor, closer, check, { label = '區網斷線', mode = 'leave', baseline = null } = {}) {
-  await closer.captureFinalGuards();
+async function auditHostResultControls(host, peers, check, label) {
+  const controls = await Promise.all(peers.map(async (peer) => {
+    const buttons = peer.page.getByRole('button', { name: /^(再戰一場|重新選角|更換場地|回房間大廳)$/ });
+    const enabled = await buttons.evaluateAll((nodes) => nodes.filter((n) => !n.disabled && n.getClientRects().length).length);
+    return { host: host === peer, enabled, voteIndicators: await peer.page.locator('.is-voted:visible').count() };
+  }));
+  check(`${label}：只有房主操作賽後流程，無投票`,
+    controls.every((v) => (v.host ? v.enabled > 0 : v.enabled === 0) && v.voteIndicators === 0), controls);
+}
 
-  if (mode === 'leave') {
-    const cs = await closer.snap();
-    if (cs?.screen === 'battle' && !cs.paused) {
-      if (closer.hasTouch) await closer.tap('.hud-pause-trigger');
-      else await closer.page.keyboard.press('Escape');
-      await closer.waitFor((s) => s.paused === true, 'closer pause before leave', 5000);
+async function triggerRoomExit(peer, mode, onExit = () => {}) {
+  if (mode === 'close') {
+    await peer.captureFinalGuards();
+    peer._closedByPageClose = true;
+    const start = Date.now();
+    onExit();
+    if (peer.cdp) {
+      // A killed renderer cannot send a graceful SCTP close or pagehide notice.
+      // The host must then detect the lost page through the heartbeat timeout.
+      const crash = peer.page.waitForEvent('crash', { timeout: 5000 });
+      void peer.cdp.send('Page.crash').catch(() => {});
+      await crash;
     }
-    const tLeave = Date.now();
-    await closer.tap('[data-lan-action="leave"]');
-    let elapsedMs = 0;
-    const [, sFail] = await Promise.all([
-      closer.waitFor((s) => s.screen === 'lan_lobby' && s.lan?.lobbyStep === 'choose', 'closer returned lobby', 5000),
-      survivor
-        .waitFor((s) => s.screen === 'lan_lobby' && s.lan?.lobbyStep === 'failed', 'survivor failed on peer_left', 6000)
-        .then((snap) => {
-          elapsedMs = Date.now() - tLeave;
-          return snap;
-        }),
-    ]);
-    const errVis = await survivor.page.locator('[data-lan-error]').first().isVisible();
-    check(
-      `${label}（主動離開）：存活方 ≤ 3 s 內回到 failed 面板（lastError=peer_left）且錯誤提示可見`,
-      elapsedMs <= 3000 && sFail.lan?.lastError === 'peer_left' && errVis,
-      { elapsedMs, lastError: sFail.lan?.lastError, errVis },
-    );
-    if (survivor.isMobile) {
-      const bf = await probeBackdropFilter(survivor.page);
-      check(`${label}：行動端斷線失敗面板 N8 零 backdrop-filter`, bf.length === 0, bf);
-    }
-    if (baseline) {
-      await sleep(300);
-      const gl = await survivor.glLive();
-      const lanG = await survivor.page.evaluate(() => window.__e2eLan?.snapshot?.() ?? null).catch(() => null);
-      check(
-        `${label}：離房後 RTCPeerConnection 零殘留（created===closed）且 GL 資源回歸基準`,
-        Boolean(lanG && lanG.created === lanG.closed && (!gl || (gl.textures <= baseline.gl.textures && gl.buffers <= baseline.gl.buffers))),
-        { pc: lanG ? { created: lanG.created, closed: lanG.closed } : { error: 'missing __e2eLan snapshot' }, gl, baseline: baseline.gl },
-      );
-    }
-    return { elapsedMs, lastError: sFail.lan?.lastError ?? null };
+    await peer.page.close();
+    return start;
   }
-
-  // mode === 'close'：直接關閉對端分頁 → 必為心跳逾時 peer_timeout 且落於 4–10 s 視窗
-  closer._closedByPageClose = true;
-  await closer.captureFinalGuards();
-  const tClose = Date.now();
-  await closer.page.close();
-
-  const sFail = await survivor.waitFor(
-    (s) => s.screen === 'lan_lobby' && s.lan?.lobbyStep === 'failed',
-    'survivor failed on page close',
-    12000,
-  );
-  const elapsedMs = Date.now() - tClose;
-  const errVis = await survivor.page.locator('[data-lan-error]').first().isVisible();
-  const code = sFail.lan?.lastError ?? '';
-  check(
-    `${label}（關閉對端分頁）：存活方於心跳逾時窗（${CLOSE_TIMEOUT_MIN_MS / 1000}–${CLOSE_TIMEOUT_MAX_MS / 1000} s）內回到 failed 面板（lastError=peer_timeout）且 [data-lan-error] 可見`,
-    code === 'peer_timeout' && elapsedMs >= CLOSE_TIMEOUT_MIN_MS && elapsedMs <= CLOSE_TIMEOUT_MAX_MS && errVis,
-    { elapsedMs, lastError: code, errVis },
-  );
-  if (survivor.isMobile) {
-    const bf = await probeBackdropFilter(survivor.page);
-    check(`${label}：行動端斷線失敗面板 N8 零 backdrop-filter`, bf.length === 0, bf);
+  const screen = (await peer.snap()).screen;
+  const leave = peer.page.locator(screen === 'lan_lobby' ? '[data-lan-action="reset"]' : '[data-lan-action="leave"]').first();
+  if (screen === 'battle' && !(await leave.isVisible())) {
+    if (peer.hasTouch && await peer.page.locator('.hud-pause-trigger').isVisible()) await peer.tap('.hud-pause-trigger');
+    else await peer.page.keyboard.press('Escape');
   }
-  return { elapsedMs, lastError: code };
+  await leave.waitFor({ state: 'visible', timeout: 5000 });
+  const start = Date.now();
+  onExit();
+  await peer.tap(leave);
+  await peer.waitFor((s) => s.screen === 'lan_lobby' && s.lan?.lobbyStep === 'choose', '退出回大廳', 5000);
+  return start;
+}
+
+function checkDisconnectWindow(elapsedMs, mode) {
+  return mode === 'close' ? elapsedMs >= CLOSE_TIMEOUT_MIN_MS && elapsedMs <= CLOSE_TIMEOUT_MAX_MS : elapsedMs <= 3000;
+}
+
+/** 2P 房主保留房間與結算，房主離開時加入方顯示失敗。 */
+export async function auditLanDisconnect(survivor, closer, check, {
+  label = '區網斷線', mode = 'leave', phase = 'battle', baseline = null,
+} = {}) {
+  const seat = (await closer.room())?.selfSeat;
+  const start = await triggerRoomExit(closer, mode);
+  const survivorState = await survivor.waitFor((s) => {
+    if (mode === 'host_leave') return s.screen === 'lan_lobby' && s.lan?.lobbyStep === 'failed';
+    return phase === 'battle' ? s.screen === 'result' : s.lan?.room?.seats[seat]?.state === 'empty';
+  }, label, mode === 'close' ? 12000 : 6000);
+  const elapsedMs = Date.now() - start;
+  const lastError = survivorState.lan?.lastError;
+  if (mode === 'host_leave') {
+    const errorVisible = await survivor.page.locator('[data-lan-error]').first().isVisible();
+    check(`${label}：加入方 3 s 內顯示 room_host_left`,
+      checkDisconnectWindow(elapsedMs, mode) && lastError === 'room_host_left' && errorVisible, { elapsedMs, lastError, errorVisible });
+  } else {
+    check(`${label}：於${mode === 'close' ? ' 4–10 s 心跳窗' : ' 3 s 內'}處理加入方離線`,
+      checkDisconnectWindow(elapsedMs, mode) && (phase !== 'battle' || survivorState.multi?.winner === 0) &&
+      (mode !== 'close' || survivorState.lan?.room?.notice?.event === 'timeout'),
+      { elapsedMs, winner: survivorState.multi?.winner, phase });
+    if (phase === 'battle') {
+      await survivor.tap('[data-lan-action="return-room"]');
+      const room = await survivor.waitFor((s) => s.lan?.lobbyStep === 'room' && s.lan?.room?.seats[seat]?.state === 'empty',
+        '房主回房間，離線席釋放', 5000);
+      check(`${label}：返回大廳保留房間並清空離線席`, room.lan.room.memberCount === 1);
+    }
+  }
+  if (survivor.isMobile) await auditMobileBackdrop(survivor, check, label);
+  if (mode !== 'close') {
+    const pc = await closer.pc();
+    check(`${label}：主動離房後無殘留 PeerConnection`, pc.created === pc.closed, { created: pc.created, closed: pc.closed });
+  }
+  if (baseline) {
+    const gl = await survivor.gl();
+    const pc = await survivor.pc();
+    check(`${label}：留房方無殘留 PeerConnection，GL 資源回歸基準`, pc.created === pc.closed &&
+      gl.textures <= baseline.gl.textures && gl.buffers <= baseline.gl.buffers, { gl, baseline: baseline.gl });
+  }
+  return { elapsedMs, lastError };
+}
+
+export async function auditMobileBackdrop(peer, check, label = peer.label) {
+  const filters = await probeBackdropFilter(peer.page);
+  check(`${label}：N8 零行動 backdrop-filter`, filters.length === 0, filters);
 }
 
 /**
@@ -2197,6 +2282,7 @@ export async function finalizePeer(peer, check, { label = peer.label, checkN9 = 
   const ws = peer._finalWorkerSnapshot;
   const { issues } = peer;
 
+  const unexpectedCrashes = peer._closedByPageClose ? [] : (issues.crashes ?? []);
   const glInvalidOps = [...issues.consoleErrors, ...issues.consoleWarnings].filter((m) => /INVALID_OPERATION/i.test(m));
   const cspErrors = [...issues.consoleErrors, ...issues.consoleWarnings].filter((m) => /\[CSP\]|Content Security Policy/i.test(m));
 
@@ -2234,8 +2320,9 @@ export async function finalizePeer(peer, check, { label = peer.label, checkN9 = 
       issues.pageErrors.length === 0 &&
       issues.badStatus.length === 0 &&
       issues.status429.length === 0 &&
-      issues.requestFailed.length === 0,
+      issues.requestFailed.length === 0 && unexpectedCrashes.length === 0,
     {
+      unexpectedCrashes,
       consoleErrors: issues.consoleErrors.slice(0, 4),
       pageErrors: issues.pageErrors.slice(0, 3),
       badStatus: issues.badStatus.slice(0, 4),
@@ -2256,17 +2343,1021 @@ export async function finalizePeer(peer, check, { label = peer.label, checkN9 = 
       lan ? { created: lan.created, closed: lan.closed, liveCount: lan.liveCount } : { error: 'missing __e2eLan snapshot' },
     );
   }
+  if (peer._closedByPageClose) {
+    check(`${label}（結算）：N9 關頁前只有本席連線，關頁後該隔離頁已終止`,
+      Boolean(lan && lan.liveCount === 1 && lan.created - lan.closed === 1 && peer.page.isClosed() &&
+      peer.ctx.pages().length === 0), lan ? { created: lan.created, closed: lan.closed, liveCount: lan.liveCount } : '缺少關頁前量測');
+  }
   if (checkProxy && peer.proxyStats) {
     check(`${label}（結算）：代理 12 併發模擬零 429`, peer.proxyStats.rejected429 === 0, peer.proxyStats);
   }
   if (peer.isMobile) {
     check(`${label}（結算）：行動 low 畫質零 normal 貼圖`, issues.normalTextures.length === 0, issues.normalTextures.slice(0, 4));
   }
+  return lan;
+}
+
+const lanAction = (action) => `[data-lan-action="${action}"]`;
+const same = (first, second) => JSON.stringify(first) === JSON.stringify(second);
+const waitPeers = (peers, predicate, label, timeout) =>
+  Promise.all(peers.map((peer) => peer.waitFor((s) => predicate(s, peer), label, timeout)));
+const openSeats = (room) => room.seats.filter((seat) => seat.state === 'open');
+const rosterKey = (room) => room.seats.map(({ seat, state, role, team }) => ({ seat, state, role, team }));
+const validTarget = (multi, slot, target) => Number.isInteger(target) && target !== slot &&
+  multi.eliminated[target] === null && (!multi.teams || multi.teams[slot] !== multi.teams[target]);
+
+export async function auditRoomRoster(peers, check, { expect = peers.length, label = '房間名冊' } = {}) {
+  const states = await waitPeers(peers, (s) => s.lan?.room?.memberCount === expect && s.lan.lobbyStep === 'room', label, 5000);
+  const expected = rosterKey(states[0].lan.room);
+  const ui = await Promise.all(peers.map((peer) => peer.page.evaluate(() => ({
+    seats: [...document.querySelectorAll('[data-lan-seat]')].map(({ dataset }) => ({
+      seat: Number(dataset.lanSeat), state: dataset.lanSeatState, role: dataset.lanRole || null,
+      team: dataset.lanTeam ? Number(dataset.lanTeam === 'b') : null, self: dataset.lanSelf === 'true',
+    })),
+    counts: document.querySelector('[data-lan-counts]')?.dataset,
+  }))));
+  check(`${label}：${expect} 頁同一份 8 席名冊，角色、隊色、自己席位、計數與 RTT 正確`,
+    states.every(({ lan: { room } }, index) => {
+      const { seats, counts } = ui[index];
+      return same(rosterKey(room), expected) && room.selfSeat === peers[index].seat &&
+        seats.length === 8 && seats.every(({ self, ...seat }) =>
+          same(seat, expected[seat.seat]) && self === (seat.seat === room.selfSeat)) &&
+        Number(counts?.fighters) === room.fighterCount && Number(counts?.spectators) === room.spectatorCount &&
+        room.seats.every(({ seat, state, rttMs }) =>
+          (state === 'open' && (room.isHost ? seat !== 0 : seat === room.selfSeat)) ? Number.isFinite(rttMs) : rttMs === null);
+    }), { seats: expected, counts: ui.map((view) => view.counts) });
+}
+
+export async function roomAssemble(host, guests, check, { label = 'M1', testPairing = true, onUncovered = null, onPairing, onOffer } = {}) {
+  const pairing = [];
+  for (const [i, guest] of guests.entries()) {
+    const connected = guests.slice(0, i);
+    const before = await Promise.all(connected.map((peer) => peer.pc()));
+    const seat = i + 1;
+    const record = await roomPairSeat(host, guest, seat, {
+      check, label: `${label} 席 ${seat}`, onUncovered, onOffer,
+      testWrongRole: testPairing && seat === 3, testRegenerate: testPairing && seat === 5,
+    });
+    pairing.push({ seat, ...record });
+    const after = await Promise.all(connected.map((peer) => peer.pc()));
+    check(`${label} 席 ${seat}：既有加入方未重新連線`,
+      after.every((pc, j) => pc.created === before[j].created && pc.closed === before[j].closed));
+    await auditRoomRoster([host, ...connected, guest], check, { label: `${label} 席 ${seat}` });
+    if (onPairing) await onPairing(host, guest, seat);
+  }
+  if (guests.length === 7) {
+    check(`${label}：8 席已滿且無可用配對鈕`, (await host.room()).memberCount === 8 &&
+      await host.page.locator(`${lanAction('open-seat')}:visible`).count() === 0);
+  }
+  return pairing;
+}
+
+export async function roomSetFormat(host, format, check, peers = [host]) {
+  const select = `[data-lan-format="${format}"]`;
+  await host.tap(select);
+  await waitPeers(peers, (s) => s.lan?.room?.format === format, `格式同步 ${format}`, 1000);
+  check(`房間格式 ${format} 已選取並同步到 ${peers.length} 頁`,
+    await host.page.locator(select).getAttribute('aria-pressed') === 'true');
+}
+
+export async function roomSetRole(peer, role) {
+  await peer.tap(`${lanAction(`role-${role}`)}:visible`);
+  await peer.waitFor((s) => s.lan?.room?.localRole === role, `席 ${peer.seat} ${role}`, 1000);
+}
+
+export async function roomSetTeam(peer, team, { seat = peer.seat } = {}) {
+  const btn = lanAction(team === 0 ? 'team-a' : 'team-b');
+  await peer.tap(`[data-lan-seat="${seat}"] ${btn}:visible`);
+  await peer.waitFor((s) => s.lan?.room?.seats[seat]?.team === team, `席 ${seat} 隊伍 ${team}`, 1000);
+}
+
+export async function roomLineup(host, peers, check, { fighters, format = 'ffa', teams = null }) {
+  await roomSetFormat(host, format, check, peers);
+  for (const peer of peers) {
+    const role = fighters.includes(peer.seat) ? 'fighter' : 'spectator';
+    if ((await peer.room()).localRole !== role) await roomSetRole(peer, role);
+  }
+  if (teams) {
+    for (const [i, seat] of fighters.entries()) await roomSetTeam(host, teams[i], { seat });
+  }
+  const snapshots = await waitPeers(peers, (s) =>
+    s.lan?.room?.fighterCount === fighters.length && fighters.every((seat, index) =>
+      s.lan.room.seats[seat].role === 'fighter' && (!teams || s.lan.room.seats[seat].team === teams[index])),
+  '各頁身分與隊伍同步', 1000);
+  check(`房間 ${format}：全頁身分與隊伍在 1 s 內同步`, snapshots.length === peers.length);
+  await auditRoomRoster(peers, check, { label: `房間 ${format}` });
+}
+
+export async function auditLineupGate(host, peers, check) {
+  const assertGate = async (issue) => {
+    const room = await host.room();
+    const start = host.page.locator(lanAction('start-select'));
+    const attr = await host.page.locator('[data-lan-lineup-issue]').getAttribute('data-lan-lineup-issue');
+    const disabled = await start.isDisabled();
+    if (issue) await start.evaluate((button) => button.click());
+    check(`M2 ${room.format} ${room.fighterCount} 人：開戰條件 ${issue ?? '有效'}`,
+      room.lineupIssue === issue && room.canStart === !issue && disabled === Boolean(issue) &&
+      (attr || null) === issue && (await host.snap()).screen === 'lan_lobby', { issue, roomIssue: room.lineupIssue, disabled, attr });
+  };
+  await roomLineup(host, peers, check, { fighters: [0] });
+  await assertGate('too_few_fighters');
+  await roomLineup(host, peers, check, { fighters: [0, 1] });
+  await assertGate(null);
+  check('M2 兩人參戰時仍可容納六位觀戰者', (await host.room()).spectatorCount === peers.length - 2);
+  if (peers.length === 8) {
+    const guestFormats = peers.slice(1).map((p) => p.page.locator('[data-lan-format="team_2v2"]'));
+    const disabled = await Promise.all(guestFormats.map((button) => button.isDisabled()));
+    await guestFormats[0].evaluate((button) => button.click());
+    check('M2 加入方格式鈕為唯讀，點擊後房主格式仍為 ffa',
+      disabled.every(Boolean) && (await host.room()).format === 'ffa');
+    await roomLineup(host, peers, check, { fighters: [0, 1, 2], format: 'team_2v2', teams: [0, 0, 1] });
+    await assertGate('too_few_fighters');
+    await roomLineup(host, peers, check, { fighters: [0, 1, 2, 3], format: 'team_2v2', teams: [0, 0, 0, 1] });
+    await assertGate('team_size_mismatch');
+    await roomLineup(host, peers, check, { fighters: [0, 1, 2, 3], format: 'team_2v2', teams: [0, 0, 1, 1] });
+    await assertGate(null);
+    await roomLineup(host, peers, check, { fighters: [0, 1, 2, 3, 4, 5], format: 'team_3v3', teams: [0, 0, 0, 1, 1, 1] });
+    await assertGate(null);
+    await roomLineup(host, peers, check, { fighters: [0, 1, 2, 3, 4, 5, 6, 7], format: 'team_4v4', teams: [0, 0, 0, 0, 1, 1, 1, 1] });
+    await assertGate(null);
+    await roomSetFormat(host, 'ffa', check, peers);
+    const rooms = await Promise.all(peers.map((peer) => peer.room()));
+    check('M2 切回大亂鬥會清除隊伍', rooms.every((room) => room.seats.every((row) => row.team === null)));
+  }
+}
+
+export async function roomSelect(host, peers, check, { picks, stageId, label = '多頁選角' }) {
+  const initial = await host.snap();
+  const fighters = openSeats(initial.lan.room).filter((seat) => seat.role === 'fighter').map(({ seat }) => seat);
+  if (initial.screen === 'lan_lobby') await host.tap(lanAction('start-select'));
+  await waitPeers(peers, (s) => s.screen === 'character_select', label, 15000);
+  const views = await Promise.all(peers.map(async (peer) => ({
+    seats: await peer.page.locator('[data-lan-select-seat][data-role="fighter"]').evaluateAll((nodes) => nodes.map((n) => Number(n.dataset.lanSelectSeat))),
+    dossiers: await peer.page.locator('.ui-dossier:visible').count(),
+  })));
+  check(`${label}：選角名冊只列參戰席位、每頁最多兩個展示欄`,
+    views.every((view) => same(view.seats, fighters) && view.dossiers <= 2), views);
+  for (const seat of fighters) {
+    const peer = peers.find((p) => p.seat === seat);
+    const fighter = picks?.[seat] ?? Object.keys(FIGHTER_NAMES)[seat];
+    await peer.tap(`.ui-roster-card[data-fighter-id="${fighter}"]`);
+    if (peer.hasTouch) await peer.tap(peer.page.getByRole('button', { name: '鎖定我的職業 (F)', exact: true }));
+    else await peer.page.keyboard.press('KeyF');
+    await waitPeers(peers, (s) => {
+      const row = s.lan?.room?.seats[seat];
+      return row?.locked && row.fighterId === fighter;
+    }, `${label} 席 ${seat} 鎖定 ${fighter}`, 5000);
+    if (seat !== fighters.at(-1)) {
+      const locks = await Promise.all(peers.map((p) => p.page.locator(`[data-lan-select-seat="${seat}"]`).getAttribute('data-locked')));
+      check(`${label}：席 ${seat} 鎖定即時同步`, locks.every((value) => value === 'true'), locks);
+    }
+  }
+  await waitPeers(peers, (s) => s.screen === 'stage_select', label, 15000);
+  await host.tap(`.ui-stage-card[data-stage-id="${stageId}"]`);
+  await Promise.all(peers.filter((p) => p !== host).map((p) =>
+    p.page.locator(`.ui-stage-card.is-selected[data-stage-id="${stageId}"]`).waitFor({ state: 'attached', timeout: 5000 })));
+  const readOnly = await Promise.all(peers.filter((p) => p !== host).map((p) =>
+    p.page.getByRole('button', { name: /等待房主開戰/ }).isDisabled()));
+  check(`${label}：各頁同步場地，加入方等待房主開戰`, readOnly.every(Boolean));
+  const started = Date.now();
+  await host.tap(host.page.getByRole('button', { name: '進入競技場開戰', exact: true }));
+  const loaded = await waitPeers(peers, (s) => s.screen === 'battle' && s.multi !== null, label, 22000);
+  const readyMs = Date.now() - started;
+  const battle = await waitPeers(peers, (s) => s.phase === 'fighting', `${label} fighting`, 10000);
+  check(`${label}：20 s 內全頁開局，參戰席、場地、同步模式與身分吻合`,
+    readyMs <= 20000 && battle.every((s, index) => {
+      const slot = fighters.indexOf(peers[index].seat);
+      return s.stageId === stageId && s.lan.matchId === loaded[0].lan.matchId && s.multi.fighterCount === fighters.length &&
+        s.lan.room.syncMode === (peers.length === 2 ? 'lockstep' : 'host_snapshot') &&
+        s.multi.eliminated.every((reason) => reason === null) &&
+        s.multi.localSlot === (slot < 0 ? null : slot) &&
+        same(s.lan.room.seats.filter((row) => row.fighterSlot !== null).map((row) => row.seat), fighters);
+    }), { readyMs, fighters, matchId: loaded[0].lan.matchId, stageId });
+  if (fighters.length >= 3) {
+    check(`${label}：尚未施放技能時，腳底陰影與辨識環各等於存活角色數`,
+      battle.every((s) => s.crowd?.blobShadowInstances === fighters.length &&
+        s.crowd?.markerInstances === fighters.length && s.crowd.vfx.activeZones === 0),
+      battle.map((s) => ({ seat: s.lan.room.selfSeat, shadows: s.crowd?.blobShadowInstances, rings: s.crowd?.markerInstances })));
+  }
+  return battle;
+}
+
+const PERF_WARMUP_MS = 1000;
+const PERF_WINDOW_MS = 5000;
+
+export async function roomFight(host, peers, check, {
+  durationMs, bots = new Map(), stopWhen, onSample, checkSync = true, label = '房主快照', measure = null,
+}) {
+  const first = await Promise.all(peers.map((peer) => peer.snap()));
+  const lag = [];
+  const previous = first.map((s) => s?.lan?.room?.snapshotSeq ?? null);
+  const lastPlaybackTick = first.map((s) => s?.tick ?? null);
+  const delaySamples = first.slice(1).map((s) => new Set([s?.lan?.room?.interpDelayTicks]));
+  const lostPeers = new Map();
+  const matchId = first[0]?.lan?.matchId;
+  const start = performance.now();
+  let advancing = true;
+  let playbackMonotonic = true;
+  let ended = false;
+  let states = first;
+  let lastBattle = first[0];
+  let sampledAt = start;
+  const measurePeer = measure?.peer ?? host;
+  const measureIndex = peers.indexOf(measurePeer);
+  const perf = measure ? { list: [], frames: [], jsWork: [], start: null, end: null, inputs: 0 } : null;
+  try {
+    while (performance.now() - start < durationMs) {
+      states = await Promise.all(peers.map((peer) => peer.page.isClosed() ? null : peer.snap()));
+      for (const [index, state] of states.entries()) {
+        if (state?.lan?.room && state.lan.matchId === matchId) continue;
+        const seat = peers[index].seat;
+        if (!lostPeers.has(seat)) {
+          lostPeers.set(seat, { seat, label: peers[index].label, screen: state?.screen ?? null,
+            connection: state?.lan?.connectionState ?? null, lastError: state?.lan?.lastError ?? null });
+        }
+      }
+      if (lostPeers.has(host.seat)) break;
+      if (states[0].screen === 'battle') {
+        lastBattle = states[0];
+        sampledAt = performance.now();
+      }
+      if (checkSync && states[0].screen === 'battle') {
+        for (const [i, s] of states.entries()) {
+          if (lostPeers.has(peers[i].seat)) continue;
+          const seq = s.lan.room.snapshotSeq;
+          advancing &&= Number.isInteger(seq) && (previous[i] === null || seq >= previous[i]);
+          previous[i] = seq;
+          if (i > 0) {
+            delaySamples[i - 1].add(s.lan.room.interpDelayTicks);
+            playbackMonotonic &&= Number.isInteger(s.tick) && s.tick >= lastPlaybackTick[i];
+            lastPlaybackTick[i] = s.tick;
+            lag.push(Math.max(0, states[0].lan.room.snapshotSeq - seq));
+          }
+        }
+      }
+      if (perf && perf.end === null && !measurePeer.page.isClosed() && performance.now() - start >= PERF_WARMUP_MS) {
+        if (perf.start === null) {
+          await measurePeer.page.evaluate(() => window.__e2eFrames.startMeasurement());
+          perf.start = performance.now();
+        }
+        if (!lostPeers.has(measurePeer.seat)) perf.list.push(states[measureIndex]);
+        if (performance.now() - perf.start >= PERF_WINDOW_MS) {
+          const measured = await measurePeer.page.evaluate(() => window.__e2eFrames.finishMeasurement());
+          perf.frames = measured.frames;
+          perf.jsWork = measured.jsWork;
+          perf.end = performance.now();
+        }
+      }
+      if (onSample) await onSample(states);
+      if (stopWhen?.(states) || states[0].screen === 'result') {
+        ended = true;
+        break;
+      }
+      await Promise.all(peers.map(async (peer, index) => {
+        const bot = bots.get(peer);
+        if (bot && !lostPeers.has(peer.seat) && states[index]?.phase === 'fighting' && states[index].multi?.eliminated[states[index].multi.localSlot] === null) {
+          const key = await bot.step(states[index]);
+          if (key) {
+            await bot.tapKey(key);
+            if (perf && perf.start !== null && perf.end === null) perf.inputs += 1;
+          }
+        }
+      }));
+      await sleep(55);
+    }
+  } finally {
+    await Promise.all([...bots.values()].map((bot) => bot.release()));
+  }
+  const seconds = (sampledAt - start) / 1000;
+  const snapshotRate = seconds && lastBattle?.lan?.room ?
+    (lastBattle.lan.room.snapshotSeq - first[0].lan.room.snapshotSeq) / seconds : null;
+  const tickRate = seconds && lastBattle?.tick !== null ? (lastBattle.tick - first[0].tick) / seconds : null;
+  const interpDelayTicks = delaySamples.map((values) => {
+    const delays = [...values];
+    const valid = delays.every((delay) => Number.isInteger(delay) && delay >= 2 && delay <= 10);
+    return { min: valid ? Math.min(...delays) : null, max: valid ? Math.max(...delays) : null, valid };
+  });
+  const stats = {
+    snapshotRate, tickRate, seqLag: { p50: percentile(lag, 0.5), max: Math.max(0, ...lag) },
+    interpDelayTicks, advancing, playbackMonotonic, samples: lag.length, ended, lostPeers: [...lostPeers.values()],
+  };
+  check(`${label}：實戰期間全頁維持預期房間與對局`, lostPeers.size === 0, stats.lostPeers);
+  if (checkSync) check(`${label}：≥25 快照/s、≥50 tick/s、序號及播放進度單調、落差 ≤6、插值延遲 2–10 ticks`,
+    snapshotRate >= 25 && tickRate >= 50 && advancing && playbackMonotonic && lostPeers.size === 0 &&
+    interpDelayTicks.every((delay) => delay.valid) && lag.length > 0 && stats.seqLag.max <= 6, stats);
+  if (measure) stats.render = auditCrowdPerf(measurePeer, check, { ...measure, samples: perf });
+  return stats;
+}
+
+export async function roomSyncProbe(host, peers, check, label = '多人同步') {
+  const guest = peers.find((peer) => peer !== host && !peer.hasTouch) ?? peers[1];
+  const start = (await host.snap()).tick;
+  if (guest.hasTouch) await guest.tap('.hud-pause-trigger');
+  else await guest.page.keyboard.press('Escape');
+  const localMenu = await guest.page.locator('.ui-pause-overlay:not(.is-hidden)').isVisible();
+  await host.waitFor((s) => s.tick >= start + 15, '加入方暫停選單期間房主繼續', 3000);
+  check(`${label}：加入方只開本機選單`, localMenu && !(await host.snap()).paused);
+  await guest.tap(guest.page.getByRole('button', { name: '繼續對戰', exact: true }));
+  if (host.hasTouch) await host.tap('.hud-pause-trigger');
+  else await host.page.keyboard.press('Escape');
+  await waitPeers(peers, (s) => s.paused, '房主暫停同步', 5000);
+  await sleep(500);
+  const [authority, ...replicas] = await Promise.all(peers.map((peer) => peer.snap()));
+  const errors = replicas.map((s) => ({
+    hp: same(s.multi.hp, authority.multi.hp), eliminated: same(s.multi.eliminated, authority.multi.eliminated),
+    targetSlots: same(s.multi.targetSlots, authority.multi.targetSlots),
+    maxPositionError: Math.max(...s.fighterDetail.map((f, i) =>
+      Math.hypot(f.x - authority.fighterDetail[i].x, f.y - authority.fighterDetail[i].y, f.z - authority.fighterDetail[i].z))),
+  }));
+  check(`${label}：暫停 500 ms 後血量、淘汰與鎖定一致，前兩位位置誤差 ≤0.05 m`,
+    errors.every((e) => e.hp && e.eliminated && e.targetSlots && e.maxPositionError <= 0.05), errors);
+  await host.tap(host.page.getByRole('button', { name: '繼續對戰', exact: true }));
+  await waitPeers(peers, (s) => !s.paused, '房主恢復同步', 5000);
+  return errors;
+}
+
+export async function auditRoomInputLatency(host, actor, observer, check) {
+  const targets = [host, observer];
+  const [fromHost, fromObserver] = await Promise.all(targets.map((p) => p.snap()));
+  const start = performance.now();
+  await actor.page.keyboard.down('KeyD');
+  try {
+    const [authority, replica] = await Promise.all(targets.map(async (peer, i) => {
+      const base = [fromHost, fromObserver][i].fighterDetail[1];
+      const seen = await peer.waitFor((s) => Math.hypot(s.fighterDetail[1].x - base.x, s.fighterDetail[1].z - base.z) > 0.05,
+        '觀察到遠端席 1 的位移', 1500, 10);
+      return { elapsedMs: performance.now() - start, delay: seen.lan.room.interpDelayTicks };
+    }));
+    const latency = { host: authority.elapsedMs, observer: replica.elapsedMs, interpDelayTicks: replica.delay };
+    check('M3 遠端 D 鍵位移：房主 ≤400 ms、第三方 ≤400 ms＋當下插值延遲',
+      latency.host <= 400 && Number.isInteger(replica.delay) && replica.delay >= 2 && replica.delay <= 10 &&
+      latency.observer <= 400 + replica.delay * 16.7, latency);
+    return latency;
+  } finally {
+    await actor.page.keyboard.up('KeyD');
+  }
+}
+
+export async function auditTargetSwitch(peer, host, check, { via }) {
+  const slot = (await peer.multi()).localSlot;
+  const before = (await host.multi()).targetSlots[slot];
+  let wanted = null;
+  if (via === 'key') await peer.keys().hold('KeyE', 80);
+  if (via === 'pad') {
+    await peer.page.evaluate(() => window.__e2ePads.connect(0));
+    try {
+      await sleep(100);
+      await peer.page.evaluate(() => window.__e2ePads.button(0, 10, true));
+      await sleep(100);
+      await peer.page.evaluate(() => window.__e2ePads.button(0, 10, false));
+    } finally {
+      await peer.page.evaluate(() => window.__e2ePads.disconnect(0));
+    }
+  }
+  if (via === 'touch') await peer.tap(`[data-lan-action="target-cycle"]:visible`);
+  if (via === 'minibar') {
+    const multi = await host.multi();
+    wanted = multi.hp.findIndex((_, i) => i !== before && validTarget(multi, slot, i));
+    await peer.tap(`[data-lan-minibar="${wanted}"]`);
+  }
+  const s = await host.waitFor((x) => x.multi?.targetSlots[slot] !== before, `${via} 切換鎖定`, 3000);
+  const target = s.multi.targetSlots[slot];
+  check(`席 ${peer.seat} ${via}：房主見鎖定有效敵人`,
+    validTarget(s.multi, slot, target) && (wanted === null || wanted === target), { before, target, wanted });
+}
+
+export async function auditRoomLayout(peer, check, label, selectors, { scrollable = false } = {}) {
+  const data = await peer.page.evaluate(({ selectors, scrollable }) => {
+    const documentWidth = document.documentElement.clientWidth;
+    const elements = [...document.querySelectorAll(selectors.join(','))].filter((node) =>
+      node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden');
+    const bounds = elements.map((node) => ({ node, rect: node.getBoundingClientRect() }));
+    const outside = bounds.filter(({ rect }) => rect.left < -1 || rect.right > documentWidth + 1 ||
+      (!scrollable && (rect.top < -1 || rect.bottom > innerHeight + 1)));
+    const boxes = bounds.map(({ node, rect }) => {
+      let { left, top, right, bottom } = rect;
+      for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+        const style = getComputedStyle(parent);
+        const clip = parent.getBoundingClientRect();
+        if (style.overflowX !== 'visible') {
+          left = Math.max(left, clip.left + parent.clientLeft);
+          right = Math.min(right, clip.left + parent.clientLeft + parent.clientWidth);
+        }
+        if (style.overflowY !== 'visible') {
+          top = Math.max(top, clip.top + parent.clientTop);
+          bottom = Math.min(bottom, clip.top + parent.clientTop + parent.clientHeight);
+        }
+      }
+      return { node, rect: { left, top, right, bottom } };
+    }).filter(({ rect }) => rect.right > rect.left && rect.bottom > rect.top);
+    const overlap = [];
+    for (const [i, a] of boxes.entries()) {
+      for (const b of boxes.slice(i + 1)) {
+        if (a.node.contains(b.node) || b.node.contains(a.node)) continue;
+        if (Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left) > 1 &&
+            Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top) > 1) {
+          overlap.push([a.node.outerHTML.slice(0, 120), b.node.outerHTML.slice(0, 120)]);
+        }
+      }
+    }
+    return { total: boxes.length, overflow: document.documentElement.scrollWidth - documentWidth,
+      outside: outside.map(({ node }) => node.outerHTML.slice(0, 120)), overlap };
+  }, { selectors, scrollable });
+  check(`${label}：零溢位與元件重疊`, data.total > 0 && data.overflow <= 1 && data.outside.length === 0 && data.overlap.length === 0, data);
+}
+
+export async function auditCrowdHud(peer, check, { mobile = peer.isMobile } = {}) {
+  const multi = await peer.multi();
+  const bars = await peer.page.locator('[data-lan-minibar]').evaluateAll((nodes) =>
+    nodes.map((n) => ({ slot: Number(n.dataset.lanMinibar), team: n.dataset.team, state: n.dataset.state })));
+  const layout = multi.localSlot === null ? 'spectator' : 'crowd';
+  check(`${peer.label}：${layout} HUD 的迷你血條與隊色符合名單`,
+    await peer.page.locator(`[data-lan-hud-layout="${layout}"]`).isVisible() &&
+    bars.length === multi.fighterCount &&
+    bars.every((b) => b.team === (multi.teams ? (multi.teams[b.slot] ? 'b' : 'a') : '') &&
+      b.state === (multi.eliminated[b.slot] ?? 'alive')), { bars, multi });
+  if (mobile) {
+    const selectors = ['[data-lan-local-panel]', '[data-lan-target-panel]', '[data-lan-minibar]', '[data-lan-spectator-bar]'];
+    if (layout === 'crowd') {
+      selectors.push('.ui-touch-stick-zone', '[data-touch-button]', '[data-lan-action="target-cycle"]');
+      const [sticks, buttons, cycle] = await Promise.all(selectors.slice(-3).map((selector) => peer.page.locator(`${selector}:visible`).count()));
+      check(`${peer.label}：參戰顯示搖桿、9 顆戰鬥鍵及目標切換`, sticks === 1 && buttons === 9 && cycle === 1, { sticks, buttons, cycle });
+    }
+    await auditRoomLayout(peer, check, `${peer.label} 戰鬥 HUD`, selectors);
+    await auditMobileBackdrop(peer, check, `${peer.label} 戰鬥 HUD`);
+  }
+}
+
+export async function auditSpectatorBar(peer, check, { mobile = peer.isMobile } = {}) {
+  const controls = peer.page.locator('[data-lan-spectator-bar]');
+  const touchMatches = await peer.page.locator('.ui-touch-stick-zone:visible, [data-touch-button]:visible').count();
+  check(`${peer.label}：觀戰視角列顯示 5 項功能且隱藏觸控戰鬥鍵`,
+    await controls.isVisible() && await controls.locator('button:visible').count() === 5 && (!mobile || touchMatches === 0));
+  const read = async (expected) => (await peer.waitFor((s) => s.camera?.spectatorMode === expected, `觀戰 ${expected}`, 2500)).camera;
+  await peer.tap(lanAction('spectate-overview'));
+  const overview = await read('overview');
+  await peer.tap(lanAction('spectate-follow'));
+  const follow = await read('follow');
+  const living = (await peer.multi()).eliminated.flatMap((reason, slot) => reason === null ? [slot] : []);
+  await peer.tap(lanAction('spectate-next'));
+  const next = await read('follow');
+  await peer.tap(lanAction('spectate-prev'));
+  const prev = await read('follow');
+  await peer.tap(lanAction('spectate-auto'));
+  const auto = await read('auto');
+  check(`${peer.label}：鳥瞰、跟隨、上／下一位與自動焦點可操作`,
+    overview.followSlot === null && living.includes(follow.followSlot) && prev.followSlot === follow.followSlot &&
+    next.followSlot === living[(living.indexOf(follow.followSlot) + 1) % living.length], { overview, follow, next, prev, auto });
+  return auto;
+}
+
+export async function roomDisconnect(host, peer, check, { mode = 'leave', role = 'fighter', survivors } = {}) {
+  const slot = (await host.room()).seats[peer.seat].fighterSlot;
+  const before = await host.snap();
+  const final = survivors !== undefined;
+  const timeout = mode === 'close' ? 12000 : 6000;
+  let elimination;
+  let outcome;
+  const start = await triggerRoomExit(peer, mode, () => {
+    // Install the observers immediately before departure, after the pause menu is ready.
+    elimination = host.waitFor((s) => role === 'spectator'
+      ? s.lan?.room?.seats[peer.seat]?.state === 'empty'
+      : s.multi?.eliminated[slot] === 'disconnect', `席 ${peer.seat} 離場`, timeout, 20)
+      .then((state) => ({ state, at: Date.now() }));
+    outcome = final ? Promise.all(survivors.map(async (survivor) => {
+      await survivor.waitFor((s) => s.screen === 'result' && s.multi?.eliminated[slot] === 'disconnect',
+        '最後一人／隊提前結算', timeout, 20);
+      return { seat: survivor.seat, at: Date.now() };
+    })) : null;
+    void elimination.catch(() => {});
+    void outcome?.catch(() => {});
+  });
+  const { state: after, at: eliminatedAt } = await elimination;
+  const elapsedMs = eliminatedAt - start;
+  check(`席 ${peer.seat} ${mode}：${role} 離場時保留房間且斷線時間符合門檻`,
+    checkDisconnectWindow(elapsedMs, mode) && (role === 'spectator' || after.lan.room.seats[peer.seat].state === 'closed') &&
+    (final || after.screen === 'battle') && (mode !== 'close' || after.lan.room.notice?.event === 'timeout'), { slot, elapsedMs, role, final, tick: after.tick });
+  let results;
+  if (outcome) {
+    results = (await outcome).map(({ seat, at }) => ({ seat, elapsedMs: Math.max(0, at - eliminatedAt) }));
+    check('最後一人／隊淘汰後，所有留房頁在 1 s 內結算',
+      results.length > 0 && results.every((result) => result.elapsedMs <= 1000), results);
+  } else {
+    await host.waitFor((s) => s.tick > after.tick + 10 && s.lan.room.snapshotSeq > before.lan.room.snapshotSeq,
+      '單端退出後房主繼續廣播', 2000);
+  }
+  if (mode === 'leave') {
+    const pc = await peer.pc();
+    check(`席 ${peer.seat} 離房後 PC 無殘留`, pc.created === pc.closed, { created: pc.created, closed: pc.closed });
+  }
+  return { slot, seat: peer.seat, role, mode, elapsedMs, results };
+}
+
+export async function auditStandings(peers, check, { expect = {}, label = '多頁結算' } = {}) {
+  const states = await waitPeers(peers, (s) => s.screen === 'result' && s.multi !== null, label, 25000);
+  const keys = ['hp', 'eliminated', 'placements', 'winner', 'winnerTeam'];
+  const result = Object.fromEntries(keys.map((key) => [key, states[0].multi[key]]));
+  const views = await Promise.all(peers.map((peer) => peer.page.evaluate(() => ({
+    rows: [...document.querySelectorAll('[data-lan-standing]')].map(({ dataset }) =>
+      ({ slot: Number(dataset.lanStanding), placement: Number(dataset.placement), reason: dataset.reason || null })),
+    team: document.querySelector('[data-lan-winner-team]')?.dataset.lanWinnerTeam ?? null,
+  }))));
+  const expectedRows = states[0].multi.fighterCount;
+  check(`${label}：各頁血量、淘汰、排名、勝者與名次 DOM 全部一致`,
+    states.every((s) => keys.every((key) => same(s.multi[key], result[key]))) &&
+    views.every((v) => same(v, views[0]) && v.rows.length === expectedRows &&
+      v.rows.every((r) => r.reason === result.eliminated[r.slot])) &&
+    Object.entries(expect).every(([key, value]) => same(result[key], value)), { result, view: views[0], expect });
+  if (result.winnerTeam !== null) check(`${label}：勝隊 DOM 與快照一致`, views.every((v) => v.team === (result.winnerTeam === 0 ? 'a' : 'b')));
+  return { ...result, rows: views[0].rows };
+}
+
+export async function roomRotate(host, peers, check, { roles = {}, decision }) {
+  await auditHostResultControls(host, peers, check, 'M7 賽後流程');
+  const before = await Promise.all(peers.map((peer) => peer.pc()));
+  for (const [seat, role] of Object.entries(roles)) {
+    await roomSetRole(peers.find((p) => p.seat === Number(seat)), role);
+  }
+  const choices = {
+    rematch: ['再戰一場', 'battle'], reselect_fighters: ['重新選角', 'character_select'], return_room: ['回房間大廳', 'lan_lobby'],
+  };
+  const [button, screen] = choices[decision];
+  await host.tap(host.page.getByRole('button', { name: button, exact: true }));
+  const states = await waitPeers(peers, (s) => s.screen === screen && (screen !== 'battle' || s.phase === 'fighting'), button, 22000);
+  const after = await Promise.all(peers.map((peer) => peer.pc()));
+  check(`M7 ${button}：全頁角色同步，連線持續使用`,
+    after.every((pc, i) => pc.created === before[i].created && pc.closed === before[i].closed) &&
+    states.every((s) => Object.entries(roles).every(([seat, role]) => s.lan.room.seats[seat].role === role)) &&
+    (decision !== 'return_room' || states.every((s) => s.lan.room.phase === 'lobby' && s.lan.room.seats.every((row) => row.state !== 'closed'))));
+  return states;
+}
+
+function auditCrowdPerf(peer, check, { label, baseline2p, budget, samples, baseline = false }) {
+  const durationMs = samples.start !== null && samples.end !== null ? samples.end - samples.start : 0;
+  check(`${label}：對戰暖機 1 s 後，有 ≥5 s 渲染樣本與持續實際按鍵`,
+    durationMs >= PERF_WINDOW_MS && samples.list.length > 1 && samples.inputs > 0 &&
+    samples.list.every((s) => s?.phase === 'fighting'), { durationMs, samples: samples.list.length, inputs: samples.inputs });
+  if (samples.list.length === 0) return { durationMs, inputs: samples.inputs, samples: 0 };
+  const peak = samples.list.reduce((max, sample) => sample.render.calls > max.render.calls ? sample : max);
+  const frames = samples.frames;
+  const stats = {
+    durationMs, inputs: samples.inputs, samples: samples.list.length,
+    avgFps: frames.length * 1000 / frames.reduce((sum, frame) => sum + frame, 0), p95Ms: percentile(frames, 0.95),
+    calls: Math.max(...samples.list.map((s) => s.render.calls)), triangles: Math.max(...samples.list.map((s) => s.render.triangles)),
+    frames: frames.length, quality: samples.list[0].quality,
+    jsFrameWork: {
+      samples: samples.jsWork.length,
+      p50Ms: percentile(samples.jsWork, 0.5), p95Ms: percentile(samples.jsWork, 0.95),
+      maxMs: samples.jsWork.length ? Math.max(...samples.jsWork) : null,
+      atLeast16ms: samples.jsWork.filter((duration) => duration >= 16).length,
+    },
+    vfxAtPeakCalls: peak.crowd?.vfx ?? null,
+  };
+  if (baseline) {
+    check(`${label}：2P 使用 duel，且無腳底假陰影`,
+      samples.list.every((s) => s.crowd?.tier === 'duel' && s.crowd.blobShadowInstances === 0));
+    return stats;
+  }
+  if (budget.avgFps !== undefined) {
+    check(`${label}：JavaScript 回呼 p95 < 16 ms`,
+      stats.jsFrameWork.samples > 0 && stats.jsFrameWork.p95Ms < 16, stats.jsFrameWork);
+  }
+  check(`${label}：多人畫面幀率、p95、繪圖呼叫與三角面符合預算`,
+    frames.length > 0 && stats.jsFrameWork.samples > 0 && stats.calls <= budget.calls && stats.triangles <= budget.triangles &&
+    (budget.avgFps === undefined || stats.avgFps >= budget.avgFps && stats.p95Ms <= budget.p95Ms) &&
+    samples.list.every((s) => s.screen === 'battle' && !s.contextLost), { ...stats, budget });
+  const markerSamples = samples.list.flatMap(({ crowd, multi }) => crowd && multi ? [{
+    living: multi.eliminated.filter((reason) => reason === null).length,
+    shadows: crowd.blobShadowInstances, rings: crowd.markerInstances, zones: crowd.vfx.activeZones,
+  }] : []);
+  const violations = samples.list.flatMap((s) => {
+    if (!s.crowd || !s.camera || !s.multi) return ['缺多人快照'];
+    const { profile, fighterCount: n, vfx } = s.crowd;
+    const tier = n <= 4 ? 'squad' : 'crowd';
+    const low = s.quality === 'low';
+    const live = s.multi.eliminated.filter((x) => x === null).length;
+    const focus = s.camera.focusSlots.length;
+    return [
+      s.crowd.tier !== tier && 'tier',
+      (profile.characterCastShadow !== false || !profile.blobShadows || s.crowd.blobShadowInstances > live || s.crowd.markerInstances !== s.crowd.blobShadowInstances) && '影子／辨識環',
+      (profile.nonFocusSkeletonHz !== 30 || focus > 3 || s.crowd.occlusionRays > 3) && '骨架節流／遮擋',
+      (s.crowd.skeletonUpdates > focus + Math.ceil((n - focus) / 2)) && '骨架更新量',
+      (tier === 'crowd' && live === n && s.crowd.reducedDetailRigs < n - focus) && '細節減量',
+      (tier === 'squad' && (low || peer.isMobile) && live > focus && s.crowd.reducedDetailRigs === 0) && 'squad 次要網格減量',
+      Math.abs(profile.vfxEmissionScale - (tier === 'squad' ? 0.7 : 0.45) * (low || peer.isMobile ? 0.7 : 1)) > 1e-6 && 'VFX 倍率',
+      (vfx.activeParticles > { low: 80, medium: 120, high: 160 }[s.quality] || vfx.activeZones > 12 || vfx.activeBeams > 10) && 'VFX 池',
+      (profile.sameCueMinIntervalMs !== (tier === 'squad' ? 50 : 80) || profile.maxConcurrentVoices !== 8) && '音效上限',
+    ].filter(Boolean);
+  });
+  check(`${label}：B4 結構性降載`, violations.length === 0, {
+    violations: [...new Set(violations)],
+    markerMismatches: markerSamples.filter((sample) => sample.shadows > sample.living || sample.shadows !== sample.rings).slice(0, 5),
+  });
+  const n = samples.list[0].multi?.fighterCount;
+  if (baseline2p) {
+    const delta = { calls: stats.calls - baseline2p.calls, triangles: stats.triangles - baseline2p.triangles };
+    check(`${label}：同頁同畫質相對 2P 的 GPU 規模增量受控`, stats.quality === baseline2p.quality &&
+      delta.calls <= (n - 2) * 8 + 2 && delta.triangles <= (n - 2) * 22214, delta);
+  }
+  return stats;
+}
+
+export class RoomPageResourceError extends Error {
+  constructor(cause) {
+    super('多頁瀏覽器資源不足', { cause });
+  }
+}
+
+export function roomPageResourceError(error, peers, browser) {
+  if (error instanceof RoomPageResourceError) return error;
+  if (peers.some((peer) => peer.issues.crashes?.length) || !browser.isConnected() ||
+      /(?:out of memory|ENOMEM|resource temporarily unavailable|browserContext\.newPage: Target page, context or browser has been closed)/i.test(String(error))) {
+    return new RoomPageResourceError(error);
+  }
+  return error;
+}
+
+export async function openRoomPeers(browser, url, configs, options = {}) {
+  const peers = [];
+  let owner = browser;
+  try {
+    for (const [seat, config] of configs.entries()) {
+      const { browser: isolatedBrowser, ...device } = config;
+      owner = isolatedBrowser ?? browser;
+      const peer = await createPeer(owner, { origin: url, label: `房間席 ${seat}`, ...options, ...device, seatHint: seat });
+      peers.push(peer);
+      await peer.page.goto(url, { waitUntil: 'domcontentloaded' });
+      await peer.waitFor((s) => s.screen === 'title', '載入標題', 30000);
+    }
+    return peers;
+  } catch (error) {
+    const cause = roomPageResourceError(error, peers, owner);
+    await Promise.all(peers.map((peer) => peer.close()));
+    throw cause;
+  }
+}
+
+export async function disbandRoom(host, peers, check) {
+  const connected = peers.filter((peer) => peer !== host && !peer.page.isClosed());
+  const active = [];
+  for (const peer of connected) {
+    if ((await peer.room())?.selfSeat !== undefined && (await peer.lan())?.lobbyStep === 'room') active.push(peer);
+  }
+  const started = Date.now();
+  await triggerRoomExit(host, 'host_leave');
+  const failed = await waitPeers(active, (s) => s.lan?.lastError === 'room_host_left' && s.lan?.lobbyStep === 'failed',
+    '房主離開，全頁回失敗面板', 5000);
+  const elapsedMs = Date.now() - started;
+  check(`房主離開：${active.length} 頁在 3 s 內顯示 room_host_left`, failed.length > 0 && elapsedMs <= 3000 &&
+    (await Promise.all(active.map((peer) => peer.page.locator('[data-lan-error]').first().isVisible()))).every(Boolean), { elapsedMs });
+  for (const peer of active.filter((p) => p.isMobile)) await auditMobileBackdrop(peer, check, `${peer.label} 失敗面板`);
+}
+
+export async function auditTeamBattle(host, peers, check, {
+  teams, durationMs, label, activeTeam = 0, checkFriendly = true, onSample, measure = null,
+}) {
+  const initial = await host.multi();
+  const bots = new Map(peers.flatMap((p) => {
+    const slot = p.seat;
+    if (slot >= initial.fighterCount || (activeTeam !== null && teams[slot] !== activeTeam)) return [];
+    return [[p, createLanKeyboardBot(p, undefined, 417 + p.seat, {
+      aggressive: true, openingMove: checkFriendly && slot < 2 ? SOLO_KEYS.s1 : null,
+    })]];
+  }));
+  const friend = [];
+  const enemy = [];
+  let targetViolations = 0;
+  const hotOilAndWater = { zones: 0, beams: 0 };
+  const stats = await roomFight(host, peers, check, {
+    durationMs, bots, label, measure,
+    async onSample(states) {
+      const m = states[0].multi;
+      if (!m) return;
+      const vfx = states[0].crowd?.vfx;
+      if (vfx) {
+        hotOilAndWater.zones = Math.max(hotOilAndWater.zones, vfx.activeZones);
+        hotOilAndWater.beams = Math.max(hotOilAndWater.beams, vfx.activeBeams);
+      }
+      for (const [slot, target] of m.targetSlots.entries()) {
+        if (m.eliminated[slot] === null && !validTarget(m, slot, target)) targetViolations += 1;
+      }
+      friend.push(m.hp.reduce((sum, hp, slot) => sum + (teams[slot] === activeTeam ? hp : 0), 0));
+      enemy.push(m.hp.reduce((sum, hp, slot) => sum + (teams[slot] !== activeTeam ? hp : 0), 0));
+      if (onSample) await onSample(states);
+    },
+  });
+  check(`${label}：存活角色的鎖定目標屬於敵隊`, targetViolations === 0, { targetViolations });
+  if (checkFriendly) {
+    const hp = { friendlyStart: friend[0], friendlyMin: Math.min(...friend), enemyStart: enemy[0], enemyMin: Math.min(...enemy) };
+    check(`${label}：含區域與投射物攻擊，同隊 HP 全程不減、敵隊 HP 下降`,
+      hp.friendlyMin === hp.friendlyStart && hp.enemyMin < hp.enemyStart &&
+      hotOilAndWater.zones > 0 && hotOilAndWater.beams > 0, { ...hp, ...hotOilAndWater });
+    stats.hp = hp;
+  }
+  return stats;
+}
+
+async function inspectDisconnect(host, remaining, check, record, { clearArena = false } = {}) {
+  const { seat, slot } = record;
+  const states = await waitPeers(remaining, (s) => s.multi?.eliminated[slot] === 'disconnect', `席 ${seat} 淘汰同步`, 5000);
+  const markers = await Promise.all(remaining.map(async (p) => {
+    const layout = (await p.multi()).localSlot;
+    return layout === null || await p.page.locator(`[data-lan-minibar="${slot}"]`).getAttribute('data-state') === 'disconnect';
+  }));
+  check(`M4 席 ${seat}：斷線名冊、迷你血條與假陰影同步縮減`, markers.every(Boolean) &&
+    states.every((s) => {
+      const living = s.multi.eliminated.filter((reason) => reason === null).length;
+      return s.lan.room.seats[seat].state === 'closed' && s.crowd.blobShadowInstances === s.crowd.markerInstances &&
+        (clearArena ? s.crowd.blobShadowInstances === living : s.crowd.blobShadowInstances <= living);
+    }));
+}
+
+export async function runDesktopRoom(browser, url, check, {
+  quick = false, options = {}, measurementBrowser = browser,
+  budget = { avgFps: 55, p95Ms: 20, calls: 120, triangles: 250000 },
+  onProgress = () => {}, report = { pairing: [], perf: {}, disconnects: [], standings: [], leaks: [] },
+} = {}) {
+  const configs = [{ browser: measurementBrowser }, {}, ...Array.from({ length: 6 }, () => ({ light: true }))];
+  const peers = await openRoomPeers(browser, url, configs, options);
+  const [host, first, second, observer] = peers;
+  if (measurementBrowser !== browser) {
+    check('B2 房主是量測瀏覽器的唯一頁面，7 位陪測者使用另一個瀏覽器',
+      host.ctx.browser() === measurementBrowser && measurementBrowser.contexts().flatMap((ctx) => ctx.pages()).length === 1 &&
+      peers.slice(1).every((peer) => peer.ctx.browser() === browser));
+  }
+  const stageId = 'coffee_roastery';
+  const picks = ['chef', 'firefighter', 'boxer', 'barista', 'lumberjack', 'mechanic', 'courier', 'police'];
+  let baselineGL;
+  const botsFor = (actors, seed = 80) => new Map(actors.map((p) => [p, createLanKeyboardBot(p, undefined, seed + p.seat, { aggressive: true })]));
+  try {
+    onProgress('B1：同頁、同場地、同畫質 2P 基準');
+    await lanConnect(host, first, { check, label: 'B1 多人量測對照', testWrongRole: false });
+    await lanSelect(host, first, check, { hostFighter: picks[0], guestFighter: picks[1], stageId, label: 'B1' });
+    const baseline = await roomFight(host, [host, first], check, {
+      durationMs: 6400, bots: botsFor([host, first]), checkSync: false, measure: { label: 'B1 桌機 2P', baseline: true },
+    });
+    report.perf.baseline2p = baseline.render;
+    report.disconnects.push(await auditLanDisconnect(host, first, check, { label: 'B1 回大廳' }));
+    // A first battle initializes renderer-wide resources retained throughout the page lifetime.
+    await host.tap(lanAction('reset'));
+    await host.tap(lanAction('back'));
+    await host.tap(host.page.getByRole('button', { name: '← 返回標題', exact: true }));
+    await host.waitFor((s) => s.screen === 'title', 'B1 暖機後的標題基準', 5000);
+    baselineGL = await host.gl();
+    report.baselineGL = baselineGL;
+    onProgress('M1：8 席逐席配對');
+    report.pairing = await roomAssemble(host, peers.slice(1), check);
+    const otherSeats = await Promise.all(peers.slice(1, -1).map((p) => p.pc()));
+    const last = peers.at(-1);
+    await host.tap(`[data-lan-seat="7"] ${lanAction('release-seat')}`);
+    await host.waitFor((s) => s.lan.room.seats[7].state === 'empty', '釋放席 7', 3000);
+    await last.waitFor((s) => s.lan?.lobbyStep === 'failed', '席 7 收到釋放', 3000);
+    report.pairing.push({ seat: 7, ...await roomPairSeat(host, last, 7, { check, label: 'M1 釋放後重配席 7' }) });
+    const remainingPc = await Promise.all(peers.slice(1, -1).map((p) => p.pc()));
+    check('M1 釋放、重配席 7 不影響其他 6 頁', remainingPc.every((pc, i) => pc.created === otherSeats[i].created));
+    await auditRoomRoster(peers, check);
+    await auditLineupGate(host, peers, check);
+
+    onProgress('M3/M6：3 人大亂鬥與 5 位觀戰');
+    await roomLineup(host, peers, check, { fighters: [0, 1, 2] });
+    await roomSelect(host, peers, check, { picks, stageId, label: 'M3' });
+    await Promise.all(peers.map((p) => auditCrowdHud(p, check)));
+    const auto = await auditSpectatorBar(observer, check);
+    report.inputLatencyMs = await auditRoomInputLatency(host, first, observer, check);
+    await auditTargetSwitch(host, host, check, { via: 'key' });
+    await auditTargetSwitch(first, host, check, { via: 'pad' });
+    await auditTargetSwitch(second, host, check, { via: 'minibar' });
+    for (const actor of [host, first]) {
+      const target = actor === host ? 1 : 0;
+      if ((await host.multi()).targetSlots[actor.seat] !== target) {
+        await actor.tap(`[data-lan-minibar="${target}"]`);
+        await host.waitFor((s) => s.multi.targetSlots[actor.seat] === target, '交戰者互相鎖定', 3000);
+      }
+    }
+    report.convergence = await roomSyncProbe(host, peers, check, 'M3');
+    let changedFocus = false;
+    report.snapshot = await roomFight(host, peers, check, {
+      durationMs: 6400, bots: botsFor(peers.slice(0, 3)), label: 'M3',
+      measure: { label: 'B2 桌機 3 人', baseline2p: report.perf.baseline2p, budget },
+      onSample(states) {
+        changedFocus ||= states[3]?.camera?.followSlot != null && states[3].camera.followSlot !== auto.followSlot;
+      },
+    });
+    report.perf.ffa3 = report.snapshot.render;
+    check('M6 自動視角於 8 s 內依實戰事件切換焦點', changedFocus);
+    if (!quick) {
+      let playerBecameSpectator = false;
+      await roomFight(host, peers, check, {
+        durationMs: 135000, bots: botsFor(peers.slice(0, 3), 421), checkSync: false,
+        onSample(states) {
+          playerBecameSpectator ||= states.slice(0, 3).some((s) =>
+            s?.camera?.localEliminated && s.camera.role === 'spectator' && s.camera.spectatorMode === 'follow');
+        },
+      });
+      check('M6 本機角色被 KO 後自動轉為跟隨觀戰', playerBecameSpectator);
+      const natural = await auditStandings(peers, check, { label: 'M3 自然 KO' });
+      check('M3 自然 KO 產生 1–3 唯一名次', natural.eliminated.filter((e) => e === 'ko').length === 2 &&
+        same(natural.rows.map((row) => row.placement).sort(), [1, 2, 3]), natural);
+      report.standings.push(natural);
+      await roomRotate(host, peers, check, { decision: 'rematch' });
+      await auditCrowdHud(first, check);
+      // 以最後存活者結算，保持觀戰者連線並實際使用賽後換位。
+    }
+    let remaining = peers.filter((p) => p !== second && p !== first);
+    await observer.tap(lanAction('spectate-follow'));
+    for (let step = 0; (await observer.camera()).followSlot !== 2 && step < 3; step += 1) {
+      await observer.tap(lanAction('spectate-next'));
+    }
+    check('M6 觀戰者先跟隨即將離場的席 2', (await observer.camera()).followSlot === 2);
+    const firstDrop = await roomDisconnect(host, second, check);
+    report.disconnects.push(firstDrop);
+    await inspectDisconnect(host, peers.filter((p) => p !== second), check, firstDrop);
+    check('M6 跟隨對象離場後鏡頭跟隨其他存活者',
+      (await observer.camera()).followSlot !== 2 && (await observer.camera()).followSlot !== null);
+    report.disconnects.push(await roomDisconnect(host, first, check, { survivors: remaining }));
+    report.standings.push(await auditStandings(remaining, check, { expect: { winner: 0 } }));
+    await roomRotate(host, remaining, check, { roles: { 0: 'spectator', 3: 'fighter', 4: 'fighter' }, decision: 'reselect_fighters' });
+    await roomSelect(host, remaining, check, { picks, stageId, label: 'M7 房主觀戰' });
+    check('M7 房主觀戰，兩名加入方以 host_snapshot 參戰',
+      (await host.camera()).role === 'spectator' && (await host.room()).syncMode === 'host_snapshot');
+    await auditSpectatorBar(host, check);
+    remaining = remaining.filter((p) => p !== peers[4]);
+    report.disconnects.push(await roomDisconnect(host, peers[4], check, { survivors: remaining }));
+    await auditStandings(remaining, check);
+    await roomRotate(host, remaining, check, { decision: 'return_room' });
+    for (const p of [first, second, peers[4]]) {
+      report.pairing.push({ seat: p.seat, ...await roomPairSeat(host, p, p.seat, { check, label: 'M7 回補空席' }) });
+    }
+
+    onProgress('M4：4 人大亂鬥與多端離線');
+    await roomLineup(host, peers, check, { fighters: [0, 1, 2, 3] });
+    await roomSelect(host, peers, check, { picks, stageId, label: 'M4' });
+    const replay = [peers[3], peers[7], peers[2], peers[1]];
+    remaining = [...peers];
+    for (const [i, peer] of replay.entries()) {
+      remaining = remaining.filter((p) => p !== peer);
+      const record = await roomDisconnect(host, peer, check, { role: i === 1 ? 'spectator' : 'fighter',
+        mode: i === 1 || i === 2 ? 'close' : 'leave', survivors: i === 3 ? remaining : undefined });
+      report.disconnects.push(record);
+      if (i === 0 || i === 2) await inspectDisconnect(host, remaining, check, record, { clearArena: true });
+    }
+    const dropped = await auditStandings(remaining, check, { expect: { winner: 0, eliminated: [null, 'disconnect', 'disconnect', 'disconnect'] }, label: 'M4' });
+    check('M4 越晚淘汰名次越前', same(dropped.rows.map((r) => [r.slot, r.placement]), [[0, 1], [1, 2], [2, 3], [3, 4]]), dropped.rows);
+    report.standings.push(dropped);
+    await roomRotate(host, remaining, check, { decision: 'return_room' });
+    for (const p of replay) {
+      const seat = p.seat;
+      if (p.page.isClosed()) {
+        await finalizePeer(p, check);
+        await p.close();
+        peers[seat] = await createPeer(browser, { origin: url, ...options, ...configs[seat], seatHint: seat, label: `房間補席 ${seat}` });
+        await peers[seat].page.goto(url, { waitUntil: 'domcontentloaded' });
+        await peers[seat].waitFor((s) => s.screen === 'title', '補席標題', 30000);
+      }
+      report.pairing.push({ seat, ...await roomPairSeat(host, peers[seat], seat, { check, label: 'M4 回補空席' }) });
+    }
+
+    onProgress('M5：2v2、3v3、4v4 與 8 人效能');
+    for (const size of [2, 3, 4]) {
+      const num = size * 2;
+      const label = `M5 ${size}v${size}`;
+      const fighters = peers.slice(0, num).map((p) => p.seat);
+      const teams = fighters.map((slot) => slot < size ? 0 : 1);
+      await roomLineup(host, peers, check, { fighters, teams, format: `team_${size}v${size}` });
+      await roomSelect(host, peers, check, { picks, stageId, label });
+      await Promise.all(peers.map((p) => auditCrowdHud(p, check)));
+      report.perf[`team${size}`] = await auditTeamBattle(host, peers, check, {
+        teams, durationMs: quick || size === 3 ? 6400 : 8200, label, activeTeam: size < 4 ? 0 : null, checkFriendly: size < 4,
+        measure: size === 4 ? { label: 'B2 桌機 8 人', baseline2p: report.perf.baseline2p, budget } : null,
+      });
+      if (size === 4) await roomSyncProbe(host, peers, check, label);
+      remaining = [...peers];
+      for (const [i, p] of peers.slice(size, num).entries()) {
+        const mode = size === 4 && i === size - 1 ? 'close' : 'leave';
+        remaining = remaining.filter((peer) => peer !== p);
+        report.disconnects.push(await roomDisconnect(host, p, check, { survivors: i === size - 1 ? remaining : undefined, mode }));
+      }
+      report.standings.push(await auditStandings(remaining, check, { expect: { winnerTeam: 0 }, label }));
+      await roomRotate(host, remaining, check, { decision: 'return_room' });
+      for (const p of peers.slice(size, num)) {
+        const seat = p.seat;
+        if (p.page.isClosed()) {
+          await finalizePeer(p, check);
+          await p.close();
+          peers[seat] = await createPeer(browser, { origin: url, ...options, ...configs[seat], seatHint: seat, label: `房間再補席 ${seat}` });
+          await peers[seat].page.goto(url, { waitUntil: 'domcontentloaded' });
+          await peers[seat].waitFor((s) => s.screen === 'title', '補席標題', 30000);
+        }
+        report.pairing.push({ seat, ...await roomPairSeat(host, peers[seat], seat, { check, label: `${label} 回補空席` }) });
+      }
+    }
+
+    onProgress('M7：解散滿席房間');
+    await disbandRoom(host, peers, check);
+    await Promise.all(peers.map((peer) => finalizePeer(peer, check)));
+    await host.tap(lanAction('back'));
+    await host.tap(host.page.getByRole('button', { name: '← 返回標題', exact: true }));
+    if (!quick) {
+      onProgress('M8：三輪多人斷線與 GPU／PC 回收');
+      for (let cycle = 1; cycle <= 3; cycle += 1) {
+        const companions = await openRoomPeers(browser, url, [{ light: true }, { light: true }, { light: true }], options);
+        const group = [host, ...companions];
+        try {
+          await roomAssemble(host, companions, check, { label: `M8 第 ${cycle} 輪`, testPairing: false });
+          await roomSelect(host, group, check, { picks, stageId, label: `M8 第 ${cycle} 輪` });
+          await sleep(4000);
+          await roomDisconnect(host, companions[0], check);
+          await roomDisconnect(host, companions[1], check, { mode: 'close' });
+          await roomDisconnect(host, companions[2], check, { survivors: [host] });
+          await roomRotate(host, [host], check, { decision: 'return_room' });
+          const { render } = await host.snap();
+          const gl = await host.gl();
+          const pc = await host.pc();
+          check(`M8 第 ${cycle} 輪：PC 存活數等於名冊的加入方人數`, pc.liveCount === (await host.room()).memberCount - 1 &&
+            pc.created - pc.closed === pc.liveCount);
+          report.leaks.push({ cycle, render, gl, pc: { created: pc.created, closed: pc.closed } });
+          await Promise.all(companions.map((peer) => finalizePeer(peer, check)));
+          await host.tap(lanAction('reset'));
+          await host.tap(lanAction('back'));
+          await host.tap(host.page.getByRole('button', { name: '← 返回標題', exact: true }));
+        } finally {
+          await Promise.all(companions.map((p) => p.close()));
+        }
+      }
+      const [, second, third] = report.leaks;
+      check('M8 第 2→3 輪 GL textures／buffers、three textures／geometries 零成長',
+        third.gl.textures <= second.gl.textures && third.gl.buffers <= second.gl.buffers &&
+        third.render.textures <= second.render.textures && third.render.geometries <= second.render.geometries, report.leaks);
+    }
+    const [{ render }, gl, pc] = await Promise.all([host.snap(), host.gl(), host.pc()]);
+    check('多人房解散回標題後 three textures／geometries ≤5、GL 回到基準、PC 零殘留',
+      render.textures <= 5 && render.geometries <= 5 && gl.textures <= baselineGL.textures &&
+      gl.buffers <= baselineGL.buffers && pc.created === pc.closed, { render, gl, baselineGL });
+    await finalizePeer(host, check);
+    return report;
+  } finally {
+    await Promise.all(peers.map((peer) => peer.close()));
+  }
 }
 
 // ---------------------------------------------------------------------------
 // 線上實測 CLI 模式（--base=https://cyyeh.github.io/3d-fighting-game-demo/）
 // ---------------------------------------------------------------------------
+
+async function runLiveRoom(browser, baseUrl, check, phoneUA) {
+  const opts = { applyCsp: false, emulateProxy: false };
+  const configs = [
+    {},
+    { isMobile: true, hasTouch: true, dpr: 3, userAgent: phoneUA, viewport: { width: 844, height: 390 } },
+    { isMobile: true, hasTouch: true, dpr: 2,
+      userAgent: 'Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Version/17.5 Mobile/15E148 Safari/604.1',
+      viewport: { width: 1180, height: 820 } },
+    ...Array.from({ length: 5 }, () => ({ light: true })),
+  ];
+  const peers = await openRoomPeers(browser, baseUrl, configs, opts);
+  const [host, phone, tablet, fourth, observer] = peers;
+  const metrics = {};
+  const picks = ['chef', 'firefighter', 'boxer', 'barista', 'lumberjack', 'mechanic', 'courier', 'police'];
+  const stageId = 'coffee_roastery';
+  try {
+    metrics.pairing = await roomAssemble(host, peers.slice(1), check, { label: 'O3', testPairing: false });
+    await roomLineup(host, peers, check, { fighters: [0] });
+    check('O3 單人參戰時開始選角停用',
+      (await host.room()).lineupIssue === 'too_few_fighters' && await host.page.locator(lanAction('start-select')).isDisabled());
+    await roomLineup(host, peers, check, { fighters: [0, 1, 2, 3], format: 'team_2v2', teams: [0, 0, 1, 1] });
+    await roomSelect(host, peers, check, { picks, stageId, label: 'O3 2v2＋4 位觀戰' });
+    await auditCrowdHud(phone, check);
+    await auditSpectatorBar(observer, check);
+    metrics.team2v2 = await auditTeamBattle(host, peers, check, { teams: [0, 0, 1, 1], durationMs: 6200, label: 'O3 2v2' });
+    const tabletDrop = await roomDisconnect(host, tablet, check, { mode: 'close' });
+    await inspectDisconnect(host, peers.filter((p) => p !== tablet), check, tabletDrop);
+    const survivors = peers.filter((p) => p !== tablet && p !== fourth);
+    await roomDisconnect(host, fourth, check, { survivors });
+    metrics.standings = await auditStandings(survivors, check, { expect: { winnerTeam: 0 }, label: 'O3 2v2' });
+    await roomRotate(host, survivors, check, { roles: { 4: 'fighter', 5: 'fighter', 6: 'fighter', 7: 'fighter' }, decision: 'return_room' });
+    await finalizePeer(tablet, check);
+    await tablet.close();
+    peers[2] = await createPeer(browser, { origin: baseUrl, ...opts, ...configs[2], label: 'O3 補位平板', seatHint: 2 });
+    await peers[2].page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+    await peers[2].waitFor((s) => s.screen === 'title', 'O3 補位平板標題');
+    for (const peer of [peers[2], fourth]) {
+      await roomPairSeat(host, peer, peer.seat, { check, label: 'O3 斷線後回補' });
+    }
+    await roomLineup(host, peers, check, { fighters: peers.map((p) => p.seat) });
+    await roomSelect(host, peers, check, { picks, stageId, label: 'O3 八人 FFA' });
+    const bots = new Map(peers.map((p) => [p, createLanKeyboardBot(p, undefined, 151 + p.seat, { aggressive: true })]));
+    metrics.snapshot = await roomFight(host, peers, check, {
+      durationMs: 6400, bots, label: 'O3 八人 FFA', checkSync: false,
+      measure: { label: 'O3 線上八人（FPS 記錄）', budget: { calls: 120, triangles: 250000 } },
+    });
+    metrics.ffa8 = metrics.snapshot.render;
+    await disbandRoom(host, peers, check);
+    await Promise.all(peers.map((peer) => finalizePeer(peer, check)));
+    return metrics;
+  } finally {
+    await Promise.all(peers.map((p) => p.close()));
+  }
+}
 
 async function runLiveCli() {
   const argv = process.argv.slice(2);
@@ -2476,13 +3567,14 @@ async function runLiveCli() {
         { localSlot: gSnap.lan.localSlot, touch: gSnap.touch, desyncCount: stats.desyncCount, synced: stats.syncedTickRange },
       );
       await lanPauseResume(xHost, xGuest, check, { pauser: 'host', label: '線上跨比例暫停' });
-      const disc = await auditLanDisconnect(xGuest, xHost, check, { label: '線上跨比例斷線', mode: 'leave' });
+      const disc = await auditLanDisconnect(xGuest, xHost, check, { label: '線上跨比例斷線', mode: 'host_leave' });
       metrics.crossRatioPair = { conn, stats: { rtt: stats.rtt, tickRate: stats.tickRate, waitingRatio: stats.waitingRatio, desyncCount: stats.desyncCount }, disc, candidates: xGuest._lanNetStats };
       await finalizePeer(xHost, check, { checkProxy: false });
       await finalizePeer(xGuest, check, { checkProxy: false });
     } finally {
       await Promise.all([xHost.close(), xGuest.close()]);
     }
+    metrics.room = await runLiveRoom(browser, baseUrl, check, IPHONE_UA);
   } finally {
     await browser.close().catch(() => {});
   }

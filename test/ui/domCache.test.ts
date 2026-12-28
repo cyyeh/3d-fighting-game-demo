@@ -5,19 +5,25 @@ import {
   applyAnnouncementCached,
   applyBattleHudGlobalCached,
   applyFighterHudCached,
+  applyMiniBarCached,
+  applySpectatorBarCached,
   applyTouchOverlayCached,
   createBattleHudGlobalCache,
   createFighterHudWriteCache,
+  createMiniBarWriteCache,
+  createSpectatorBarWriteCache,
   createTouchOverlayWriteCache,
   resetStickVisualCached,
   setStickBasePositionCached,
   STICK_IDLE_TRANSFORM,
   type FighterHudDomTargets,
+  type MiniBarDomTargets,
+  type SpectatorBarDomTargets,
   type StatusPillDomLike,
   type TouchButtonNodeLike,
   type TouchOverlayDomTargets,
 } from '../../src/ui/domCache';
-import type { HudFighterSnapshot } from '../../src/ui/hudModel';
+import type { HudFighterSnapshot, HudMiniBarSnapshot, SpectatorBarView } from '../../src/ui/hudModel';
 
 function createTrackedNode() {
   let text: string | null = '';
@@ -161,6 +167,11 @@ function makeFighterSnapshot(overrides?: Partial<HudFighterSnapshot>): HudFighte
     invulnerable: false,
     statuses: [],
     combo: { hits: 0, damage: 0, visible: false, opacity: 0, holdSeconds: 0 },
+    teamId: null,
+    targetSlot: 1,
+    eliminated: false,
+    eliminationReason: null,
+    placement: null,
     ...overrides,
   };
 }
@@ -479,6 +490,142 @@ describe('ui/domCache — touchControls write caching', () => {
     reset();
     applyTouchOverlayCached(dom, cache, null, false, 36);
     resetStickVisualCached(dom, cache);
+    expect(sum()).toBe(0);
+  });
+});
+
+describe('ui/domCache — 3–8P mini-bar and spectator bar write caching', () => {
+  it('caches mini-bar HP/state/target/meterFull writes and skips steady frames', () => {
+    const rootTracked = createTrackedNode();
+    let disabled = false;
+    let disabledWrites = 0;
+    const rootNode = {
+      ...rootTracked.node,
+      get disabled() {
+        return disabled;
+      },
+      set disabled(v: boolean) {
+        disabledWrites += 1;
+        disabled = v;
+      },
+    };
+    const hpFill = createTrackedNode();
+    const hpText = createTrackedNode();
+    const stateBadge = createTrackedNode();
+    const meterDot = createTrackedNode();
+    const all = [rootTracked, hpFill, hpText, stateBadge, meterDot];
+    const sum = () => all.reduce((acc, n) => acc + n.totalWrites(), 0) + disabledWrites;
+    const reset = () => {
+      all.forEach((n) => n.resetCounts());
+      disabledWrites = 0;
+    };
+
+    const dom: MiniBarDomTargets = {
+      root: rootNode,
+      hpFill: hpFill.node,
+      hpText: hpText.node,
+      stateBadge: stateBadge.node,
+      meterDot: meterDot.node,
+    };
+    const cache = createMiniBarWriteCache();
+
+    const snap: HudMiniBarSnapshot = {
+      slot: 2,
+      seat: 2,
+      fighterId: 'police',
+      name: '鎮暴警員',
+      tag: '席 2',
+      hp: 800,
+      maxHp: 1000,
+      hpPct: 80,
+      meterFull: false,
+      state: 'alive',
+      team: 'b',
+      color: '#3b82e8',
+      isLocal: false,
+      isTarget: true,
+      isFollowed: false,
+      clickableTarget: true,
+    };
+
+    applyMiniBarCached(dom, cache, snap);
+    expect(rootTracked.datasetState.state).toBe('alive');
+    expect(rootTracked.datasetState.target).toBe('true');
+    expect(rootTracked.datasetState.team).toBe('b');
+    expect(rootTracked.datasetState.meterFull).toBe('false');
+    expect(disabled).toBe(false);
+    expect(sum()).toBeGreaterThan(0);
+
+    // Steady frame: ZERO DOM writes
+    reset();
+    applyMiniBarCached(dom, cache, snap);
+    expect(sum()).toBe(0);
+
+    // Disconnect elimination: updates state, disables button, sets HP 0
+    reset();
+    applyMiniBarCached(dom, cache, {
+      ...snap,
+      hp: 0,
+      hpPct: 0,
+      state: 'disconnect',
+      isTarget: false,
+      clickableTarget: false,
+    });
+    expect(rootTracked.datasetState.state).toBe('disconnect');
+    expect(rootTracked.datasetState.target).toBe('false');
+    expect(stateBadge.node.textContent).toBe('斷線');
+    expect(disabled).toBe(true);
+    expect(sum()).toBeGreaterThan(0);
+
+    reset();
+    applyMiniBarCached(dom, cache, {
+      ...snap,
+      hp: 0,
+      hpPct: 0,
+      state: 'disconnect',
+      isTarget: false,
+      clickableTarget: false,
+    });
+    expect(sum()).toBe(0);
+  });
+
+  it('caches spectator bar mode/follow/summary writes', () => {
+    const root = createTrackedNode();
+    const summary = createTrackedNode();
+    const overviewBtn = createTrackedNode();
+    const followBtn = createTrackedNode();
+    const autoBtn = createTrackedNode();
+    const all = [root, summary, overviewBtn, followBtn, autoBtn];
+    const sum = () => all.reduce((acc, n) => acc + n.totalWrites(), 0);
+    const reset = () => all.forEach((n) => n.resetCounts());
+
+    const dom: SpectatorBarDomTargets = {
+      root: root.node,
+      summary: summary.node,
+      overviewBtn: overviewBtn.node,
+      followBtn: followBtn.node,
+      autoBtn: autoBtn.node,
+    };
+    const cache = createSpectatorBarWriteCache();
+
+    const view: SpectatorBarView = {
+      mode: 'follow',
+      followSlot: 3,
+      followAttr: '3',
+      summaryText: '觀戰中 · 角色跟隨：席 3 建築工人（存活 4/4）',
+      aliveCount: 4,
+      totalCount: 4,
+      localEliminated: false,
+    };
+
+    applySpectatorBarCached(dom, cache, view);
+    expect(root.datasetState.mode).toBe('follow');
+    expect(root.datasetState.follow).toBe('3');
+    expect(followBtn.attrs.get('aria-pressed')).toBe('true');
+    expect(overviewBtn.attrs.get('aria-pressed')).toBe('false');
+
+    reset();
+    applySpectatorBarCached(dom, cache, view);
     expect(sum()).toBe(0);
   });
 });

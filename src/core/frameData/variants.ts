@@ -6,7 +6,7 @@
  * 全部變體於模組載入時建表一次，執行期零配置、純函式、可決定性重現。
  */
 
-import type { DeepReadonly, FighterState } from '../../types/combat';
+import type { DeepReadonly, MultiFighterState as FighterState } from '../../types/combat';
 import { CORE_CONSTANTS } from '../constants';
 import { BOXER_FRAME_DATA } from './boxer';
 import { COURIER_FRAME_DATA } from './courier';

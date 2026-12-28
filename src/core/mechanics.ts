@@ -3,7 +3,7 @@
  */
 
 import { SIMULATION_HZ } from '../types/combat';
-import type { CombatEvent, FighterMechanicKind, FighterState, MoveId } from '../types/combat';
+import type { MultiCombatEvent as CombatEvent, FighterMechanicKind, MultiFighterState as FighterState, MoveId } from '../types/combat';
 import { CORE_CONSTANTS } from './constants';
 import type { InternalFighter } from './fighter';
 import { FIGHTER_TUNING } from './frameData';

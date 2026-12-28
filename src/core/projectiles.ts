@@ -9,7 +9,7 @@
  */
 
 import { FIXED_TIMESTEP_SECONDS, forwardFromYaw } from '../types/combat';
-import type { CombatEvent, MoveId, ProjectileKind, ProjectileState, Vec3 } from '../types/combat';
+import type { FighterSlot, MultiCombatEvent as CombatEvent, MoveId, ProjectileKind, ProjectileState, Vec3 } from '../types/combat';
 import { ARENA_GEOMETRY } from '../types/stage';
 import { CORE_CONSTANTS } from './constants';
 import type { InternalFighter, ProjectileMeta } from './fighter';
@@ -128,7 +128,7 @@ export function spawnProjectile(
   };
   const velocity: Vec3 = { x: fwd.x * p.speed, y: p.vy, z: fwd.z * p.speed };
 
-  const proj: ProjectileState = {
+  const proj: ProjectileState<FighterSlot> = {
     id,
     kind,
     owner: f.slot,
@@ -219,7 +219,7 @@ export function endProjectile(
 }
 
 /** flashbang 進入爆閃：停住、半徑放大為爆閃半徑，本 tick 判定一次。 */
-function detonateFlashbang(proj: ProjectileState, meta: ProjectileMeta, reason: 'expired' | 'boundary'): void {
+export function detonateFlashbang(proj: ProjectileState<FighterSlot>, meta: ProjectileMeta, reason: 'expired' | 'boundary' | 'hit'): void {
   meta.detonating = true;
   meta.detonateReason = reason;
   meta.hitCooldown = 0;
@@ -233,7 +233,7 @@ function detonateFlashbang(proj: ProjectileState, meta: ProjectileMeta, reason: 
 /** 步驟 6：推進投射物；若守方正處於頓幀中，該投射物暫停（SPEC §6.5）。 */
 export function updateProjectiles(
   owner: InternalFighter,
-  defender: InternalFighter,
+  defender: InternalFighter | undefined,
   allocator: ZoneIdAllocator,
   tick: number,
   events: CombatEvent[],
@@ -242,7 +242,7 @@ export function updateProjectiles(
   const dt = FIXED_TIMESTEP_SECONDS;
 
   // 投射物在守方頓幀期間停住
-  if (defender.inHitstopThisTick) return;
+  if (defender?.inHitstopThisTick) return;
 
   for (let i = f.projectiles.length - 1; i >= 0; i--) {
     const proj = f.projectiles[i];
@@ -293,12 +293,12 @@ export function updateProjectiles(
 /** 步驟 7 之後：結束本 tick 爆閃但未命中的 flashbang（守方頓幀中則一併暫停）。 */
 export function finalizeProjectileDetonations(
   owner: InternalFighter,
-  defender: InternalFighter,
+  defender: InternalFighter | undefined,
   allocator: ZoneIdAllocator,
   tick: number,
   events: CombatEvent[],
 ): void {
-  if (defender.inHitstopThisTick) return;
+  if (defender?.inHitstopThisTick) return;
   const f = owner.state;
   for (let i = f.projectiles.length - 1; i >= 0; i--) {
     const proj = f.projectiles[i];

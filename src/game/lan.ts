@@ -1,63 +1,26 @@
-/**
- * 區網雙人對戰控制器（LAN PvP）：唯一持有 LanPeer 與 LockstepSession 的地方。
- *
- * 職責：
- * - 大廳：建立房間／加入房間、連線碼擷取與驗證、可恢復的貼碼錯誤、重新產生、重設。
- * - 房間同步（連線後）：雙端選角游標與鎖定、房主權威換頁、房主選場地與 match_start、match_ready 握手、
- *   雙方各自的暫停旗標、結算投票（再戰／重新選角／更換場地）。
- * - 對戰：實作 BattleSession 用的 LanStepDriver（固定輸入延遲 Lockstep＋狀態雜湊比對）。
- * - 中止：斷線、心跳逾時、desync、同步錯誤 → 釋放 peer 與計時器，回大廳的 failed 面板。
- *
- * 邊界：本檔不碰 DOM、渲染與 BattleSession 實例；流程換頁一律透過 host.dispatch() 發 FlowEvent（flow.ts），
- * 對 UI 只輸出 contracts.ts 的 LanLobbyModel／LanStatus／LanDebugSnapshot。所有外部依賴以 deps 注入，
- * test/game/lan.test.ts 以 test/net 的 Mock WebRTC 讓兩個 controller 真實對接。
- */
-
+/** 星狀房間控制器。房主擁有名冊、場地及場次，畫面轉移由 flow reducer 處理。 */
 import {
-  DEFAULT_HASH_INTERVAL_FRAMES,
-  DEFAULT_INPUT_DELAY_FRAMES,
-  NET_ERROR_CATEGORY,
-  NetError,
-  createLockstepSession,
-  decodeConnectionCode,
-  extractConnectionCode,
-  hashMatchState,
-  isNetError,
-  type AppMessage,
-  type LanCloseInfo,
-  type LanGuestPeer,
-  type LanHostPeer,
-  type LanPeer,
-  type LanPeerOptions,
-  type LockstepSession,
-  type MatchStartMessage,
-  type NetErrorCode,
-  type PauseReason,
-  type RematchChoice,
-  type ReturnScreen,
+  DEFAULT_HASH_INTERVAL_FRAMES, DEFAULT_INPUT_DELAY_FRAMES, NET_ERROR_CATEGORY, NetError,
+  createLanRoomHost, joinLanRoom, decodeConnectionCode, extractConnectionCode, isNetError,
+  type LanCloseInfo, type LanRoomGuest, type LanRoomHost, type LanRoomOptions,
+  type NetErrorCode, type PauseReason, type ReturnScreen, type RoomGuestMessage, type RoomHostMessage,
+  type RoomMatchStartMessage, type RoomPhase, type RoomRosterSeat, type RoomRosterSeats,
   type SdpKind,
-} from '../net/index';
-import { FIGHTER_IDS, type FighterId, type PlayerSlot, type StageId } from '../types/combat';
+} from '../net';
+import {
+  GUEST_SEAT_INDICES, ROOM_SEAT_INDICES, defaultMatchRulesFor, roomSyncModeFor, validateBattleLineup,
+  type BattleFormat, type FighterId, type GuestSeatIndex, type PlayerSlot, type RoomSeatIndex,
+  type RoomRole, type StageId, type TeamId,
+} from '../types/combat';
 import type {
-  LanConnectionState,
-  LanDataChannelState,
-  LanDebugSnapshot,
-  LanErrorInfo,
-  LanLobbyModel,
-  LanLobbyStep,
-  LanPausedBy,
-  LanRole,
-  LanStatus,
-  LanWaitReason,
-  UiIntent,
+  LanConnectionState, LanDebugSnapshot, LanErrorInfo, LanLobbyModel, LanLobbyStep, LanRole,
+  LanRoomStatus, LanSeatView, LanStatus, UiIntent,
 } from './contracts';
-import { isLanFlow, isLanRoom, type FlowEvent, type FlowState } from './flow';
-import type { LanStepDriver } from './session';
+import { isLanFlow, type FlowEvent, type FlowState } from './flow';
+import { createRoomMatch, LAN_WAIT_HINT_STEPS, type RoomMatch } from './roomMatch';
 
-/** 連續等待對手輸入達這個步數（約 200 ms）才顯示「等待對手」提示，避免單幀抖動閃爍。 */
-export const LAN_WAIT_HINT_STEPS = 12;
-/** match_start 之後雙方都要在這段時間內完成載入並送出 match_ready，否則視為連線逾時。 */
-export const LAN_READY_TIMEOUT_MS = 60000;
+export { LAN_WAIT_HINT_STEPS };
+export const LAN_READY_TIMEOUT_MS = 20_000;
 
 export interface LanTimers {
   setTimeout(callback: () => void, ms: number): unknown;
@@ -65,61 +28,24 @@ export interface LanTimers {
 }
 
 export interface LanControllerDeps {
-  createHost(options: LanPeerOptions): Promise<LanHostPeer>;
-  joinHost(offerCode: string, options: LanPeerOptions): Promise<LanGuestPeer>;
-  /** 回傳非負數；取 `>>> 0` 作為房主分發的對局種子（不要求密碼學強度）。 */
+  createHost?: typeof createLanRoomHost;
+  joinRoom?: typeof joinLanRoom;
   random(): number;
-  /** 雙方不同會得到 build_mismatch；空字串 = 不檢查。長度上限 64。 */
+  now?(): number;
   build: string;
   timers: LanTimers;
-  /** 額外併入 createHost／joinHost 的選項（測試注入 factory 與手動時鐘）。 */
-  peerOptions?: LanPeerOptions;
+  peerOptions?: LanRoomOptions;
 }
 
-/** 控制器對外（app.ts）的回呼。 */
 export interface LanControllerHost {
   getFlow(): FlowState;
   dispatch(event: FlowEvent): void;
-  /** 大廳模型改變（任何時候都會通知；app 只在 lan_lobby 畫面轉給 UI）。 */
   onLobby(lobby: LanLobbyModel): void;
-  /** 連線後狀態改變；離開房間時為 null。只在內容改變時呼叫。 */
   onStatus(status: LanStatus | null): void;
-  /** 本機對戰目前可否暫停（已載入且不在 match_end 演出）。 */
   canPause(): boolean;
 }
 
-export interface LanController {
-  readonly lobby: LanLobbyModel;
-  /** 連線後的狀態（未連線為 null）。 */
-  readonly status: LanStatus | null;
-  /** DataChannel 已開通且仍在房間內。 */
-  readonly connected: boolean;
-  /** 本機暫停旗標（對手的暫停不算）。 */
-  readonly localPaused: boolean;
-  /** 目前對局（match_start 之後）的 Lockstep driver；沒有對局時為 null。 */
-  readonly driver: LanStepDriver | null;
-  /**
-   * 處理 UI 意圖。回傳 true = 已由區網流程處理（app 不得再交給 flow reducer）；
-   * false = 與區網無關或需照常處理（設定、音效、展示台、回標題、從大廳返回）。
-   */
-  handleIntent(intent: UiIntent): boolean;
-  /** 本機 BattleSession 載入完成或再戰重置完成：送出 match_ready。 */
-  notifyLocalReady(): void;
-  /** 本機素材載入失敗：釋放連線（對手收到 leave）並回大廳顯示原因。 */
-  notifyLoadFailed(): void;
-  /** 本機要求暫停（Esc／手把 Start／觸控暫停鈕＝user；切頁＝hidden；直向＝orientation；WebGL＝context_lost）。 */
-  requestPause(reason: PauseReason): void;
-  /** Esc／手把 Start：本機已暫停則恢復，否則暫停。 */
-  togglePause(): void;
-  /** 進入對戰畫面後呼叫：把雙方暫停旗標套用到流程（對手在本機載入期間先暫停的情況）。 */
-  syncPause(): void;
-  /** app 每次流程轉移時呼叫（釋放資源階段）：離開區網流程時釋放 peer，離開對戰時清暫停旗標。 */
-  onFlowChanged(prev: FlowState, next: FlowState): void;
-  snapshot(): LanDebugSnapshot;
-  /** 釋放 peer、對局與所有計時器。可重複呼叫。 */
-  dispose(): void;
-}
-
+export type LanController = ReturnType<typeof createLanController>;
 /** 情境化文案；其餘錯誤碼沿用 NetError 預設中文文案。 */
 const LAN_ERROR_TEXT: Partial<Record<NetErrorCode, string>> = {
   code_empty: '請先貼上或掃描對方的連線碼。',
@@ -137,7 +63,7 @@ const LAN_ERROR_TEXT: Partial<Record<NetErrorCode, string>> = {
 };
 
 const LOAD_FAILED_MESSAGE = '場地或角色素材載入失敗，已離開房間。';
-const READY_TIMEOUT_MESSAGE = '等待對手載入逾時，對戰已停止。';
+const READY_TIMEOUT_MESSAGE = '房主載入對戰逾時，房間已關閉。';
 
 function lanErrorMessage(code: NetErrorCode): string {
   return LAN_ERROR_TEXT[code] ?? new NetError(code).message;
@@ -164,1006 +90,871 @@ export function resolveSubmittedCode(text: string, expected: SdpKind): Submitted
   return picked.ok ? { ok: true, code: extracted } : { ok: false, error: picked.error.code };
 }
 
-const REMATCH_CHOICE_OF: Partial<Record<UiIntent['type'], RematchChoice>> = {
-  rematch: 'rematch',
-  reselect_fighters: 'character_select',
-  reselect_stage: 'stage_select',
+const EMPTY_SEAT: RoomRosterSeat = {
+  occupied: false, connected: false, role: 'fighter', team: null, fighterId: null, locked: false,
 };
 
-/** 一場 match_start 對應的同步狀態。 */
-interface MatchRuntime {
-  readonly matchId: number;
-  readonly lockstep: LockstepSession;
-  localReady: boolean;
-  remoteReady: boolean;
-  /** 雙方皆 match_ready：driver 開始推進。 */
-  started: boolean;
-  /** 最近一次 advance() 連續 waitingRemote 的步數（ready 後歸零）。 */
-  stalledSteps: number;
-  /** 上一步為 hashDue 的幀號，等 afterStep 計算雜湊。 */
-  pendingHashFrame: number | null;
-  lastLocalHashFrame: number | null;
-  lastRemoteHashFrame: number | null;
-  readyTimer: unknown | null;
+function emptyRoster(): RoomRosterSeats {
+  return [EMPTY_SEAT, EMPTY_SEAT, EMPTY_SEAT, EMPTY_SEAT, EMPTY_SEAT, EMPTY_SEAT, EMPTY_SEAT, EMPTY_SEAT];
 }
 
-export function createLanController(deps: LanControllerDeps, host: LanControllerHost): LanController {
-  let disposed = false;
-  /** 每次換 peer 或重設遞增：淘汰仍在途中的 createHost／joinHost 結果。 */
-  let generation = 0;
+function lineup<T>(values: readonly T[]): [T, T, ...T[]] {
+  return [values[0]!, values[1]!, ...values.slice(2)];
+}
 
-  // --- 大廳 ---
+export function createLanController(deps: LanControllerDeps, host: LanControllerHost) {
+  let disposed = false;
+  let generation = 0;
+  let roomHost: LanRoomHost | null = null;
+  let guest: LanRoomGuest | null = null;
   let role: LanRole | null = null;
+  let selfSeat: RoomSeatIndex | null = null;
   let step: LanLobbyStep = 'choose';
   let error: LanErrorInfo | null = null;
   let lastError: NetErrorCode | null = null;
-  let peer: LanPeer | null = null;
-  let hostPeer: LanHostPeer | null = null;
-  /** 加入方目前使用的 Offer（重新產生 Answer 時沿用）。 */
-  let offerCode: string | null = null;
-  let listeners: (() => void)[] = [];
-  let connected = false;
-  /** failed 之前是否曾建立過 peer（供除錯快照的 dataChannelState）。 */
-  let peerClosed = false;
-
-  // --- 房間（連線後） ---
-  let localSlot: PlayerSlot = 0;
-  let localCursor: FighterId | null = null;
-  let localLocked = false;
-  let remoteCursor: FighterId | null = null;
-  let remoteLocked = false;
-  let stageCursor: StageId | null = null;
-  let votes: [RematchChoice | null, RematchChoice | null] = [null, null];
-  /** 房主遞增的對局編號（同一條連線內不重複）。 */
-  let matchCounter = 0;
-  let match: MatchRuntime | null = null;
-  let matchDriver: LanStepDriver | null = null;
-  let localPaused = false;
-  let remotePaused = false;
-  let lastSyncedTick: number | null = null;
-
   let status: LanStatus | null = null;
   let statusKey = '';
-  let waitShown: LanWaitReason = 'none';
+  let lobbyKey = '';
+  let lastSyncedBeforeExit: number | null = null;
+  let roster = emptyRoster();
+  let revision = -1;
+  let phase: RoomPhase = 'lobby';
+  let format: BattleFormat = 'ffa';
+  let stageCursor: StageId | null = null;
+  let pairingSeat: GuestSeatIndex | null = null;
+  let offerBySeat = new Map<GuestSeatIndex, string | null>();
+  const pendingOffers = new Map<GuestSeatIndex, Promise<string>>();
+  let submittedOffer: string | null = null;
+  let notice: LanRoomStatus['notice'] = null;
+  let noticeTimer: unknown = null;
+  let readyTimer: unknown = null;
+  let match: RoomMatch | null = null;
+  let matchCounter = 0;
+  let guestFinished = false;
+  let paused = false;
+  let guestMenu = false;
+  const expired = new Set<RoomSeatIndex>();
+  const peerOptions = { ...deps.peerOptions, build: deps.build };
+  const now = deps.now ?? (() => performance.now());
 
-  // ---------------------------------------------------------------------------
-  // 對外模型
-  // ---------------------------------------------------------------------------
-
-  const lobbyModel = (): LanLobbyModel => ({
-    step,
-    role,
-    localCode: (step === 'host_offer' || step === 'guest_answer') && peer ? peer.localCode : null,
-    expects: step === 'host_offer' ? 'answer' : step === 'guest_scan' ? 'offer' : null,
-    error,
-  });
-
-  const emitLobby = (): void => {
-    if (!disposed) host.onLobby(lobbyModel());
+  const legacySlot = (): PlayerSlot => role === 'guest' ? 1 : 0;
+  const fighterSeats = (): RoomSeatIndex[] =>
+    ROOM_SEAT_INDICES.filter((seat) => roster[seat].connected && roster[seat].role === 'fighter');
+  const teamList = (seats: readonly RoomSeatIndex[]): TeamId[] | null =>
+    format !== 'ffa' && seats.every((seat) => roster[seat].team !== null)
+      ? seats.map((seat) => roster[seat].team!) : null;
+  const lockedFighters = () => {
+    const seats = fighterSeats();
+    if (validateBattleLineup(format, seats.length, teamList(seats))) return null;
+    const ids = seats.map((seat) => roster[seat].locked ? roster[seat].fighterId : null);
+    return ids.every((id) => id !== null) ? lineup(ids) : null;
   };
 
-  const pausedBy = (): LanPausedBy => {
-    if (localPaused && remotePaused) return 'both';
-    if (localPaused) return localSlot;
-    if (remotePaused) return localSlot === 0 ? 1 : 0;
-    return null;
+  const rtt = (seat: RoomSeatIndex): number | null => {
+    const ms = roomHost && seat !== 0 ? roomHost.seatRttMs(seat)
+      : guest && seat === selfSeat ? guest.rttMs : null;
+    return ms === null ? null : Math.round(ms);
   };
 
-  const waitReason = (): LanWaitReason => {
-    const current = match;
-    if (!current) return 'none';
-    if (!current.started) return current.localReady ? 'loading' : 'none';
-    return current.stalledSteps >= LAN_WAIT_HINT_STEPS ? 'input' : 'none';
-  };
-
-  const buildStatus = (): LanStatus | null => {
-    if (!connected || !role) return null;
-    const rtt = peer?.rttMs ?? null;
+  const roomStatus = (): LanRoomStatus | null => {
+    if (selfSeat === null) return null;
+    const local = selfSeat;
+    const seats: LanSeatView[] = ROOM_SEAT_INDICES.map((seat) => {
+      const member = roster[seat];
+      const slot = match?.start.slotSeats.indexOf(seat) ?? -1;
+      return {
+        seat,
+        self: seat === local,
+        state: member.connected ? 'open' : member.occupied ? 'closed'
+          : (seat !== 0 ? roomHost?.seatState(seat) : undefined) ?? 'empty',
+        role: member.occupied ? member.role : null,
+        team: member.team,
+        fighterId: member.fighterId,
+        locked: member.locked,
+        rttMs: rtt(seat),
+        fighterSlot: slot < 0 ? null : slot as LanSeatView['fighterSlot'],
+      };
+    });
+    const fighters = fighterSeats();
+    const memberCount = roster.filter((seat) => seat.connected).length;
+    const lineupIssue = validateBattleLineup(format, fighters.length, teamList(fighters));
     return {
-      role,
-      localSlot,
-      connection: 'open',
-      rttMs: rtt === null ? null : Math.round(rtt),
-      inputDelayFrames: match?.lockstep.inputDelayFrames ?? DEFAULT_INPUT_DELAY_FRAMES,
-      remoteSelect: { cursor: remoteCursor, locked: remoteLocked },
-      stageCursor,
-      wait: waitReason(),
-      pausedBy: pausedBy(),
-      votes: [votes[0], votes[1]],
+      selfSeat: local, isHost: role === 'host', phase, format, seats, memberCount,
+      fighterCount: fighters.length, spectatorCount: memberCount - fighters.length,
+      lineupIssue, canStart: role === 'host' && lineupIssue === null,
+      syncMode: match?.start.syncMode ?? roomSyncModeFor(memberCount, fighters),
+      localRole: roster[local].role, localFighterSlot: match?.info.localSlot ?? null,
+      pairingSeat, notice: notice ? { ...notice } : null,
     };
   };
 
-  const keyOf = (value: LanStatus | null): string =>
-    value === null
-      ? ''
-      : [
-          value.role,
-          value.rttMs,
-          value.inputDelayFrames,
-          value.remoteSelect.cursor,
-          value.remoteSelect.locked,
-          value.stageCursor,
-          value.wait,
-          value.pausedBy,
-          value.votes[0],
-          value.votes[1],
-        ].join('|');
+  const connected = (): boolean => !!roomHost || (!!guest && guest.state === 'open' && selfSeat !== null);
 
-  /** 內容有變才通知 UI。 */
-  const pushStatus = (): void => {
-    if (disposed) return;
-    const next = buildStatus();
-    const key = keyOf(next);
-    waitShown = next?.wait ?? 'none';
-    if (key === statusKey) return;
-    statusKey = key;
-    status = next;
-    host.onStatus(next);
+  const connection = (): LanConnectionState => {
+    switch (step) {
+      case 'host_gathering':
+      case 'guest_gathering': return 'gathering';
+      case 'host_offer': return 'awaiting_answer';
+      case 'host_connecting':
+      case 'guest_answer': return 'connecting';
+      case 'failed': return 'closed';
+      case 'room': return 'open';
+      default: return 'idle';
+    }
   };
 
-  // ---------------------------------------------------------------------------
-  // peer 與對局的釋放
-  // ---------------------------------------------------------------------------
+  const lobbyModel = (): LanLobbyModel => ({
+    step, role, error,
+    localCode: step === 'host_offer' && pairingSeat !== null ? offerBySeat.get(pairingSeat) ?? null
+      : step === 'guest_answer' ? guest?.localCode ?? null : null,
+    expects: step === 'host_offer' ? 'answer' : step === 'guest_scan' ? 'offer' : null,
+  });
 
-  const clearReadyTimer = (current: MatchRuntime): void => {
-    if (current.readyTimer === null) return;
-    deps.timers.clearTimeout(current.readyTimer);
-    current.readyTimer = null;
+  const emit = (): void => {
+    const room = roomStatus();
+    const remote = role === 'host' ? room?.seats.find((seat) => !seat.self && seat.state === 'open')?.seat : 0;
+    const remoteSeat = remote === undefined ? EMPTY_SEAT : roster[remote];
+    const next: LanStatus | null = room && role ? {
+      role, localSlot: legacySlot(), connection: connection(),
+      rttMs: role === 'guest' ? rtt(room.selfSeat) : remote === undefined ? null : rtt(remote),
+      inputDelayFrames: match?.start.inputDelayFrames ?? DEFAULT_INPUT_DELAY_FRAMES,
+      remoteSelect: { cursor: remoteSeat.fighterId, locked: remoteSeat.locked },
+      stageCursor,
+      wait: match?.ready.has(room.selfSeat) && !match.started ? 'loading'
+        : (match?.waitingSteps ?? 0) >= LAN_WAIT_HINT_STEPS ? 'input' : 'none',
+      pausedBy: paused ? 0 : null,
+      votes: [null, null], room,
+    } : null;
+    const key = JSON.stringify(next);
+    if (key !== statusKey) {
+      status = next;
+      statusKey = key;
+      host.onStatus(status);
+    }
+    const lobby = lobbyModel();
+    const nextLobbyKey = JSON.stringify(lobby);
+    if (nextLobbyKey !== lobbyKey) {
+      lobbyKey = nextLobbyKey;
+      host.onLobby(lobby);
+    }
   };
 
-  /** 結束目前對局的同步（driver 之後一律回 'halt'）；不影響連線。 */
-  const endMatch = (): void => {
-    if (!match) return;
-    clearReadyTimer(match);
+  function publish(): void {
+    roomHost?.broadcast({ type: 'room_roster', rev: ++revision, phase, format, seats: roster });
+    emit();
+  }
+
+  function note(seat: RoomSeatIndex, event: NonNullable<LanRoomStatus['notice']>['event']): void {
+    if (noticeTimer !== null) deps.timers.clearTimeout(noticeTimer);
+    notice = { seat, event };
+    noticeTimer = deps.timers.setTimeout(() => {
+      noticeTimer = null;
+      notice = null;
+      emit();
+    }, 4_000);
+  }
+
+  function publishNotice(seat: RoomSeatIndex, event: NonNullable<LanRoomStatus['notice']>['event']): void {
+    note(seat, event);
+    roomHost?.broadcast({ type: 'room_seat_event', seat, event });
+  }
+
+  function setSeat(seat: RoomSeatIndex, member: RoomRosterSeat): void {
+    const next = [...roster] as [...RoomRosterSeats];
+    next[seat] = member;
+    roster = next;
+  }
+
+  function clearReadyTimer(): void {
+    if (readyTimer === null) return;
+    deps.timers.clearTimeout(readyTimer);
+    readyTimer = null;
+  }
+
+  function clearMatch(): void {
+    clearReadyTimer();
+    match?.dispose();
     match = null;
-    matchDriver = null;
-  };
+    guestFinished = false;
+    paused = false;
+    guestMenu = false;
+    expired.clear();
+  }
 
-  /** 先移除本控制器的監聽再 dispose：自己發起的釋放不會回頭觸發 close 流程。對手會收到 leave。 */
-  const releasePeer = (): void => {
-    generation += 1;
-    for (const off of listeners) off();
-    listeners = [];
-    const current = peer;
-    peer = null;
-    hostPeer = null;
-    connected = false;
-    current?.dispose();
-  };
-
-  const resetRoom = (): void => {
-    localCursor = null;
-    localLocked = false;
-    remoteCursor = null;
-    remoteLocked = false;
-    stageCursor = null;
-    votes = [null, null];
-    localPaused = false;
-    remotePaused = false;
-  };
-
-  /** 回到大廳起點（choose），釋放一切；不發流程事件。 */
-  const resetToChoose = (): void => {
-    releasePeer();
-    endMatch();
-    resetRoom();
+  function reset(): void {
+    generation++;
+    const oldHost = roomHost;
+    const oldGuest = guest;
+    roomHost = null;
+    guest = null;
+    clearMatch();
+    if (noticeTimer !== null) deps.timers.clearTimeout(noticeTimer);
+    noticeTimer = null;
+    notice = null;
     role = null;
+    selfSeat = null;
     step = 'choose';
     error = null;
     lastError = null;
-    offerCode = null;
-    peerClosed = false;
-    matchCounter = 0;
-    lastSyncedTick = null;
-    localSlot = 0;
-    pushStatus();
-    emitLobby();
-  };
+    lastSyncedBeforeExit = null;
+    pairingSeat = null;
+    offerBySeat = new Map();
+    pendingOffers.clear();
+    submittedOffer = null;
+    roster = emptyRoster();
+    revision = -1;
+    phase = 'lobby';
+    format = 'ffa';
+    stageCursor = null;
+    oldHost?.dispose();
+    oldGuest?.dispose();
+  }
 
-  /**
-   * 不可恢復的失敗：釋放 peer 與對局，大廳進入 failed。連線後（phase 'match'）另發 lan_exit 讓 app 停戰、
-   * 清空輸入並釋放 BattleSession／展示台。
-   */
-  const failWith = (code: NetErrorCode, phase: LanErrorInfo['phase'], message?: string): void => {
-    if (disposed) return;
-    const hadPeer = peer !== null;
-    releasePeer();
-    endMatch();
-    resetRoom();
-    lastError = code;
-    error = {
-      code,
-      category: NET_ERROR_CATEGORY[code],
-      message: message ?? lanErrorMessage(code),
-      recoverable: false,
-      phase,
-    };
+  function fail(code: NetErrorCode, errorPhase: LanErrorInfo['phase'] = selfSeat === null ? 'lobby' : 'match', message?: string): void {
+    const lastRole = role;
+    const lastSyncedTick = match?.lastSyncedTick ?? null;
+    reset();
+    lastSyncedBeforeExit = lastSyncedTick;
+    role = lastRole;
     step = 'failed';
-    peerClosed = hadPeer;
-    pushStatus();
-    emitLobby();
-    if (phase === 'match') host.dispatch({ type: 'lan_exit' });
-  };
-
-  /** 連線碼貼錯／掃錯：步驟與房間都保留，可直接重貼。 */
-  const reportCodeError = (code: NetErrorCode): void => {
     lastError = code;
-    error = {
-      code,
-      category: NET_ERROR_CATEGORY[code],
-      message: lanErrorMessage(code),
-      recoverable: NET_ERROR_CATEGORY[code] === 'code',
-      phase: 'lobby',
-    };
-    emitLobby();
-  };
+    error = { code, category: NET_ERROR_CATEGORY[code], message: message ?? lanErrorMessage(code), recoverable: false, phase: errorPhase };
+    emit();
+    host.dispatch({ type: 'lan_exit' });
+  }
 
-  // ---------------------------------------------------------------------------
-  // 傳送
-  // ---------------------------------------------------------------------------
-
-  /** 送出失敗（通道已關）回傳 false；peer 會自行觸發 close。 */
-  const send = (message: AppMessage): boolean => {
-    const target = peer;
-    if (!target || !connected) return false;
-    try {
-      return target.send(message);
-    } catch (cause) {
-      console.warn('[lan] 訊息未送出', message.type, cause);
-      return false;
-    }
-  };
-
-  // ---------------------------------------------------------------------------
-  // 對局：match_start、match_ready 握手與 Lockstep driver
-  // ---------------------------------------------------------------------------
-
-  const updateSyncedTick = (current: MatchRuntime): void => {
-    if (current.lockstep.desync !== null) return;
-    if (current.lastLocalHashFrame === null || current.lastRemoteHashFrame === null) return;
-    lastSyncedTick = Math.min(current.lastLocalHashFrame, current.lastRemoteHashFrame);
-  };
-
-  const noteStall = (current: MatchRuntime, stalledSteps: number): void => {
-    current.stalledSteps = stalledSteps;
-    if (waitReason() !== waitShown) pushStatus();
-  };
-
-  const createDriver = (current: MatchRuntime): LanStepDriver => ({
-    localSlot,
-    step(pollLocal, viewYaw) {
-      if (match !== current) return 'halt';
-      if (!current.started) return 'wait';
-      const lockstep = current.lockstep;
-      // 只在 Lockstep 收得下時才讀本機輸入：視窗已滿還去 poll 會把鎖存的輕點吃掉。
-      if (lockstep.canSubmitLocal()) {
-        const frame = lockstep.submitLocal(pollLocal(lockstep.nextFrame + lockstep.inputDelayFrames), viewYaw);
-        if (frame) send(frame);
-        // 送出失敗會同步關閉連線並結束對局。
-        if (match !== current) return 'halt';
-      }
-      const result = lockstep.advance();
-      if (result.status === 'ready') {
-        current.pendingHashFrame = result.hashDue ? result.frame : null;
-        if (current.stalledSteps !== 0) noteStall(current, 0);
-        return result.input;
-      }
-      if (result.status === 'waitingRemote') {
-        noteStall(current, result.stalledSteps);
-        return 'wait';
-      }
-      failWith('desync', 'match');
-      return 'halt';
-    },
-    afterStep(state) {
-      if (match !== current) return;
-      const frame = current.pendingHashFrame;
-      if (frame === null) return;
-      current.pendingHashFrame = null;
-      // 先把本機雜湊送出再處理不一致：對手才能靠這筆雜湊同樣判定為「不同步」而不是「對手離開」。
-      const message = current.lockstep.commitLocalHash(frame, hashMatchState(state));
-      current.lastLocalHashFrame = frame;
-      send(message);
-      if (match !== current) return;
-      if (current.lockstep.desync !== null) {
-        failWith('desync', 'match');
-        return;
-      }
-      updateSyncedTick(current);
-    },
-  });
-
-  const maybeStart = (current: MatchRuntime): void => {
-    if (current.started || !current.localReady || !current.remoteReady) {
-      pushStatus();
-      return;
-    }
-    current.started = true;
-    clearReadyTimer(current);
-    pushStatus();
-    // 首次開局：loading → battle。再戰時畫面已是 battle，這個事件不改變流程，driver 由 'wait' 轉為可推進。
-    host.dispatch({ type: 'battle_loaded' });
-  };
-
-  /** 雙端共用：依 match_start 建立 Lockstep 與 driver（尚未通知流程）。失敗時已進入 failed 並回傳 false。 */
-  const prepareMatch = (message: MatchStartMessage): boolean => {
-    endMatch();
-    let lockstep: LockstepSession;
-    try {
-      lockstep = createLockstepSession({
-        localSlot,
-        matchId: message.matchId,
-        inputDelayFrames: message.inputDelayFrames,
-        hashIntervalFrames: message.hashIntervalFrames,
-      });
-    } catch (cause) {
-      failWith(errorCodeOf(cause), 'match');
-      return false;
-    }
-    votes = [null, null];
-    localPaused = false;
-    remotePaused = false;
-    lastSyncedTick = null;
-    stageCursor = message.stageId;
-    const current: MatchRuntime = {
-      matchId: message.matchId,
-      lockstep,
-      localReady: false,
-      remoteReady: false,
-      started: false,
-      stalledSteps: 0,
-      pendingHashFrame: null,
-      lastLocalHashFrame: null,
-      lastRemoteHashFrame: null,
-      readyTimer: null,
-    };
-    current.readyTimer = deps.timers.setTimeout(() => {
-      current.readyTimer = null;
-      if (match === current && !current.started) failWith('peer_timeout', 'match', READY_TIMEOUT_MESSAGE);
-    }, LAN_READY_TIMEOUT_MS);
-    match = current;
-    matchDriver = createDriver(current);
-    return true;
-  };
-
-  /** 通知流程載入（或同組合再戰）；app 載入／重置完成後呼叫 notifyLocalReady()。 */
-  const launchMatch = (message: MatchStartMessage): void => {
-    pushStatus();
+  function roomScreen(screen: 'lan_lobby' | 'character_select' | 'stage_select'): void {
+    const local = selfSeat === null ? null : roster[selfSeat].fighterId;
+    const remote = ROOM_SEAT_INDICES.find((seat) => seat !== selfSeat && roster[seat].connected && roster[seat].role === 'fighter');
+    const other = remote === undefined ? null : roster[remote].fighterId;
+    const fighters = screen === 'stage_select' ? lockedFighters() ?? undefined : undefined;
+    if (screen === 'stage_select' && !fighters) return;
     host.dispatch({
-      type: 'lan_match_start',
-      fighters: message.fighters,
-      stageId: message.stageId,
-      seed: message.seed,
+      type: 'lan_room_screen', screen, localSlot: legacySlot(),
+      selection: role === 'host' ? [local, other] : [other, local],
+      fighters, stageId: stageCursor,
     });
-  };
+  }
 
-  const hostStartMatch = (fighters: readonly [FighterId, FighterId], stageId: StageId): void => {
-    matchCounter += 1;
-    const message: MatchStartMessage = {
-      type: 'match_start',
-      matchId: matchCounter,
-      fighters: [fighters[0], fighters[1]],
-      stageId,
-      seed: deps.random() >>> 0,
-      inputDelayFrames: DEFAULT_INPUT_DELAY_FRAMES,
-      hashIntervalFrames: DEFAULT_HASH_INTERVAL_FRAMES,
-    };
-    // 先建立本機對局再送出：對手的 match_ready 無論多快回來都對得上這場 matchId。
-    if (!prepareMatch(message)) return;
-    send(message);
-    if (match?.matchId === message.matchId) launchMatch(message);
-  };
-
-  // ---------------------------------------------------------------------------
-  // 房間換頁（房主權威）
-  // ---------------------------------------------------------------------------
-
-  const fightersBySlot = (): readonly [FighterId, FighterId] | null => {
-    if (!localCursor || !remoteCursor) return null;
-    return localSlot === 0 ? [localCursor, remoteCursor] : [remoteCursor, localCursor];
-  };
-
-  /** 雙端共用：實際切到選角／選場地。進選角時雙方鎖定一律清除（重新鎖定才會再進選場地）。 */
-  const enterScreen = (
-    screen: 'character_select' | 'stage_select',
-    fighters?: readonly [FighterId, FighterId],
-  ): void => {
-    endMatch();
-    votes = [null, null];
-    localPaused = false;
-    remotePaused = false;
-    if (screen === 'character_select') {
-      localLocked = false;
-      remoteLocked = false;
-      stageCursor = null;
-    }
-    pushStatus();
-    host.dispatch(fighters ? { type: 'lan_goto', screen, fighters } : { type: 'lan_goto', screen });
-  };
-
-  /**
-   * 房主先完成本機換頁再通知對手：加入方若在同一刻解除鎖定而回送 unlock，房主此時已在選場地，
-   * 能正確退回選角（不論訊息多快送達）。
-   */
-  const hostGoto = (
-    screen: 'character_select' | 'stage_select',
-    fighters?: readonly [FighterId, FighterId],
-  ): void => {
-    enterScreen(screen, fighters);
-    if (connected && host.getFlow().screen === screen) send({ type: 'return_to', screen });
-  };
-
-  const hostAdvanceIfBothLocked = (): void => {
-    if (role !== 'host' || host.getFlow().screen !== 'character_select') return;
-    const fighters = fightersBySlot();
-    if (localLocked && remoteLocked && fighters) hostGoto('stage_select', fighters);
-  };
-
-  /** 加入方請求退回選角（選場地按返回，或選角時搶在房主換頁前解除鎖定）。 */
-  const guestRequestUnlock = (): void => {
-    const flow = host.getFlow();
-    const fighterId = localCursor ?? flow.fighters[localSlot] ?? remoteCursor ?? FIGHTER_IDS[0];
-    send({ type: 'select_lock', fighterId, locked: false });
-  };
-
-  const handleReturnTo = (screen: ReturnScreen): void => {
-    const flow = host.getFlow();
-    if (screen === 'lobby') {
-      failWith('peer_left', 'match');
+  function editSelectionPhase(): void {
+    if (phase !== 'character_select' && phase !== 'stage_select') {
+      publish();
       return;
     }
-    if (screen === 'character_select') {
-      // 房主回到選角＝房主的鎖定已清除。本機若已在選角（搶先解除後又重新鎖定）則保留自己的鎖定。
-      remoteLocked = false;
-      if (flow.screen === 'character_select') {
-        pushStatus();
-        return;
-      }
-      // 本機因換頁而清除鎖定時明確告知房主：房主可能在退回選角之後才收到本機較早送出的鎖定，
-      // 不補這一筆的話房主會以為加入方仍鎖定。
-      if (localLocked) guestRequestUnlock();
-      enterScreen('character_select');
-      return;
-    }
-    if (flow.screen === 'character_select') {
-      const fighters = fightersBySlot();
-      // 只有本機仍鎖定才跟進；剛好在此刻解除的話，再送一次解除讓房主退回選角，兩端最終一致。
-      if (localLocked && remoteLocked && fighters) enterScreen('stage_select', fighters);
-      else guestRequestUnlock();
-      return;
-    }
-    if (flow.screen !== 'stage_select') enterScreen('stage_select');
-  };
+    const target = lockedFighters() ? 'stage_select' : 'character_select';
+    const changed = target !== phase;
+    phase = target;
+    publish();
+    if (changed) roomScreen(target);
+  }
 
-  // ---------------------------------------------------------------------------
-  // 暫停（雙方各一個旗標；只有暫停方能恢復）
-  // ---------------------------------------------------------------------------
-
-  const syncPause = (): void => {
-    if (disposed || !connected) return;
-    pushStatus();
-    const flow = host.getFlow();
-    if (flow.screen !== 'battle') return;
-    const want = localPaused || remotePaused;
-    if (want !== flow.paused) host.dispatch({ type: want ? 'pause' : 'resume' });
-  };
-
-  const requestPause = (reason: PauseReason): void => {
-    if (disposed || !connected || localPaused) return;
-    if (host.getFlow().screen !== 'battle' || !host.canPause()) return;
-    localPaused = true;
-    send({ type: 'pause_state', paused: true, reason });
-    syncPause();
-  };
-
-  const resumeLocal = (): void => {
-    if (disposed || !connected || !localPaused) return;
-    localPaused = false;
-    send({ type: 'pause_state', paused: false, reason: 'user' });
-    syncPause();
-  };
-
-  // ---------------------------------------------------------------------------
-  // 結算投票
-  // ---------------------------------------------------------------------------
-
-  /** 房主決議：重新選角 > 更換場地（任一方提出即執行）> 再戰（需雙方同意）。 */
-  const evaluateVotes = (): void => {
-    if (role !== 'host' || !match) return;
-    const flow = host.getFlow();
-    if (flow.screen !== 'result' && flow.screen !== 'battle') return;
-    if (votes.includes('character_select')) {
-      hostGoto('character_select');
-      return;
-    }
-    if (votes.includes('stage_select')) {
-      hostGoto('stage_select');
-      return;
-    }
-    const [a, b] = flow.fighters;
-    if (votes[0] === 'rematch' && votes[1] === 'rematch' && a && b && flow.stageId) {
-      hostStartMatch([a, b], flow.stageId);
-    }
-  };
-
-  const castVote = (choice: RematchChoice): void => {
-    const current = match;
-    if (!current || host.getFlow().screen !== 'result') return;
-    votes[localSlot] = choice;
-    send({ type: 'rematch_vote', matchId: current.matchId, choice });
-    pushStatus();
-    evaluateVotes();
-  };
-
-  // ---------------------------------------------------------------------------
-  // 對手訊息
-  // ---------------------------------------------------------------------------
-
-  const handleMessage = (message: AppMessage): void => {
-    if (disposed || !connected) return;
-    switch (message.type) {
-      case 'select_cursor':
-        remoteCursor = message.fighterId;
-        pushStatus();
-        return;
-      case 'select_lock': {
-        remoteCursor = message.fighterId;
-        remoteLocked = message.locked;
-        pushStatus();
-        if (role !== 'host') return;
-        // 選場地時加入方解除鎖定＝要求退回選角；載入或對戰中收到則忽略（match_start 的角色為最終值）。
-        if (!message.locked && host.getFlow().screen === 'stage_select') hostGoto('character_select');
-        else hostAdvanceIfBothLocked();
-        return;
-      }
-      case 'stage_cursor':
-      case 'stage_confirm':
-        if (role !== 'guest') return;
-        stageCursor = message.stageId;
-        pushStatus();
-        return;
-      case 'match_start':
-        if (role === 'guest' && prepareMatch(message)) launchMatch(message);
-        return;
-      case 'match_ready': {
-        const current = match;
-        if (!current || message.matchId !== current.matchId) return;
-        current.remoteReady = true;
-        maybeStart(current);
-        return;
-      }
-      case 'input_frame':
-      case 'state_hash': {
-        const current = match;
-        if (!current) return;
-        // 舊對局（matchId 不符）的殘留訊息由 Lockstep 靜默忽略。
-        const received = current.lockstep.receive(message);
-        if (!received.ok) {
-          failWith(received.error.code, 'match');
-          return;
-        }
-        if (message.type !== 'state_hash' || message.matchId !== current.matchId) return;
-        if (current.lockstep.desync !== null) {
-          failWith('desync', 'match');
-          return;
-        }
-        current.lastRemoteHashFrame = Math.max(current.lastRemoteHashFrame ?? 0, message.frame);
-        updateSyncedTick(current);
-        return;
-      }
-      case 'pause_state':
-        remotePaused = message.paused;
-        syncPause();
-        return;
-      case 'rematch_vote': {
-        const current = match;
-        if (!current || message.matchId !== current.matchId) return;
-        votes[localSlot === 0 ? 1 : 0] = message.choice;
-        pushStatus();
-        evaluateVotes();
-        return;
-      }
-      case 'return_to':
-        if (role === 'guest') handleReturnTo(message.screen);
-        return;
-    }
-  };
-
-  // ---------------------------------------------------------------------------
-  // 連線生命週期
-  // ---------------------------------------------------------------------------
-
-  const handleOpen = (): void => {
-    const current = peer;
-    if (disposed || connected || !current) return;
-    connected = true;
-    lastError = null;
-    localSlot = current.localSlot;
-    resetRoom();
-    matchCounter = 0;
-    step = 'connected';
+  function closePairing(): void {
+    pairingSeat = null;
+    step = 'room';
     error = null;
-    emitLobby();
-    // 先推狀態再換頁：UI 建立選角畫面時已知道本機角色與對手初始狀態。
-    pushStatus();
-    host.dispatch({ type: 'lan_connected', localSlot });
-  };
+    lastError = null;
+  }
 
-  const handleClose = (info: LanCloseInfo): void => {
-    if (disposed) return;
-    // 先看本機 Lockstep 的 desync 旗標（receive／commit 當下同步設定）：對手先比對出不一致而離開時，
-    // 本機同樣顯示「不同步」而不是「對手已離開」。
-    const desynced = match?.lockstep.desync != null || info.remoteReason === 'desync';
-    failWith(desynced ? 'desync' : info.code, connected ? 'match' : 'lobby');
-  };
+  function seatOpened(seat: GuestSeatIndex): void {
+    offerBySeat.delete(seat);
+    if (pairingSeat === seat) closePairing();
+    setSeat(seat, { ...EMPTY_SEAT, occupied: true, connected: true });
+    publish();
+    publishNotice(seat, 'joined');
+    emit();
+  }
 
-  const attach = (created: LanPeer): void => {
-    peer = created;
-    peerClosed = false;
-    listeners = [
-      created.on('open', handleOpen),
-      created.on('message', handleMessage),
-      created.on('rtt', () => pushStatus()),
-      created.on('close', handleClose),
-    ];
-    if (created.state === 'open') handleOpen();
-  };
+  function seatClosed(seat: GuestSeatIndex, info: LanCloseInfo): void {
+    offerBySeat.delete(seat);
+    if (pairingSeat === seat) {
+      closePairing();
+      if (info.code !== 'disposed') {
+        lastError = info.code;
+        error = { code: info.code, category: NET_ERROR_CATEGORY[info.code], message: lanErrorMessage(info.code), phase: 'lobby', recoverable: false };
+        if (!roster[seat].connected && roomHost?.openSeats().length === 0) step = 'failed';
+      }
+    }
+    if (!roster[seat].connected) {
+      emit();
+      return;
+    }
 
-  const peerOptions = (): LanPeerOptions => ({ ...deps.peerOptions, build: deps.build });
+    const keep = match?.start.slotSeats.includes(seat) && phase !== 'lobby';
+    setSeat(seat, keep ? { ...roster[seat], connected: false } : EMPTY_SEAT);
+    match?.drop(seat);
+    const event = expired.has(seat) || info.code === 'peer_timeout' ? 'timeout'
+      : info.code === 'room_kicked' ? 'kicked' : 'left';
+    publishNotice(seat, event);
+    if (keep && paused && phase === 'battle') setPause(false, 'user');
+    if (phase === 'loading') maybeGo();
+    maybeResult();
+    editSelectionPhase();
+  }
 
-  const startHost = (): void => {
-    releasePeer();
-    endMatch();
-    role = 'host';
+  function openSeat(seat: GuestSeatIndex, regenerate = false): void {
+    const owner = roomHost;
+    if (!owner || phase !== 'lobby' || owner.seatState(seat) === 'open') return;
+    pairingSeat = seat;
+    error = null;
+    const current = offerBySeat.get(seat);
+    if (!regenerate && offerBySeat.has(seat)) {
+      step = owner.seatState(seat) === 'connecting' ? 'host_connecting' : current ? 'host_offer' : 'host_gathering';
+      emit();
+      return;
+    }
+    // Release first so the old entry's close callback cannot clear the new offer.
+    if (regenerate) {
+      pairingSeat = null;
+      owner.releaseSeat(seat, 'regenerate');
+      pairingSeat = seat;
+    }
+    const book = offerBySeat;
+    book.set(seat, null);
     step = 'host_gathering';
+    emit();
+    const operation = owner.openSeat(seat);
+    pendingOffers.set(seat, operation);
+    operation.then((code) => {
+      if (offerBySeat !== book || pendingOffers.get(seat) !== operation) return;
+      pendingOffers.delete(seat);
+      book.set(seat, code);
+      if (pairingSeat === seat) step = 'host_offer';
+      emit();
+    }, (cause: unknown) => {
+      if (offerBySeat !== book || pendingOffers.get(seat) !== operation) return;
+      pendingOffers.delete(seat);
+      book.delete(seat);
+      if (pairingSeat === seat) pairingFailure(errorCodeOf(cause));
+    });
+  }
+
+  function pairingFailure(code: NetErrorCode): void {
+    lastError = code;
+    error = { code, category: NET_ERROR_CATEGORY[code], message: lanErrorMessage(code), recoverable: false, phase: 'lobby' };
+    step = roomHost?.openSeats().length ? 'room' : 'failed';
+    pairingSeat = null;
+    emit();
+  }
+
+  function startHost(): void {
+    reset();
+    role = 'host';
+    try {
+      const owner = (deps.createHost ?? createLanRoomHost)(peerOptions);
+      roomHost = owner;
+      selfSeat = 0;
+      setSeat(0, { ...EMPTY_SEAT, occupied: true, connected: true });
+      owner.on('seat_open', (seat) => { if (roomHost === owner) seatOpened(seat); });
+      owner.on('seat_closed', (seat, info) => { if (roomHost === owner) seatClosed(seat, info); });
+      owner.on('message', (seat, msg) => { if (roomHost === owner) receiveGuest(seat, msg); });
+      owner.on('rtt', () => { if (roomHost === owner) emit(); });
+      openSeat(1);
+    } catch (cause) {
+      fail(errorCodeOf(cause), 'lobby');
+    }
+  }
+
+  function join(code: string): void {
+    const attempt = ++generation;
+    const previous = guest;
+    guest = null;
+    previous?.dispose();
+    submittedOffer = code;
     error = null;
     lastError = null;
-    offerCode = null;
-    peerClosed = false;
-    emitLobby();
-    const token = generation;
-    let pending: Promise<LanHostPeer>;
-    try {
-      pending = deps.createHost(peerOptions());
-    } catch (cause) {
-      pending = Promise.reject(cause);
-    }
-    pending.then(
-      (created) => {
-        if (disposed || token !== generation) {
-          created.dispose();
-          return;
-        }
-        attach(created);
-        hostPeer = created;
-        if (connected) return;
-        step = 'host_offer';
-        emitLobby();
-      },
-      (cause: unknown) => {
-        if (disposed || token !== generation) return;
-        failWith(errorCodeOf(cause), 'lobby');
-      },
-    );
-  };
-
-  const startGuestJoin = (code: string): void => {
-    releasePeer();
-    endMatch();
-    role = 'guest';
-    offerCode = code;
     step = 'guest_gathering';
-    error = null;
-    emitLobby();
-    const token = generation;
-    let pending: Promise<LanGuestPeer>;
-    try {
-      pending = deps.joinHost(code, peerOptions());
-    } catch (cause) {
-      pending = Promise.reject(cause);
-    }
-    pending.then(
-      (created) => {
-        if (disposed || token !== generation) {
-          created.dispose();
-          return;
-        }
-        attach(created);
-        if (connected) return;
-        // 之後由 open／close 事件接手（等房主套用 Answer）。
-        step = 'guest_answer';
-        emitLobby();
-      },
-      (cause: unknown) => {
-        if (disposed || token !== generation) return;
-        const code = errorCodeOf(cause);
-        if (NET_ERROR_CATEGORY[code] === 'code') {
-          step = 'guest_scan';
-          offerCode = null;
-          reportCodeError(code);
-        } else failWith(code, 'lobby');
-      },
-    );
-  };
-
-  const submitCode = (text: string): void => {
-    if (role === 'host' && step === 'host_offer' && hostPeer) {
-      const resolved = resolveSubmittedCode(text, 'answer');
-      if (!resolved.ok) {
-        reportCodeError(resolved.error);
+    emit();
+    const close = (info: LanCloseInfo): void => {
+      if (generation !== attempt) return;
+      const kicked = notice?.seat === selfSeat && notice?.event === 'kicked';
+      const code = kicked ? 'room_kicked'
+        : selfSeat !== null && NET_ERROR_CATEGORY[info.code] === 'network' && info.code !== 'room_kicked'
+          ? 'room_host_left' : info.code;
+      fail(code);
+    };
+    (deps.joinRoom ?? joinLanRoom)(code, peerOptions).then((created) => {
+      if (generation !== attempt || disposed) {
+        created.dispose();
         return;
       }
-      const target = hostPeer;
-      const token = generation;
-      error = null;
-      step = 'host_connecting';
-      emitLobby();
-      target.acceptAnswer(resolved.code).catch((cause: unknown) => {
-        if (disposed || token !== generation || peer !== target) return;
-        // 連線已關閉的失敗由 close 事件處理；這裡只剩「連線還在但這組碼不被接受」。
-        if (target.state === 'closed') return;
-        step = 'host_offer';
-        reportCodeError(errorCodeOf(cause));
+      guest = created;
+      created.on('message', receiveHost);
+      created.on('close', close);
+      created.on('rtt', emit);
+      step = 'guest_answer';
+      emit();
+      // A transport may already have closed before the listener was installed.
+      void created.waitForOpen().catch((cause: unknown) => {
+        if (generation === attempt) fail(errorCodeOf(cause), 'lobby');
       });
+    }, (cause: unknown) => {
+      if (generation === attempt) fail(errorCodeOf(cause), 'lobby');
+    });
+  }
+
+  function submit(text: string): void {
+    const expected = lobbyModel().expects;
+    if (!expected) return;
+    const code = resolveSubmittedCode(text, expected);
+    if (!code.ok) {
+      lastError = code.error;
+      error = { code: code.error, category: NET_ERROR_CATEGORY[code.error], message: lanErrorMessage(code.error), recoverable: true, phase: 'lobby' };
+      emit();
       return;
     }
-    if (role === 'guest' && step === 'guest_scan') {
-      const resolved = resolveSubmittedCode(text, 'offer');
-      if (!resolved.ok) {
-        reportCodeError(resolved.error);
+    if (expected === 'offer') {
+      join(code.code);
+      return;
+    }
+    const owner = roomHost;
+    const seat = pairingSeat;
+    if (!owner || seat === null) return;
+    const offer = offerBySeat.get(seat);
+    lastError = null;
+    step = 'host_connecting';
+    error = null;
+    emit();
+    void owner.acceptSeatAnswer(seat, code.code).catch((cause: unknown) => {
+      if (roomHost === owner && pairingSeat === seat && offerBySeat.get(seat) === offer) {
+        pairingFailure(errorCodeOf(cause));
+      }
+    });
+  }
+
+  function sendMatch(message: RoomGuestMessage | RoomHostMessage): void {
+    if (message.type === 'room_input') guest?.send(message);
+    else if (message.type === 'room_snapshot') roomHost?.broadcast(message);
+    else if (message.type === 'input_frame' || message.type === 'state_hash') {
+      const seat = match?.start.slotSeats[1];
+      if (roomHost && seat) roomHost.send(seat, message);
+      else guest?.send(message);
+    }
+  }
+
+  function prepare(start: RoomMatchStartMessage): void {
+    if (selfSeat === null) return;
+    clearMatch();
+    match = createRoomMatch(start, {
+      selfSeat, now, send: sendMatch, onWaitChanged: emit, fail: (code) => fail(code, 'match'),
+    });
+    stageCursor = start.stageId;
+    phase = 'loading';
+  }
+
+  function load(start: RoomMatchStartMessage): void {
+    if (!match || match.start !== start) return;
+    emit();
+    host.dispatch({ type: 'lan_match_start', fighters: start.fighters, stageId: start.stageId, seed: start.seed, room: match.info });
+  }
+
+  function startMatch(stageId: StageId): void {
+    if (!roomHost) return;
+    const fighters = lockedFighters();
+    if (!fighters) return;
+    const seats = fighterSeats();
+    const teams = teamList(seats);
+    const start: RoomMatchStartMessage = {
+      type: 'room_match_start', matchId: ++matchCounter, fighters, stageId, format,
+      syncMode: roomSyncModeFor(roster.filter((seat) => seat.connected).length, seats),
+      slotSeats: lineup(seats), teams: teams ? lineup(teams) : null,
+      seed: deps.random() >>> 0, rules: defaultMatchRulesFor(format, fighters.length),
+      snapshotHz: 30, inputDelayFrames: DEFAULT_INPUT_DELAY_FRAMES, hashIntervalFrames: DEFAULT_HASH_INTERVAL_FRAMES,
+    };
+    prepare(start);
+    const current = match;
+    readyTimer = deps.timers.setTimeout(() => {
+      readyTimer = null;
+      if (match !== current || !current || !roomHost) return;
+      if (!current.ready.has(0)) {
+        fail('peer_timeout', 'match', READY_TIMEOUT_MESSAGE);
         return;
       }
-      startGuestJoin(resolved.code);
-    }
-  };
+      for (const seat of current.start.slotSeats) {
+        if (seat !== 0 && roster[seat].connected && !current.ready.has(seat)) expired.add(seat);
+      }
+      for (const seat of expired) if (seat !== 0) roomHost.releaseSeat(seat, 'kick');
+      maybeGo();
+    }, LAN_READY_TIMEOUT_MS);
+    publish();
+    roomHost.broadcast(start);
+    load(start);
+  }
 
-  const regenerate = (): void => {
-    if (role === 'host' && (step === 'host_offer' || step === 'host_connecting' || step === 'failed')) {
-      startHost();
-      return;
-    }
-    if (role !== 'guest') return;
-    if (step === 'guest_answer' && offerCode) {
-      startGuestJoin(offerCode);
-      return;
-    }
-    if (step === 'failed') {
-      // 舊 Offer 多半已失效：回到等待房主新連線碼。
-      releasePeer();
-      step = 'guest_scan';
-      error = null;
-      offerCode = null;
-      peerClosed = false;
-      emitLobby();
-    }
-  };
+  function maybeGo(): void {
+    const current = match;
+    if (!roomHost || !current || current.started || !current.ready.has(0)) return;
+    if (current.start.slotSeats.some((seat) => roster[seat].connected && !current.ready.has(seat))) return;
+    clearReadyTimer();
+    current.go();
+    phase = 'battle';
+    roomHost.broadcast({ type: 'room_go', matchId: current.start.matchId });
+    publish();
+    host.dispatch({ type: 'battle_loaded' });
+  }
 
-  /** 連線後主動離開：對手收到 leave；本機回大廳起點。 */
-  const leaveRoom = (): void => {
-    const inRoom = isLanRoom(host.getFlow());
-    resetToChoose();
-    if (inRoom) host.dispatch({ type: 'lan_exit' });
-  };
+  function maybeResult(): void {
+    if (!roomHost || !match?.localFinished || phase !== 'battle') return;
+    // Wait for the guest's result acknowledgement on the ordered channel before
+    // changing the transport phase, so in-flight lockstep frames remain valid.
+    if (match.lockstepDriver && !guestFinished && roster[match.start.slotSeats[1]].connected) return;
+    phase = 'result';
+    publish();
+  }
 
-  // ---------------------------------------------------------------------------
-  // UI 意圖
-  // ---------------------------------------------------------------------------
+  function notifyLocalReady(): void {
+    const current = match;
+    if (!current || selfSeat === null || current.ready.has(selfSeat)) return;
+    current.ready.add(selfSeat);
+    if (roomHost) maybeGo();
+    else {
+      if (current.info.localSlot !== null) guest?.send({ type: 'room_ready', matchId: current.start.matchId });
+      if (match === current && current.started) host.dispatch({ type: 'battle_loaded' });
+    }
+    emit();
+  }
 
-  const handleLobbyIntent = (intent: UiIntent): boolean => {
-    switch (intent.type) {
-      case 'lan_create':
-        startHost();
-        return true;
-      case 'lan_join':
-        releasePeer();
-        endMatch();
-        role = 'guest';
-        step = 'guest_scan';
+  function receiveHost(message: RoomHostMessage): void {
+    switch (message.type) {
+      case 'room_roster': {
+        if (message.rev <= revision || guest?.seat == null) return;
+        revision = message.rev;
+        const previous = phase;
+        selfSeat = guest.seat;
+        phase = message.phase;
+        format = message.format;
+        roster = message.seats;
+        step = 'room';
         error = null;
-        lastError = null;
-        offerCode = null;
-        peerClosed = false;
-        emitLobby();
-        return true;
-      case 'lan_submit_code':
-        submitCode(intent.text);
-        return true;
-      case 'lan_regenerate':
-        regenerate();
-        return true;
-      case 'lan_reset':
-      case 'lan_leave':
-        resetToChoose();
-        return true;
-      case 'lan_select_cursor':
-      case 'lan_select_lock':
-      case 'lan_stage_cursor':
-        return true;
-      default:
-        // back（回模式選擇）與 to_title 照常交給流程；peer 在 onFlowChanged 釋放。
-        return false;
-    }
-  };
-
-  const handleRoomIntent = (intent: UiIntent, flow: FlowState): boolean => {
-    switch (intent.type) {
-      case 'lan_select_cursor':
-        if (flow.screen !== 'character_select' || localLocked) return true;
-        localCursor = intent.fighterId;
-        send({ type: 'select_cursor', fighterId: intent.fighterId });
-        return true;
-      case 'lan_select_lock':
-        if (flow.screen !== 'character_select') return true;
-        localCursor = intent.fighterId;
-        localLocked = intent.locked;
-        send({ type: 'select_lock', fighterId: intent.fighterId, locked: intent.locked });
-        hostAdvanceIfBothLocked();
-        return true;
-      case 'lan_stage_cursor':
-        if (role !== 'host' || flow.screen !== 'stage_select') return true;
-        stageCursor = intent.stageId;
-        send({ type: 'stage_cursor', stageId: intent.stageId });
-        pushStatus();
-        return true;
-      case 'confirm_stage': {
-        if (role !== 'host' || flow.screen !== 'stage_select') return true;
-        const [a, b] = flow.fighters;
-        if (!a || !b) return true;
-        send({ type: 'stage_confirm', stageId: intent.stageId });
-        hostStartMatch([a, b], intent.stageId);
-        return true;
+        if (phase !== previous && (phase === 'lobby' || phase === 'stage_select' || phase === 'character_select')) {
+          clearMatch();
+          emit();
+          roomScreen(phase === 'lobby' ? 'lan_lobby' : phase);
+        } else emit();
+        return;
       }
-      case 'confirm_fighters':
-        // 區網選角以 lan_select_lock 雙方鎖定推進，不接受單機的一次確認。
-        return true;
-      case 'back':
-        if (flow.screen === 'character_select') leaveRoom();
-        else if (flow.screen === 'stage_select') {
-          if (role === 'host') hostGoto('character_select');
-          else guestRequestUnlock();
+      case 'room_stage':
+        stageCursor = message.stageId;
+        emit();
+        return;
+      case 'room_match_start':
+        prepare(message);
+        load(message);
+        return;
+      case 'room_go':
+        if (match?.start.matchId !== message.matchId || match.started) return;
+        match.go();
+        phase = 'battle';
+        emit();
+        if (selfSeat !== null && match.ready.has(selfSeat)) host.dispatch({ type: 'battle_loaded' });
+        return;
+      case 'room_snapshot':
+        match?.receiveSnapshot(message);
+        return;
+      case 'room_pause':
+        paused = message.paused;
+        syncPause();
+        emit();
+        return;
+      case 'room_seat_event':
+        note(message.seat, message.event);
+        emit();
+        return;
+      case 'room_return_to':
+        // The roster that follows carries the new phase and seat assignments.
+        return;
+      case 'input_frame':
+      case 'state_hash':
+        match?.receiveLockstep(message);
+        return;
+    }
+  }
+
+  const canChangeRole = (): boolean => phase === 'lobby' || phase === 'character_select' || phase === 'result';
+  const canChangeTeam = (): boolean => canChangeRole() || phase === 'stage_select';
+
+  function changeRole(seat: RoomSeatIndex, next: RoomRole): void {
+    if (!canChangeRole() || !roster[seat].connected || roster[seat].role === next) return;
+    const member = roster[seat];
+    setSeat(seat, { ...member, role: next, team: null, locked: false });
+    editSelectionPhase();
+  }
+
+  function changeTeam(seat: RoomSeatIndex, team: TeamId): void {
+    if (!canChangeTeam() || format === 'ffa' || !roster[seat].connected || roster[seat].role !== 'fighter') return;
+    setSeat(seat, { ...roster[seat], team });
+    editSelectionPhase();
+  }
+
+  function select(seat: RoomSeatIndex, fighterId: FighterId, locked: boolean): void {
+    const member = roster[seat];
+    if (!member.connected || member.role !== 'fighter') return;
+    if (phase !== 'character_select' && !(phase === 'stage_select' && member.locked && !locked)) return;
+    if (member.locked && (locked || fighterId !== member.fighterId)) return;
+    setSeat(seat, { ...member, fighterId, locked });
+    editSelectionPhase();
+  }
+
+  function receiveGuest(seat: GuestSeatIndex, message: RoomGuestMessage): void {
+    switch (message.type) {
+      case 'room_set_role':
+        changeRole(seat, message.role);
+        return;
+      case 'room_set_team':
+        changeTeam(seat, message.team);
+        return;
+      case 'room_select':
+        select(seat, message.fighterId, message.locked);
+        return;
+      case 'room_ready':
+        if (message.matchId !== match?.start.matchId || !match.start.slotSeats.includes(seat)) return;
+        if (!match.started) {
+          match.ready.add(seat);
+          maybeGo();
+        } else if (match.lockstepDriver) {
+          guestFinished = true;
+          maybeResult();
         }
-        return true;
-      case 'pause':
-        requestPause('user');
-        return true;
-      case 'resume':
-        resumeLocal();
-        return true;
-      case 'rematch':
-      case 'reselect_fighters':
-      case 'reselect_stage': {
-        // 暫停選單不提供這三項（只有結算畫面可投票）。
-        const choice = REMATCH_CHOICE_OF[intent.type];
-        if (choice) castVote(choice);
-        return true;
+        return;
+      case 'room_input':
+        match?.receiveInput(seat, message);
+        return;
+      case 'input_frame':
+      case 'state_hash':
+        if (match?.start.slotSeats[1] === seat) match.receiveLockstep(message);
+        return;
+    }
+  }
+
+  function finish(): void {
+    if (!match || match.localFinished) return;
+    match.finish();
+    paused = false;
+    guestMenu = false;
+    if (roomHost) maybeResult();
+    else if (match.lockstepDriver) guest?.send({ type: 'room_ready', matchId: match.start.matchId });
+    emit();
+  }
+
+  function returnTo(screen: ReturnScreen): void {
+    if (!roomHost) return;
+    clearMatch();
+    for (const seat of ROOM_SEAT_INDICES) {
+      const member = roster[seat];
+      if (!member.connected) setSeat(seat, EMPTY_SEAT);
+      else if (screen !== 'stage_select') setSeat(seat, { ...member, locked: false });
+    }
+    phase = screen;
+    roomHost.broadcast({ type: 'room_return_to', screen });
+    publish();
+    roomScreen(screen === 'lobby' ? 'lan_lobby' : screen);
+  }
+
+  function startSelect(): void {
+    if (!roomHost || phase !== 'lobby' || !roomStatus()?.canStart) return;
+    for (const seat of GUEST_SEAT_INDICES) {
+      if (roomHost.seatState(seat) !== 'open') {
+        pendingOffers.delete(seat);
+        roomHost.releaseSeat(seat, 'user');
       }
-      case 'lan_leave':
-      case 'lan_reset':
-        leaveRoom();
-        return true;
-      case 'lan_create':
-      case 'lan_join':
-      case 'lan_submit_code':
-      case 'lan_regenerate':
-        return true;
-      default:
-        // to_title、設定、音效、展示台預覽等照常處理；回標題時 peer 在 onFlowChanged 釋放。
-        return false;
     }
-  };
+    offerBySeat.clear();
+    closePairing();
+    returnTo('character_select');
+  }
 
-  // ---------------------------------------------------------------------------
-  // 除錯快照
-  // ---------------------------------------------------------------------------
+  function leave(): void {
+    reset();
+    emit();
+    host.dispatch({ type: 'lan_exit' });
+  }
 
-  const connectionState = (): LanConnectionState => {
-    switch (step) {
-      case 'host_gathering':
-      case 'guest_gathering':
-        return 'gathering';
-      case 'host_offer':
-        return 'awaiting_answer';
-      case 'host_connecting':
-      case 'guest_answer':
-        return 'connecting';
-      case 'connected':
-        return 'open';
-      case 'failed':
-        return 'closed';
-      default:
-        return 'idle';
+  function syncPause(): void {
+    if (host.getFlow().screen === 'battle') host.dispatch({ type: paused ? 'pause' : 'resume' });
+  }
+
+  function setPause(value: boolean, reason: PauseReason): void {
+    if (!roomHost || phase !== 'battle' || paused === value) return;
+    paused = value;
+    roomHost.broadcast({ type: 'room_pause', paused, reason });
+    syncPause();
+    emit();
+  }
+
+  function requestPause(reason: PauseReason): void {
+    if (host.canPause()) setPause(true, reason);
+  }
+
+  function togglePause(): void {
+    if (!host.canPause()) return;
+    if (roomHost) setPause(!paused, 'user');
+    else if (guest && !paused) {
+      guestMenu = !guestMenu;
+      emit();
     }
-  };
-
-  const dataChannelState = (): LanDataChannelState => {
-    if (peer) return peer.state;
-    return step === 'failed' && peerClosed ? 'closed' : 'none';
-  };
+  }
 
   return {
-    get lobby() {
-      return lobbyModel();
-    },
-    get status() {
-      return status;
-    },
-    get connected() {
-      return connected;
-    },
-    get localPaused() {
-      return localPaused;
-    },
-    get driver() {
-      return matchDriver;
-    },
-    handleIntent(intent) {
-      if (disposed) return false;
-      const flow = host.getFlow();
-      if (flow.screen === 'lan_lobby') return handleLobbyIntent(intent);
-      if (isLanRoom(flow) && connected) return handleRoomIntent(intent, flow);
-      // 非區網流程：lan_* 意圖一律吞掉，其餘照常。
-      return intent.type.startsWith('lan_');
-    },
-    notifyLocalReady() {
-      const current = match;
-      if (disposed || !current || current.localReady) return;
-      current.localReady = true;
-      send({ type: 'match_ready', matchId: current.matchId });
-      if (match === current) maybeStart(current);
-    },
-    notifyLoadFailed() {
-      if (disposed || !connected) return;
-      failWith('invalid_state', 'match', LOAD_FAILED_MESSAGE);
-    },
+    get lobby() { return lobbyModel(); },
+    get status() { return status; },
+    get connected() { return connected(); },
+    get localPaused() { return roomHost ? paused : guestMenu; },
+    get driver() { return match?.lockstepDriver ?? null; },
+    get roomDriver() { return match?.driver ?? null; },
+    get matchConfig() { return match?.config ?? null; },
+    notifyLocalReady,
+    notifyLoadFailed() { fail('webrtc_failed', 'match', LOAD_FAILED_MESSAGE); },
     requestPause,
-    togglePause() {
-      if (localPaused) resumeLocal();
-      else requestPause('user');
-    },
+    togglePause,
     syncPause,
-    onFlowChanged(prev, next) {
-      if (disposed) return;
-      if (!isLanFlow(next)) {
-        // 回標題／模式選擇：釋放連線（對手收到 leave）。
-        if (peer || role || step !== 'choose' || match) resetToChoose();
-        return;
-      }
-      // 從模式選擇重新進大廳：一律是新房間。
-      if (next.screen === 'lan_lobby' && prev.screen === 'mode_select' && (peer || role || step !== 'choose')) {
-        resetToChoose();
-        return;
-      }
-      if (prev.screen === 'battle' && next.screen !== 'battle' && (localPaused || remotePaused)) {
-        localPaused = false;
-        remotePaused = false;
-        pushStatus();
+    handleIntent(intent: UiIntent): boolean {
+      if (disposed || !isLanFlow(host.getFlow())) return false;
+      const inLobby = host.getFlow().screen === 'lan_lobby';
+      switch (intent.type) {
+        case 'lan_create':
+          if (inLobby && !connected()) startHost();
+          return true;
+        case 'lan_join':
+          if (inLobby && !connected()) {
+            reset();
+            role = 'guest';
+            step = 'guest_scan';
+            emit();
+          }
+          return true;
+        case 'lan_submit_code':
+          if (inLobby) submit(intent.text);
+          return true;
+        case 'lan_regenerate':
+          if (inLobby && pairingSeat !== null) openSeat(pairingSeat, true);
+          else if (inLobby && submittedOffer && !connected()) join(submittedOffer);
+          return true;
+        case 'lan_reset':
+        case 'lan_leave':
+          leave();
+          return true;
+        case 'lan_close_pairing':
+          if (roomHost && pairingSeat !== null) {
+            closePairing();
+            emit();
+          }
+          return true;
+        case 'lan_open_seat':
+          openSeat(intent.seat);
+          return true;
+        case 'lan_release_seat':
+          if (roomHost && phase !== 'battle' && phase !== 'loading') {
+            pendingOffers.delete(intent.seat);
+            roomHost.releaseSeat(intent.seat, 'kick');
+            offerBySeat.delete(intent.seat);
+            if (pairingSeat === intent.seat) closePairing();
+            if (!roster[intent.seat].connected) setSeat(intent.seat, EMPTY_SEAT);
+            publish();
+          }
+          return true;
+        case 'lan_start_select':
+          startSelect();
+          return true;
+        case 'lan_return_room':
+          if (phase === 'result') returnTo('lobby');
+          return true;
+        case 'lan_set_format':
+          if (roomHost && (canChangeRole() || phase === 'stage_select') && format !== intent.format) {
+            format = intent.format;
+            for (const seat of ROOM_SEAT_INDICES) setSeat(seat, { ...roster[seat], team: null });
+            editSelectionPhase();
+          }
+          return true;
+        case 'lan_set_role':
+          if (roomHost) changeRole(0, intent.role);
+          else if (canChangeRole()) guest?.send({ type: 'room_set_role', role: intent.role });
+          return true;
+        case 'lan_set_team':
+          if (roomHost) changeTeam(intent.seat ?? 0, intent.team);
+          else if (canChangeTeam() && (intent.seat === undefined || intent.seat === selfSeat)) {
+            guest?.send({ type: 'room_set_team', team: intent.team });
+          }
+          return true;
+        case 'lan_select_cursor':
+        case 'lan_select_lock': {
+          const locked = intent.type === 'lan_select_lock' && intent.locked;
+          const member = selfSeat === null ? null : roster[selfSeat];
+          if (member?.role !== 'fighter' || (intent.type === 'lan_select_cursor' && member.locked)) return true;
+          if (roomHost) select(0, intent.fighterId, locked);
+          else if (phase === 'character_select' || (phase === 'stage_select' && !locked)) {
+            guest?.send({ type: 'room_select', fighterId: intent.fighterId, locked });
+          }
+          return true;
+        }
+        case 'confirm_fighters':
+          return true;
+        case 'lan_stage_cursor':
+          if (roomHost && phase === 'stage_select') {
+            stageCursor = intent.stageId;
+            roomHost.broadcast({ type: 'room_stage', stageId: intent.stageId, confirmed: false });
+            emit();
+          }
+          return true;
+        case 'confirm_stage':
+          if (phase === 'stage_select') startMatch(intent.stageId);
+          return true;
+        case 'pause':
+          if (roomHost) requestPause('user');
+          else if (!guestMenu) togglePause();
+          return true;
+        case 'resume':
+          if (roomHost) setPause(false, 'user');
+          else if (guestMenu) {
+            guestMenu = false;
+            emit();
+          }
+          return true;
+        case 'rematch':
+          if (phase === 'result' && stageCursor) {
+            if (lockedFighters()) startMatch(stageCursor);
+            else returnTo('character_select');
+          }
+          return true;
+        case 'reselect_fighters':
+          if (phase === 'result') returnTo('character_select');
+          return true;
+        case 'reselect_stage':
+          if (phase === 'result') returnTo(lockedFighters() ? 'stage_select' : 'character_select');
+          return true;
+        case 'back':
+          if (inLobby) return false;
+          if (phase === 'stage_select' && roomHost) returnTo('character_select');
+          else if (phase === 'character_select') leave();
+          return true;
+        default:
+          return false;
       }
     },
-    snapshot() {
-      const rtt = peer?.rttMs ?? null;
-      const current = match;
+    onFlowChanged(prev: FlowState, next: FlowState) {
+      if (isLanFlow(prev) && !isLanFlow(next)) {
+        reset();
+        emit();
+      } else if (prev.screen === 'battle' && next.screen === 'result') finish();
+    },
+    snapshot(): LanDebugSnapshot {
+      const room = roomStatus();
+      const dataChannelState = step === 'failed' ? 'closed' : guest?.state ?? (
+        roomHost?.openSeats().length ? 'open' : roomHost ? 'connecting' : 'none'
+      );
       return {
-        role,
-        localSlot,
-        connectionState: connectionState(),
-        dataChannelState: dataChannelState(),
-        rttMs: rtt === null ? null : Math.round(rtt),
-        inputDelayFrames: current?.lockstep.inputDelayFrames ?? DEFAULT_INPUT_DELAY_FRAMES,
-        waitingRemote: current ? (current.started ? current.stalledSteps > 0 : current.localReady) : false,
-        desynced: lastError === 'desync' || current?.lockstep.desync != null,
-        pausedBy: pausedBy(),
-        lastSyncedTick,
-        lobbyStep: step,
-        localCode: lobbyModel().localCode,
-        matchId: current?.matchId ?? null,
-        lastError,
+        role, localSlot: legacySlot(), connectionState: connection(), dataChannelState,
+        rttMs: status?.rttMs ?? null, inputDelayFrames: match?.start.inputDelayFrames ?? DEFAULT_INPUT_DELAY_FRAMES,
+        waitingRemote: status?.wait === 'loading' || (match?.waitingSteps ?? 0) > 0,
+        desynced: lastError === 'desync', pausedBy: paused ? 0 : null, lastSyncedTick: match?.lastSyncedTick ?? lastSyncedBeforeExit,
+        lobbyStep: step, localCode: lobbyModel().localCode, matchId: match?.start.matchId ?? null, lastError,
+        room: room ? { ...room, snapshotSeq: match?.snapshotSeq ?? null, interpDelayTicks: match?.interpDelayTicks ?? null } : null,
       };
     },
     dispose() {
       if (disposed) return;
-      releasePeer();
-      endMatch();
       disposed = true;
+      reset();
+      pendingOffers.clear();
+      status = null;
     },
   };
 }

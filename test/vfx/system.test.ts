@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { Light, Mesh, MeshBasicMaterial, Object3D, PerspectiveCamera, Sprite, SpriteMaterial, Vector3 } from 'three';
+import { createCombatSimulation, createMultiMatchConfig } from '../../src/core';
+import { crowdPerformanceProfile } from '../../src/types/assets';
 import { createVfxSystem, orientUnitCylinder } from '../../src/vfx/system';
 import type { VfxContext } from '../../src/game/contracts';
-import type { CombatEvent, DeepReadonly, GroundZoneKind, GroundZoneState, MatchState, ProjectileKind, ProjectileState } from '../../src/types/combat';
+import type { CombatEvent, DeepReadonly, GroundZoneKind, GroundZoneState, MatchState, MultiMatchState, ProjectileKind, ProjectileState } from '../../src/types/combat';
 
 function rig(): VfxContext['rigs'][number] {
   const root = new Object3D();
@@ -370,3 +372,102 @@ function arcReset(root: Object3D): number {
   });
   return count;
 }
+
+describe('多人 VFX 全場預算', () => {
+  function fullContext(count: number): { state: MultiMatchState; context: VfxContext } {
+    const state = createCombatSimulation(createMultiMatchConfig({
+      fighters: Array.from({ length: count }, () => 'chef' as const),
+    })).state as MultiMatchState;
+    const rigs = Array.from({ length: count }, () => rig()) as unknown as VfxContext['rigs'];
+    for (const fighter of state.fighters) {
+      fighter.position = { x: fighter.slot * 2, y: 0, z: 0 };
+      rigs[fighter.slot]!.root.position.set(fighter.slot * 2, 0, 0);
+    }
+    return { state, context: { state, rigs, camera: new PerspectiveCamera(), focusSlots: [7, 0] } };
+  }
+
+  it.each([[2, 8], [4, 6], [8, 4]])('%i 人單一輕擊噴發 %i 粒', (count, particles) => {
+    const ctx = fullContext(count).context;
+    const vfx = createVfxSystem({ quality: 'high', crowd: crowdPerformanceProfile(count, { quality: 'high', mobile: false }) });
+    vfx.handleEvent({
+      type: 'hit', tick: 0, attacker: 0, defender: 1, moveId: null, source: 'melee',
+      position: { x: 0, y: 1, z: 0 }, direction: { x: 1, y: 0, z: 0 },
+      damage: 1, comboCount: 1, counter: false, reaction: 'hit_light',
+      feedback: { strength: 'light', hitstopFrames: 0, shake: null },
+    }, ctx);
+    expect(vfx.stats.activeParticles).toBe(particles);
+    vfx.dispose();
+  });
+
+  it('明確傳入 duel 檔位仍讓雙人場耗用與原預設相同的各族池', () => {
+    const { context: ctx } = fullContext(2);
+    const quality = 'low';
+    const baseline = createVfxSystem({ quality });
+    const duel = createVfxSystem({ quality, crowd: crowdPerformanceProfile(2, { quality, mobile: true }) });
+    const position = { x: 0, y: 1, z: 0 };
+    for (const system of [baseline, duel]) {
+      for (const kind of ['oil_splash', 'water_dragon', 'arc_bolt', 'steam_blast', 'cryo_beam'] as const) {
+        for (const owner of [0, 1] as const) {
+          system.handleEvent({ type: 'projectile_end', tick: 0, projectileId: owner, kind, owner, position, reason: 'expired' }, ctx);
+        }
+      }
+      system.handleEvent({ type: 'projectile_end', tick: 0, projectileId: 2, kind: 'flashbang', owner: 1, position, reason: 'expired' }, ctx);
+    }
+    expect(baseline.stats.activeParticles).toBeGreaterThan(80);
+    expect(duel.stats.activeParticles).toBe(baseline.stats.activeParticles);
+    expect(duel.stats.cappedEmissions).toBe(0);
+    baseline.dispose();
+    duel.dispose();
+  });
+
+  it.each([['low', 80], ['medium', 120], ['high', 160]] as const)('%s 畫質全場耗盡時維持活躍上限 %i', (quality, limit) => {
+    const { context: ctx, state } = fullContext(8);
+    const vfx = createVfxSystem({ quality, crowd: crowdPerformanceProfile(8, { quality, mobile: false }) });
+    const duel = createVfxSystem({ quality });
+    expect(vfx.stats.pooledObjects).toBe(duel.stats.pooledObjects);
+    for (const fighter of state.fighters) {
+      fighter.statusEffects.push({ kind: 'adrenaline', source: fighter.slot, remainingFrames: 10, totalFrames: 10, magnitude: 1 });
+    }
+    for (let i = 0; i < 6; i += 1) {
+      for (const fighter of state.fighters) {
+        const slot = fighter.slot;
+        fighter.zones.push({
+          id: slot * 10 + i, owner: slot, kind: 'hot_oil', position: { x: slot * 2, y: 0, z: i },
+          radius: 1, remainingFrames: 20, totalFrames: 40,
+        });
+        fighter.projectiles.push({
+          id: slot * 10 + i, owner: slot, kind: 'water_jet', position: { x: slot * 2, y: 1, z: i + 1 },
+          velocity: { x: 1, y: 0, z: 0 }, radius: 0.2, remainingFrames: 20, hitsRemaining: 1,
+        });
+      }
+    }
+    vfx.update(ctx, 1 / 60);
+    expect(vfx.stats).toMatchObject({ activeZones: 12, activeBeams: 10 });
+    const focusedGround = (obj: typeof vfx.root) => obj.visible && obj.position.x === 14;
+    expect(vfx.root.children.filter(focusedGround)).toHaveLength(13); // 6 zones + 1 aura + 6 beam tips
+    expect(vfx.root.children.filter((obj) => obj.visible && obj.position.y === 0.08)).toHaveLength(8);
+    for (let i = 0; i < 30; i += 1) {
+      for (const [kind, owner] of [
+        ['flashbang', 1], ['oil_splash', 2], ['arc_bolt', 3], ['steam_blast', 4],
+        ['cryo_beam', 5], ['water_dragon', 6],
+      ] as const) {
+        vfx.handleEvent({
+          type: 'projectile_end', tick: 0, projectileId: owner,
+          kind, owner, position: { x: owner, y: 1, z: 0 }, reason: 'expired',
+        }, ctx);
+      }
+      vfx.handleEvent({ type: 'dash', tick: 0, slot: 1, position: { x: 0, y: 0, z: 0 }, direction: { x: 1, y: 0, z: 0 } }, ctx);
+      expect(vfx.stats.activeParticles).toBeLessThanOrEqual(limit);
+    }
+    expect(vfx.stats.activeParticles).toBe(limit);
+    expect(vfx.stats.cappedEmissions).toBeGreaterThan(0);
+    vfx.handleEvent({ type: 'ultimate_start', tick: 0, slot: 7, moveId: 'chef:ultimate', cinematicFrames: 60 }, ctx);
+    expect(vfx.stats.activeParticles).toBe(limit);
+    expect(vfx.root.children.some((obj) => obj.visible && obj.position.x === 14 && obj.position.y === 1.1)).toBe(true);
+    vfx.update(ctx, 1 / 60);
+    expect(vfx.stats.activeParticles).toBeLessThanOrEqual(limit);
+    vfx.dispose();
+    expect(vfx.stats).toMatchObject({ activeParticles: 0, activeZones: 0, activeBeams: 0, cappedEmissions: 0 });
+    duel.dispose();
+  });
+});

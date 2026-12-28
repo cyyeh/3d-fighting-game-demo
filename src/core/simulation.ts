@@ -4,11 +4,15 @@
 
 import {
   DEFAULT_MATCH_RULES,
+  defaultMatchRulesFor,
+  isTeamFormat,
+  validateBattleLineup,
   secondsToFrames,
 } from '../types/combat';
 import type {
   AIDifficulty,
-  CombatEvent,
+  BattleFormat,
+  MultiCombatEvent as CombatEvent,
   CombatEventType,
   CombatSimulation,
   ControllerKind,
@@ -17,38 +21,45 @@ import type {
   GameMode,
   MatchConfig,
   MatchRules,
-  MatchState,
-  SimulationInput,
+  MultiMatchConfig,
+  MultiMatchState as MatchState,
+  MultiSimulationInput as SimulationInput,
+  MultiCombatSimulation,
   StageId,
+  TeamId,
 } from '../types/combat';
 import { ROSTER } from '../data/roster';
+import { arenaSpawnLayout } from '../types/stage';
 import {
   advanceAction,
   processActionInput,
   syncInvulnerableFrames,
 } from './actions';
 import { processMoveSpawns, resolveCombatHits } from './combat';
-import { createInternalFighter } from './fighter';
+import { createInternalFighter, mapSlots } from './fighter';
 import type { InternalFighter } from './fighter';
 import { recordInputToBuffer } from './inputBuffer';
 import {
   advanceMatchPhaseStart,
   createMatchFlowInternal,
   evaluateRoundOutcome,
+  recordForfeits,
 } from './match';
 import type { MatchFlowInternal } from './match';
 import { updateFighterMechanicsAndRegen } from './mechanics';
-import { integrateFighterMovement, resolvePushAndBoundary } from './movement';
+import { integrateFighterMovement, resolveMultiplayerPush, resolvePushAndBoundary, separateMultiplayerFighters } from './movement';
 import { finalizeProjectileDetonations, updateProjectiles } from './projectiles';
 import type { ProjectileIdAllocator } from './projectiles';
 import { tickStatusEffects } from './status';
 import { updateGroundZones } from './zones';
+import { initializeTargets, updateTargets } from './targets';
 
 /** 事件類別排序優先級（SPEC §2）。 */
 const EVENT_ORDER_RANK: Readonly<Record<CombatEventType, number>> = {
   round_start: 0,
   round_fight: 0,
   move_start: 1,
+  target_changed: 1,
   ultimate_start: 1,
   dash: 1,
   jump: 1,
@@ -69,6 +80,7 @@ const EVENT_ORDER_RANK: Readonly<Record<CombatEventType, number>> = {
   status_ended: 5,
   mechanic: 6,
   meter_full: 7,
+  eliminated: 8,
   ko: 8,
   time_up: 8,
   slow_motion: 8,
@@ -108,25 +120,69 @@ export function createMatchConfig(partial: MatchConfigPartial): MatchConfig {
   };
 }
 
-function cloneConfig(config: MatchConfig): MatchConfig {
+export interface MultiMatchConfigPartial {
+  fighters: readonly FighterId[];
+  format?: BattleFormat;
+  teams?: readonly TeamId[] | null;
+  controllers?: readonly ControllerKind[];
+  mode?: GameMode;
+  stageId?: StageId;
+  rules?: Partial<MatchRules>;
+  seed?: number;
+}
+
+/** The caller has already validated the roster and controller counts. */
+function lineup<T>(values: readonly T[]): [T, T, ...T[]] {
+  return [values[0]!, values[1]!, ...values.slice(2)];
+}
+
+export function createMultiMatchConfig(partial: MultiMatchConfigPartial): MultiMatchConfig {
+  const format = partial.format ?? 'ffa';
+  const count = partial.fighters.length;
+  const issue = validateBattleLineup(format, count, partial.teams);
+  if (issue) throw new RangeError(issue);
+  if (partial.controllers && partial.controllers.length !== count) {
+    throw new RangeError('A controller is required for each fighter');
+  }
+
+  const fighters = lineup(partial.fighters);
+  const defaults = defaultMatchRulesFor(format, count);
   return {
-    mode: config.mode,
-    aiDifficulty: config.aiDifficulty,
-    controllers: [config.controllers[0], config.controllers[1]],
-    fighters: [config.fighters[0], config.fighters[1]],
-    stageId: config.stageId,
+    mode: partial.mode ?? 'pvp',
+    aiDifficulty: null,
+    controllers: partial.controllers ? lineup(partial.controllers) : mapSlots(fighters, () => 'human'),
+    fighters,
+    stageId: partial.stageId ?? ROSTER[fighters[0]].homeStage,
     rules: {
-      roundsToWin: config.rules.roundsToWin,
-      roundTimeSeconds: config.rules.roundTimeSeconds,
+      roundsToWin: partial.rules?.roundsToWin ?? defaults.roundsToWin,
+      roundTimeSeconds: partial.rules?.roundTimeSeconds ?? defaults.roundTimeSeconds,
     },
-    seed: config.seed,
+    seed: partial.seed ?? 1,
+    format,
+    teams: partial.teams ? lineup(partial.teams) : null,
   };
 }
 
-export function createCombatSimulation(initialConfig: MatchConfig): CombatSimulation {
-  let internalFighters: [InternalFighter, InternalFighter];
+function cloneConfig(config: MultiMatchConfig): MultiMatchConfig {
+  return {
+    ...config,
+    controllers: [...config.controllers],
+    fighters: [...config.fighters],
+    rules: { ...config.rules },
+    ...(config.teams ? { teams: lineup(config.teams) } : {}),
+  };
+}
+
+export function createCombatSimulation<C extends MultiMatchConfig>(
+  initialConfig: C,
+): C['fighters']['length'] extends 2 ? CombatSimulation : MultiCombatSimulation;
+// ReturnType and Parameters in existing integrations use the last overload.
+export function createCombatSimulation(initialConfig: MatchConfig): CombatSimulation;
+export function createCombatSimulation(initialConfig: MultiMatchConfig): MultiCombatSimulation {
+  let internalFighters: [InternalFighter, InternalFighter, ...InternalFighter[]];
   let matchState: MatchState;
   let flow: MatchFlowInternal;
+  let duel: boolean;
   let nextProjId = 1;
   let nextZoneId = 1;
 
@@ -135,14 +191,26 @@ export function createCombatSimulation(initialConfig: MatchConfig): CombatSimula
     nextZoneId: () => nextZoneId++,
   };
 
-  const init = (config: MatchConfig): void => {
+  const init = (config: MultiMatchConfig): void => {
+    const format = config.format ?? 'ffa';
+    const count = config.fighters.length;
+    const issue = validateBattleLineup(format, count, config.teams);
+    if (issue) throw new RangeError(issue);
+    if (config.controllers.length !== count) {
+      throw new RangeError('A controller is required for each fighter');
+    }
+
     const cfg = cloneConfig(config);
+    const layout = arenaSpawnLayout(count, cfg.teams);
+    const fighters = mapSlots(cfg.fighters, (id, slot) =>
+      createInternalFighter(slot, id, layout[slot]!, cfg.teams?.[slot] ?? null),
+    );
+    initializeTargets(fighters);
     nextProjId = 1;
     nextZoneId = 1;
-    const f0 = createInternalFighter(0, cfg.fighters[0]);
-    const f1 = createInternalFighter(1, cfg.fighters[1]);
-    internalFighters = [f0, f1];
-    flow = createMatchFlowInternal();
+    duel = count === 2;
+    internalFighters = fighters;
+    flow = createMatchFlowInternal(layout);
     matchState = {
       config: cfg,
       tick: 0,
@@ -150,38 +218,59 @@ export function createCombatSimulation(initialConfig: MatchConfig): CombatSimula
       phaseFrame: 0,
       round: 1,
       roundTimerFrames: secondsToFrames(cfg.rules.roundTimeSeconds),
-      roundWins: [0, 0],
+      roundWins: mapSlots(fighters, () => 0),
       results: [],
-      fighters: [f0.state, f1.state],
+      fighters: mapSlots(fighters, ({ state }) => state),
       winner: null,
       timeScale: 1,
+      placements: null,
+      teamRoundWins: isTeamFormat(format) ? [0, 0] : null,
+      winnerTeam: null,
     };
   };
 
   init(initialConfig);
 
+  const targetOf = (self: InternalFighter): InternalFighter | undefined => {
+    const slot = self.state.targetSlot;
+    if (slot == null) return;
+    const target = internalFighters[slot];
+    return target && !target.state.eliminated && !target.concealed ? target : undefined;
+  };
+
+  const isUltLocked = (self: InternalFighter): boolean => {
+    const slot = self.state.slot;
+    return duel
+      ? internalFighters[slot === 0 ? 1 : 0].ultimateLockedTarget === slot
+      : internalFighters.some((attacker) => attacker.ultimateLockedTarget === slot);
+  };
+
   const step = (input: SimulationInput): readonly CombatEvent[] => {
+    if (input.players.length !== internalFighters.length) {
+      throw new RangeError('A player input is required for each fighter');
+    }
     const events: CombatEvent[] = [];
 
-    // 步驟 1：state.tick++ 與階段計時
+    // 步驟 1–1.5：階段計時與斷線淘汰。
     matchState.tick += 1;
     const tick = matchState.tick;
-    advanceMatchPhaseStart(matchState, flow, internalFighters, tick, events);
-
+    advanceMatchPhaseStart(matchState, flow, internalFighters, events);
+    const endedByForfeit = recordForfeits(matchState, flow, internalFighters, input.forfeits, events);
     const allowInput = matchState.phase === 'fighting';
 
-    // 步驟 2：寫入輸入緩衝（頓幀中照常緩衝；非 fighting 忽略玩家輸入）
+    // 步驟 2：頓幀中照常緩衝，淘汰者與非 fighting 階段不收輸入。
     if (allowInput) {
-      recordInputToBuffer(internalFighters[0].inputBuffer, input.players[0], tick);
-      recordInputToBuffer(internalFighters[1].inputBuffer, input.players[1], tick);
+      for (const self of internalFighters) {
+        if (!self.state.eliminated) recordInputToBuffer(self.inputBuffer, input.players[self.state.slot]!, tick);
+      }
     }
 
-    // 步驟 3：每位角色（先 slot 0 再 slot 1）處理頓幀、狀態遞減、動作推進與輸入轉移
-    for (let slot = 0; slot < 2; slot++) {
-      const self = internalFighters[slot as 0 | 1];
-      const opp = internalFighters[(slot === 0 ? 1 : 0) as 0 | 1];
+    // 步驟 3：鎖定、頓幀與動作時間軸。
+    if (!duel && !endedByForfeit) {
+      updateTargets(internalFighters, allowInput ? input.players : undefined, tick, events);
+    }
+    for (const self of internalFighters) {
       const f = self.state;
-
       if (f.hitstop.remainingFrames > 0) {
         self.inHitstopThisTick = true;
         f.hitstop.remainingFrames -= 1;
@@ -193,76 +282,71 @@ export function createCombatSimulation(initialConfig: MatchConfig): CombatSimula
       }
 
       self.inHitstopThisTick = false;
-
-      if (f.stunFrames > 0) {
-        f.stunFrames -= 1;
-      }
-      if (self.wakeupInvulnFrames > 0) {
-        self.wakeupInvulnFrames -= 1;
-      }
+      if (endedByForfeit && !f.eliminated) continue;
+      if (f.stunFrames > 0) f.stunFrames -= 1;
+      if (self.wakeupInvulnFrames > 0) self.wakeupInvulnFrames -= 1;
 
       tickStatusEffects(f, tick, events);
       syncInvulnerableFrames(self);
-      advanceAction(self, opp, tick, events);
-      processActionInput(
-        self,
-        opp,
-        input.players[slot as 0 | 1],
-        input.playerViewYaws?.[slot as 0 | 1] ?? input.viewYaw,
-        allowInput,
-        tick,
-        events,
-      );
-    }
-
-    // 步驟 4：移動積分、重力、招式位移與鎖定面向（頓幀角色跳過）
-    for (let slot = 0; slot < 2; slot++) {
-      const self = internalFighters[slot as 0 | 1];
-      if (self.inHitstopThisTick) continue;
-      const opp = internalFighters[(slot === 0 ? 1 : 0) as 0 | 1];
-      integrateFighterMovement(self, opp, tick, events);
-    }
-
-    // 步驟 5：推擠分離 → 競技場夾限 → boundary_impact
-    resolvePushAndBoundary(internalFighters[0], internalFighters[1], tick, events);
-
-    // 步驟 6：招式生成物、投射物前進、地面區域計時與傷害
-    for (let slot = 0; slot < 2; slot++) {
-      const self = internalFighters[slot as 0 | 1];
-      processMoveSpawns(self, allocator, tick, events);
-    }
-    for (let slot = 0; slot < 2; slot++) {
-      const self = internalFighters[slot as 0 | 1];
-      const opp = internalFighters[(slot === 0 ? 1 : 0) as 0 | 1];
-      updateProjectiles(self, opp, allocator, tick, events);
-      updateGroundZones(self, opp, matchState.phase, tick, events);
-    }
-
-    // 步驟 7–8：命中偵測與統一結算（僅在 fighting 階段結算傷害，避免 KO 後再觸發）
-    if (matchState.phase === 'fighting') {
-      resolveCombatHits(internalFighters, allocator, tick, events);
-    }
-    // flashbang 本 tick 爆閃但未命中者於結算後結束（docs/expansion-12-spec.md §4.3）
-    for (let slot = 0; slot < 2; slot++) {
-      const self = internalFighters[slot as 0 | 1];
-      const opp = internalFighters[(slot === 0 ? 1 : 0) as 0 | 1];
-      finalizeProjectileDetonations(self, opp, allocator, tick, events);
-    }
-
-    // 步驟 9：職業機制更新與防禦值回復（僅在 fighting 階段推進；頓幀中亦照常執行，對齊 SPEC §2）
-    if (matchState.phase === 'fighting') {
-      for (let slot = 0; slot < 2; slot++) {
-        const self = internalFighters[slot as 0 | 1];
-        updateFighterMechanicsAndRegen(self, tick, events);
+      advanceAction(self, isUltLocked(self), internalFighters, tick, events);
+      if (!f.eliminated) {
+        const slot = f.slot;
+        processActionInput(
+          self,
+          targetOf(self),
+          internalFighters,
+          input.players[slot]!,
+          input.playerViewYaws?.[slot] ?? input.viewYaw,
+          allowInput,
+          tick,
+          events,
+        );
       }
     }
 
-    // 步驟 10：KO / 時間到判定
-    evaluateRoundOutcome(matchState, flow, internalFighters, tick, events);
+    // 步驟 4–5：移動積分、重力與推擠。
+    for (const self of internalFighters) {
+      if (!self.inHitstopThisTick) {
+        integrateFighterMovement(self, targetOf(self), isUltLocked(self), tick, events);
+      }
+    }
+    const [f0, f1] = internalFighters;
+    if (duel && !f0.state.eliminated && !f1.state.eliminated) {
+      resolvePushAndBoundary(f0, f1, tick, events);
+    } else {
+      resolveMultiplayerPush(internalFighters, tick, events);
+    }
 
-    // 依 SPEC §2 規定之事件類別順序穩定排序
+    // 步驟 6：所有生成物照常計時，包含已淘汰角色的生成物。
+    for (const self of internalFighters) {
+      if (!self.state.eliminated) processMoveSpawns(self, allocator, tick, events);
+    }
+    const projectileDefender = (self: InternalFighter): InternalFighter | undefined => {
+      if (!duel) return;
+      const other = self === f0 ? f1 : f0;
+      return other.state.eliminated ? undefined : other;
+    };
+    for (const self of internalFighters) {
+      updateProjectiles(self, projectileDefender(self), allocator, tick, events);
+      updateGroundZones(self, internalFighters, matchState.phase, tick, events);
+    }
+
+    // 步驟 7–8：命中偵測與結算。
+    if (allowInput && resolveCombatHits(internalFighters, allocator, tick, events)) {
+      separateMultiplayerFighters(internalFighters);
+    }
+    for (const self of internalFighters) {
+      finalizeProjectileDetonations(self, projectileDefender(self), allocator, tick, events);
+    }
+
+    // 步驟 9–10：職業機制、防禦回復與回合結算。
+    if (allowInput) {
+      for (const self of internalFighters) {
+        if (!self.state.eliminated) updateFighterMechanicsAndRegen(self, tick, events);
+      }
+      evaluateRoundOutcome(matchState, flow, internalFighters, events);
+    }
     events.sort((a, b) => EVENT_ORDER_RANK[a.type] - EVENT_ORDER_RANK[b.type]);
-
     return events;
   };
 
@@ -271,8 +355,6 @@ export function createCombatSimulation(initialConfig: MatchConfig): CombatSimula
       return matchState;
     },
     step,
-    reset(config: MatchConfig): void {
-      init(config);
-    },
+    reset: init,
   };
 }

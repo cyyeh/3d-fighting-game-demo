@@ -56,12 +56,14 @@ import {
   lanGuardsInit,
   lanPauseResume,
   lanResultVote,
+  runDesktopRoom,
   lanSelect,
   peerFromPage,
 } from './lanAudit.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ARGS = new Set(process.argv.slice(2));
+const ROOM_ONLY = ARGS.has('--only=room');
 const QUICK = ARGS.has('--quick');
 const LAN_RAW_IP = ARGS.has('--lan-raw-ip');
 // PREVIEW_CSP 唯一定義於 e2e/lanAudit.mjs，--no-csp 可關閉。
@@ -211,13 +213,15 @@ async function probeRenderer(browser) {
 
 async function launchBrowser() {
   if (GPU_MODE !== 'swiftshader') {
+    let candidate;
     try {
-      const browser = await chromium.launch({ headless: !HEADED, args: [...GPU_ARGS, ...COMMON_ARGS] });
-      const renderer = await probeRenderer(browser);
-      if (renderer && !/swiftshader/i.test(renderer)) return { browser, renderer, gpu: true };
-      await browser.close();
-    } catch {
-      /* 退回軟體算繪 */
+      candidate = await chromium.launch({ headless: !HEADED, args: [...GPU_ARGS, ...COMMON_ARGS] });
+      const renderer = await probeRenderer(candidate);
+      if (renderer && !/swiftshader|llvmpipe|software/i.test(renderer)) return { browser: candidate, renderer, gpu: true };
+      throw new Error(`硬體 WebGL 不可用（renderer=${renderer ?? 'null'}）`);
+    } catch (error) {
+      await candidate?.close().catch(() => {});
+      if (GPU_MODE === 'hardware') throw error;
     }
   }
   const browser = await chromium.launch({ headless: !HEADED, args: COMMON_ARGS });
@@ -717,8 +721,8 @@ async function scenarioTitleAndGuides() {
   await clickButton('開始對戰');
   await waitScreen('mode_select');
   check(
-    '模式選擇：PvE 基礎／PvE 進階／同區網雙人對戰 三張卡',
-    (await page.locator('.ui-mode-card').count()) === 3 && (await page.locator('.ui-mode-card', { hasText: '同區網雙人對戰' }).count()) === 1,
+    '模式選擇：PvE 基礎／PvE 進階／同區網雙人／多人房間 三張卡',
+    (await page.locator('.ui-mode-card').count()) === 3 && (await page.locator('.ui-mode-card', { hasText: '同區網雙人／多人房間' }).count()) === 1,
   );
   await screenshot('03-mode-select');
 }
@@ -1360,7 +1364,7 @@ async function scenarioLanDualPage(browser, context, lanBaseline) {
       await screenshot('result-LAN_PvP');
 
       // L7：結算投票（先單方再戰不推進 → 雙方同意重開第 1 回合 → 速戰進結算 → 房主點「重新選角」雙頁同回選角）
-      await lanResultVote(host, guest, check, { vote: 'rematch', label: '桌機雙頁 L7 再戰投票' });
+      await lanResultVote(host, guest, check, { vote: 'rematch', label: '桌機雙頁 L7 房主再戰' });
       await Promise.all([
         host.waitFor((s) => s.phase === 'fighting', 'host rematch fighting', 20000),
         guest.waitFor((s) => s.phase === 'fighting', 'guest rematch fighting', 20000),
@@ -1465,9 +1469,21 @@ async function scenarioLanDualPage(browser, context, lanBaseline) {
     await finalizePeer(guest, check, { label: '桌機加入方 P2', checkN9: false, checkProxy: EMULATE_PROXY });
     await guest.close();
 
+    const finalGuest = await createPeer(browser, {
+      label: '桌機 L8 房主離場探針', origin: ORIGIN, applyCsp: APPLY_CSP, emulateProxy: EMULATE_PROXY,
+      proxyMaxInflight: PROXY_MAX_INFLIGHT, latencyMs: PROXY_ASSET_LATENCY_MS,
+    });
+    try {
+      await finalGuest.page.goto(`${ORIGIN}/`, { waitUntil: 'domcontentloaded' });
+      await finalGuest.waitFor((s) => s.screen === 'title', 'L8 加入方標題');
+      await lanConnect(host, finalGuest, { check, label: 'L8 房主離場', enterSelect: false, testWrongRole: false });
+      await auditLanDisconnect(finalGuest, host, check, { label: 'L8 房主離場', mode: 'host_leave', phase: 'lobby' });
+      await finalizePeer(finalGuest, check);
+    } finally {
+      await finalGuest.close();
+    }
+
     // 房主點「返回大廳」→「← 返回模式」→「← 返回標題」，確認資源回歸基準與 N9
-    await host.tap('[data-lan-action="reset"]');
-    await host.waitFor((s) => s.screen === 'lan_lobby' && s.lan?.lobbyStep === 'choose', 'host back to choose', 5000);
     await host.tap('[data-lan-action="back"]');
     await waitScreen('mode_select');
     await page.getByRole('button', { name: '← 返回標題', exact: true }).click();
@@ -1575,6 +1591,24 @@ async function scenarioAllStages(bots, durationMs) {
 // 主流程
 // ---------------------------------------------------------------------------
 
+async function scenarioMeasuredRoom(companionBrowser, companionRenderer) {
+  const measurement = await launchBrowser();
+  perf.room = {
+    pairing: [], perf: {}, disconnects: [], standings: [], leaks: [],
+    measurement: { isolated: true, renderer: measurement.renderer, companionRenderer, rawIp: LAN_RAW_IP },
+  };
+  try {
+    log(`B2 房主獨立瀏覽器：${measurement.renderer}；陪測頁：${companionRenderer}`);
+    await runDesktopRoom(companionBrowser, `${ORIGIN}/`, check, {
+      measurementBrowser: measurement.browser, report: perf.room, quick: QUICK,
+      options: { applyCsp: APPLY_CSP, emulateProxy: EMULATE_PROXY, latencyMs: PROXY_ASSET_LATENCY_MS },
+      onProgress: log,
+    });
+  } finally {
+    await measurement.browser.close();
+  }
+}
+
 async function main() {
   mkdirSync(ART, { recursive: true });
   const server = await startPreview();
@@ -1604,6 +1638,10 @@ async function main() {
   log(`WebGL renderer：${renderer}（${gpu ? 'GPU' : '軟體算繪'}）；預覽 CSP：${APPLY_CSP ? '套用' : '未套用'}；預覽代理併發上限：${EMULATE_PROXY ? `${PROXY_MAX_INFLIGHT}（素材延遲 ${PROXY_ASSET_LATENCY_MS} ms）` : '未模擬'}`);
   let fatal = null;
   try {
+    if (ROOM_ONLY) {
+      await scenarioMeasuredRoom(browser, renderer);
+      return;
+    }
     const context = await browser.newContext({ viewport: VIEWPORT, deviceScaleFactor: 1 });
     await context.addInitScript(pageInstrumentation);
     await context.addInitScript(e2eGuardsInit, { logCsp: false });
@@ -1771,6 +1809,8 @@ async function main() {
     const lanBaseline = { gl: await glLive(), render: (await snap()).render };
     await scenarioLanDualPage(browser, context, lanBaseline);
 
+    await scenarioMeasuredRoom(browser, renderer);
+
     // 9. 回標題後最終資源快照
     const endTitle = await snap();
     perf.titleAfterAll = { geometries: endTitle.render.geometries, textures: endTitle.render.textures, gl: await glLive(), heapMB: await heapMB(), heapAtModeSelectBeforeAdvanced: titleHeap };
@@ -1781,48 +1821,50 @@ async function main() {
     console.error(fatal);
     await screenshot('zz-failure').catch(() => {});
   } finally {
-    // 全程錯誤統計
-    const glInvalidOps = [...issues.consoleErrors, ...issues.consoleWarnings].filter((m) => /INVALID_OPERATION/i.test(m));
-    const cspErrors = [...issues.consoleErrors, ...issues.consoleWarnings].filter((m) => /\[CSP\]|Content Security Policy/i.test(m));
-    check('全程零 Console error', issues.consoleErrors.length === 0, issues.consoleErrors.slice(0, 5).join(' | '));
-    check(`全程零 CSP 違規（${APPLY_CSP ? '所有同源 HTML／HEAD 回應套用預覽 CSP' : '未套用 CSP'}）`, cspErrors.length === 0, cspErrors.slice(0, 5).join(' | '));
-    const workerState = page ? await workerSnapshot(page).catch((e) => ({ error: String(e) })) : null;
-    check(
-      '全程零 Worker／Service Worker（Playwright worker／serviceworker 事件、建構攔截、getRegistrations）',
-      issues.workers.length === 0 && issues.serviceWorkers.length === 0 && workerState?.guards && workerState.guards.worker === 0 && workerState.guards.sharedWorker === 0 && workerState.guards.serviceWorkerRegister === 0 && (workerState.registrations === 0 || workerState.registrations === null) && !workerState.controller,
-      { workers: issues.workers, serviceWorkers: issues.serviceWorkers, ...workerState },
-    );
-    check('全程零 WebGL INVALID_OPERATION 錯誤或警告', glInvalidOps.length === 0, glInvalidOps.slice(0, 5).join(' | '));
-    check('全程零未捕獲例外（pageerror）', issues.pageErrors.length === 0, issues.pageErrors.slice(0, 3).join(' | '));
-    check('全程零 404／HTTP ≥ 400', issues.badStatus.length === 0, issues.badStatus.slice(0, 5).join(' | '));
-    check('全程零失敗請求', issues.requestFailed.length === 0, issues.requestFailed.slice(0, 5).join(' | '));
-    check('全程零外部網路請求（僅同源）', issues.external.length === 0, issues.external.slice(0, 5).join(' | '));
-    let lanGuardError = null;
-    const lanGuardState = page
-      ? await page.evaluate(() => window.__e2eLan?.snapshot?.() ?? null).catch((e) => {
-          lanGuardError = String(e?.message ?? e);
-          return null;
-        })
-      : null;
-    check(
-      '全程零 WebAssembly 呼叫與 .wasm 請求（N4）',
-      Boolean(lanGuardState) && lanGuardState.wasmCount === 0 && issues.wasmRequests.length === 0 && !issues.consoleErrors.some((m) => /\[E2E-WASM\]/.test(m)),
-      lanGuardState
-        ? { wasmCount: lanGuardState.wasmCount, wasmRequests: issues.wasmRequests }
-        : { error: lanGuardError ?? 'missing __e2eLan snapshot', wasmRequests: issues.wasmRequests },
-    );
-    check(
-      '全程 RTCPeerConnection 皆 iceServers: [] 且零殘留（N1／N9）',
-      Boolean(lanGuardState) &&
-        lanGuardState.iceServerViolations.length === 0 &&
-        lanGuardState.configs.every((c) => c.iceServersLen === 0 && !c.hasStunTurn) &&
-        lanGuardState.created === lanGuardState.closed,
-      lanGuardState
-        ? { created: lanGuardState.created, closed: lanGuardState.closed, violations: lanGuardState.iceServerViolations }
-        : { error: lanGuardError ?? 'missing __e2eLan snapshot' },
-    );
-    if (EMULATE_PROXY) {
-      check(`同時進行中的請求不超過預覽代理上限（< ${PROXY_MAX_INFLIGHT}），零 429`, proxyStats.rejected429 === 0, proxyStats);
+    if (!ROOM_ONLY) {
+      // 全程錯誤統計
+      const glInvalidOps = [...issues.consoleErrors, ...issues.consoleWarnings].filter((m) => /INVALID_OPERATION/i.test(m));
+      const cspErrors = [...issues.consoleErrors, ...issues.consoleWarnings].filter((m) => /\[CSP\]|Content Security Policy/i.test(m));
+      check('全程零 Console error', issues.consoleErrors.length === 0, issues.consoleErrors.slice(0, 5).join(' | '));
+      check(`全程零 CSP 違規（${APPLY_CSP ? '所有同源 HTML／HEAD 回應套用預覽 CSP' : '未套用 CSP'}）`, cspErrors.length === 0, cspErrors.slice(0, 5).join(' | '));
+      const workerState = page ? await workerSnapshot(page).catch((e) => ({ error: String(e) })) : null;
+      check(
+        '全程零 Worker／Service Worker（Playwright worker／serviceworker 事件、建構攔截、getRegistrations）',
+        issues.workers.length === 0 && issues.serviceWorkers.length === 0 && workerState?.guards && workerState.guards.worker === 0 && workerState.guards.sharedWorker === 0 && workerState.guards.serviceWorkerRegister === 0 && (workerState.registrations === 0 || workerState.registrations === null) && !workerState.controller,
+        { workers: issues.workers, serviceWorkers: issues.serviceWorkers, ...workerState },
+      );
+      check('全程零 WebGL INVALID_OPERATION 錯誤或警告', glInvalidOps.length === 0, glInvalidOps.slice(0, 5).join(' | '));
+      check('全程零未捕獲例外（pageerror）', issues.pageErrors.length === 0, issues.pageErrors.slice(0, 3).join(' | '));
+      check('全程零 404／HTTP ≥ 400', issues.badStatus.length === 0, issues.badStatus.slice(0, 5).join(' | '));
+      check('全程零失敗請求', issues.requestFailed.length === 0, issues.requestFailed.slice(0, 5).join(' | '));
+      check('全程零外部網路請求（僅同源）', issues.external.length === 0, issues.external.slice(0, 5).join(' | '));
+      let lanGuardError = null;
+      const lanGuardState = page
+        ? await page.evaluate(() => window.__e2eLan?.snapshot?.() ?? null).catch((e) => {
+            lanGuardError = String(e?.message ?? e);
+            return null;
+          })
+        : null;
+      check(
+        '全程零 WebAssembly 呼叫與 .wasm 請求（N4）',
+        Boolean(lanGuardState) && lanGuardState.wasmCount === 0 && issues.wasmRequests.length === 0 && !issues.consoleErrors.some((m) => /\[E2E-WASM\]/.test(m)),
+        lanGuardState
+          ? { wasmCount: lanGuardState.wasmCount, wasmRequests: issues.wasmRequests }
+          : { error: lanGuardError ?? 'missing __e2eLan snapshot', wasmRequests: issues.wasmRequests },
+      );
+      check(
+        '全程 RTCPeerConnection 皆 iceServers: [] 且零殘留（N1／N9）',
+        Boolean(lanGuardState) &&
+          lanGuardState.iceServerViolations.length === 0 &&
+          lanGuardState.configs.every((c) => c.iceServersLen === 0 && !c.hasStunTurn) &&
+          lanGuardState.created === lanGuardState.closed,
+        lanGuardState
+          ? { created: lanGuardState.created, closed: lanGuardState.closed, violations: lanGuardState.iceServerViolations }
+          : { error: lanGuardError ?? 'missing __e2eLan snapshot' },
+      );
+      if (EMULATE_PROXY) {
+        check(`同時進行中的請求不超過預覽代理上限（< ${PROXY_MAX_INFLIGHT}），零 429`, proxyStats.rejected429 === 0, proxyStats);
+      }
     }
     if (fatal) check('情境腳本無中斷', false, fatal.split('\n')[0]);
     const failed = checks.filter((c) => !c.ok);

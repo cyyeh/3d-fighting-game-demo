@@ -3,15 +3,16 @@
  * 規則：核心私有資料僅存在 InternalFighter，絕不塞進公開的 FighterState。
  */
 
-import { ARENA_GEOMETRY } from '../types/stage';
+import type { SpawnPose } from '../types/stage';
 import { COMBAT_BASELINE } from '../types/combat';
 import type {
   FighterId,
   FighterMechanicKind,
   FighterMechanicState,
-  FighterState,
+  MultiFighterState as FighterState,
   MoveId,
-  PlayerSlot,
+  TeamId,
+  FighterSlot,
 } from '../types/combat';
 import { CORE_CONSTANTS } from './constants';
 import { FIGHTER_TUNING } from './frameData';
@@ -37,14 +38,14 @@ export interface ProjectileMeta {
   /** flashbang 落地／到期／撞邊後進入爆閃：本 tick 以爆閃半徑判定一次，未命中則於步驟 7 後結束。 */
   detonating: boolean;
   /** 爆閃未命中時的結束原因。 */
-  detonateReason: 'expired' | 'boundary';
+  detonateReason: 'expired' | 'boundary' | 'hit';
   /** cryo_beam 已接觸守方（減速壓住）。 */
   pressing: boolean;
 }
 
 export interface ZoneMeta {
   /** 區域距離上次持續扣血累計幀數（hot_oil、steam_cloud、cryo_field）。 */
-  damageTickCounter: number;
+  damageTickCounters: number[];
 }
 
 export interface InternalFighter {
@@ -56,11 +57,14 @@ export interface InternalFighter {
   readonly executedSpawns: Set<number>;
   hasConnected: boolean;
   hasHit: boolean;
+  comboTarget: FighterSlot | null;
+  lastDamagedBy: FighterSlot | null;
+  concealed: boolean;
   /** 本次出招為機制強化版（主廚滿火候猛火翻炒、外送員強化甩尾）。 */
   enhancedMove: boolean;
   /** 本次出招資源不足（弱化版投射物）。 */
   moveWeak: boolean;
-  ultimateLockedTarget: PlayerSlot | null;
+  ultimateLockedTarget: FighterSlot | null;
   counterTriggered: boolean;
   /** 反制／霸體架式已吸收攻擊並跳幀：本招下一次近戰命中算反擊。 */
   counterArmed: boolean;
@@ -155,17 +159,15 @@ export function createInitialMechanic(fighterId: FighterId): FighterMechanicStat
   };
 }
 
-export function createFighterState(slot: PlayerSlot, fighterId: FighterId): FighterState {
+function createFighterState(slot: FighterSlot, fighterId: FighterId, spawn: SpawnPose, teamId: TeamId | null): FighterState {
   const tuning = FIGHTER_TUNING[fighterId];
-  const spawn = ARENA_GEOMETRY.spawnPoints[slot];
-  const yaw = ARENA_GEOMETRY.spawnFacingYaw[slot];
 
   return {
     slot,
     fighterId,
-    position: { x: spawn.x, y: spawn.y, z: spawn.z },
+    position: { ...spawn.position },
     velocity: { x: 0, y: 0, z: 0 },
-    facingYaw: yaw,
+    facingYaw: spawn.facingYaw,
     grounded: true,
     hp: tuning.maxHp,
     maxHp: tuning.maxHp,
@@ -195,12 +197,16 @@ export function createFighterState(slot: PlayerSlot, fighterId: FighterId): Figh
     zones: [],
     projectiles: [],
     combo: { hits: 0, damage: 0 },
+    targetSlot: null,
+    teamId,
+    eliminated: false,
+    elimination: null,
   };
 }
 
-export function createInternalFighter(slot: PlayerSlot, fighterId: FighterId): InternalFighter {
+export function createInternalFighter(slot: FighterSlot, fighterId: FighterId, spawn: SpawnPose, teamId: TeamId | null): InternalFighter {
   return {
-    state: createFighterState(slot, fighterId),
+    state: createFighterState(slot, fighterId, spawn, teamId),
     inputBuffer: createInputBuffer(),
     activeMoveData: null,
     hitRecords: new Map(),
@@ -208,6 +214,9 @@ export function createInternalFighter(slot: PlayerSlot, fighterId: FighterId): I
     executedSpawns: new Set(),
     hasConnected: false,
     hasHit: false,
+    comboTarget: null,
+    lastDamagedBy: null,
+    concealed: false,
     enhancedMove: false,
     moveWeak: false,
     ultimateLockedTarget: null,
@@ -233,25 +242,20 @@ export function createInternalFighter(slot: PlayerSlot, fighterId: FighterId): I
 }
 
 /** 回合切換重置角色（保留氣量與累加 instanceId）。 */
-export function resetFighterForRound(internal: InternalFighter, preserveMeter: boolean): void {
+export function resetFighterForRound(internal: InternalFighter, spawn: SpawnPose): void {
   const s = internal.state;
   const tuning = FIGHTER_TUNING[s.fighterId];
-  const spawn = ARENA_GEOMETRY.spawnPoints[s.slot];
-  const yaw = ARENA_GEOMETRY.spawnFacingYaw[s.slot];
 
-  s.position.x = spawn.x;
-  s.position.y = spawn.y;
-  s.position.z = spawn.z;
+  s.position.x = spawn.position.x;
+  s.position.y = spawn.position.y;
+  s.position.z = spawn.position.z;
   s.velocity.x = 0;
   s.velocity.y = 0;
   s.velocity.z = 0;
-  s.facingYaw = yaw;
+  s.facingYaw = spawn.facingYaw;
   s.grounded = true;
   s.hp = tuning.maxHp;
   s.maxHp = tuning.maxHp;
-  if (!preserveMeter) {
-    s.meter = 0;
-  }
   s.guard = tuning.maxGuard;
   s.maxGuard = tuning.maxGuard;
 
@@ -288,6 +292,11 @@ export function resetFighterForRound(internal: InternalFighter, preserveMeter: b
   internal.executedSpawns.clear();
   internal.hasConnected = false;
   internal.hasHit = false;
+  internal.comboTarget = null;
+  internal.lastDamagedBy = null;
+  internal.concealed = false;
+  s.eliminated = false;
+  s.elimination = null;
   internal.enhancedMove = false;
   internal.moveWeak = false;
   internal.ultimateLockedTarget = null;
@@ -311,4 +320,21 @@ export function resetFighterForRound(internal: InternalFighter, preserveMeter: b
   internal.lastMoveWorld.z = 0;
   internal.projectileMeta.clear();
   internal.zoneMeta.clear();
+}
+
+/** 保留欄位順序與至少兩個元素的契約。 */
+export function mapSlots<T, U>(
+  source: readonly [T, T, ...T[]],
+  map: (value: T, slot: FighterSlot) => U,
+): [U, U, ...U[]] {
+  const result: [U, U, ...U[]] = [map(source[0], 0), map(source[1], 1)];
+  for (let slot = 2; slot < source.length; slot++) result.push(map(source[slot]!, slot as FighterSlot));
+  return result;
+}
+
+export function isOpponent(attacker: InternalFighter, defender: InternalFighter): boolean {
+  const source = attacker.state;
+  const target = defender.state;
+  return source.slot !== target.slot && !target.eliminated &&
+    (source.teamId == null || source.teamId !== target.teamId);
 }

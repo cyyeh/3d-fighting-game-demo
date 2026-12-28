@@ -3,6 +3,7 @@
  */
 
 import {
+  DEFAULT_TARGET_SWITCH_BINDINGS,
   INPUT_BUTTONS,
   STANDARD_GAMEPAD_BUTTON,
   neutralInput,
@@ -14,6 +15,7 @@ import type {
   PlayerInputProvider,
   PlayerInputSource,
   PlayerInputState,
+  TargetSwitchBindings,
 } from '../types/input';
 import { nextButtonState } from './edges';
 import type { GamepadButtonLike, InputEnv } from './keyboard';
@@ -38,6 +40,7 @@ export function createGamepadProvider(
   source: Extract<PlayerInputSource, { kind: 'gamepad' }>,
   layout: GamepadLayout,
   env: InputEnv,
+  targetSwitch: TargetSwitchBindings['gamepad'] = DEFAULT_TARGET_SWITCH_BINDINGS.gamepad,
 ): PlayerInputProvider {
   const prevHeld: Record<InputButton, boolean> = {
     light: false,
@@ -51,7 +54,13 @@ export function createGamepadProvider(
     dash: false,
   };
 
+  let previousNext = false;
+  let previousPrev = false;
+  let stickArmed = true;
   const resetPrevHeld = (): void => {
+    previousNext = false;
+    previousPrev = false;
+    stickArmed = true;
     for (const btn of INPUT_BUTTONS) {
       prevHeld[btn] = false;
     }
@@ -116,11 +125,25 @@ export function createGamepadProvider(
         prevHeld[btn] = nowHeld;
       }
 
+      const axis = gp.axes[targetSwitch.stickAxis] ?? 0;
+      const next = targetSwitch.next.some((idx) => isGamepadButtonDown(gp.buttons[idx], idx, layout.triggerThreshold));
+      const prev = targetSwitch.prev.some((idx) => isGamepadButtonDown(gp.buttons[idx], idx, layout.triggerThreshold));
+      if (Math.abs(axis) <= targetSwitch.stickRelease) stickArmed = true;
+      const flicked = stickArmed && Math.abs(axis) >= targetSwitch.stickThreshold;
+      if (flicked) stickArmed = false;
+      const targetCycle = next && !previousNext ? 1
+        : prev && !previousPrev ? -1
+        : flicked ? axis > 0 ? 1 : -1
+        : undefined;
+      previousNext = next;
+      previousPrev = prev;
+
       return {
         tick,
         move: { x: mx, y: my },
         buttons,
         source: 'gamepad',
+        ...(targetCycle === undefined ? {} : { targetCycle }),
       };
     },
     dispose(): void {

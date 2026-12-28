@@ -16,10 +16,10 @@ export function createInputProvider(
   switch (source.kind) {
     case 'keyboard': {
       const layout = inputConfig.keyboardLayouts[source.layoutId];
-      return createKeyboardProvider(source, layout, env);
+      return createKeyboardProvider(source, layout, env, inputConfig.targetSwitch?.keyboard);
     }
     case 'gamepad':
-      return createGamepadProvider(source, inputConfig.gamepad, env);
+      return createGamepadProvider(source, inputConfig.gamepad, env, inputConfig.targetSwitch?.gamepad);
     case 'touch':
       if (!env.touch) {
         throw new Error('createInputProvider: source kind "touch" requires env.touch (createTouchController).');

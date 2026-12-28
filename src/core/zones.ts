@@ -6,15 +6,16 @@
  * - 每位擁有者同類區域最多 1 個，新的取代舊的（先發舊區 `zone_end` 再發新區 `zone_spawn`）。
  * - 區域只作用於擁有者的對手；新增區域對躺地、起身無敵與其他無敵中的對手不生效，且只作用於地面上的對手。
  * - 區域持續傷害一律**不發 `hit` 事件**（只扣 hp）；狀態施加照常發 `status_applied`。
- * - arc_coil 脈衝時刻可由公開狀態推得：`elapsed = totalFrames − remainingFrames`，
- *   `elapsed ≥ 20 且 (elapsed − 20) % 45 === 0` 即該 tick 脈衝。
+ * - 2P arc_coil 脈衝時刻可由公開狀態推得：`elapsed = totalFrames − remainingFrames`，
+ *   `elapsed ≥ 20 且 (elapsed − 20) % 45 === 0` 即該 tick 脈衝。多人改依受擊者個別累計暴露幀數。
  */
 
-import type { CombatEvent, GroundZoneKind, GroundZoneState, MatchPhase, Vec3 } from '../types/combat';
+import type { FighterSlot, MultiCombatEvent as CombatEvent, GroundZoneKind, GroundZoneState, MatchPhase, Vec3 } from '../types/combat';
+
 import { ARENA_GEOMETRY } from '../types/stage';
 import { enterAction, isReactionAction } from './actions';
 import { CORE_CONSTANTS } from './constants';
-import type { InternalFighter } from './fighter';
+import { isOpponent, type InternalFighter } from './fighter';
 import { isDefenderUnhittable } from './hitDetection';
 import { horizontalDistance } from './math';
 import { onChefOilDamageTick } from './mechanics';
@@ -107,7 +108,7 @@ export function spawnGroundZone(
     remainingFrames: durationFrames,
     totalFrames: durationFrames,
   });
-  owner.zoneMeta.set(id, { damageTickCounter: 0 });
+  owner.zoneMeta.set(id, { damageTickCounters: [] });
 
   if (kind === 'smoke_screen') {
     owner.smokeCounterFrames = CORE_CONSTANTS.SMOKE_COUNTER_BUFF_FRAMES;
@@ -125,8 +126,8 @@ export function spawnGroundZone(
   });
 }
 
-/** arc_coil 本 tick 是否脈衝（以公開狀態推得，AI／VFX 可用同式預測）。 */
-export function isArcCoilPulseFrame(zone: Pick<GroundZoneState, 'totalFrames' | 'remainingFrames'>): boolean {
+/** 2P arc_coil 本 tick 是否脈衝（以公開狀態推得）。 */
+export function isArcCoilPulseFrame(zone: Pick<GroundZoneState<FighterSlot>, 'totalFrames' | 'remainingFrames'>): boolean {
   const elapsed = zone.totalFrames - zone.remainingFrames;
   return (
     elapsed >= CORE_CONSTANTS.ARC_COIL_FIRST_PULSE &&
@@ -135,9 +136,10 @@ export function isArcCoilPulseFrame(zone: Pick<GroundZoneState, 'totalFrames' | 
 }
 
 /** 區域持續扣血（套用 fortify 減傷；不發 hit 事件）。 */
-function applyZoneDamage(opponent: InternalFighter, amount: number): void {
+function applyZoneDamage(owner: InternalFighter, opponent: InternalFighter, amount: number): void {
   const opp = opponent.state;
   const dmg = Math.max(1, Math.round(amount * incomingDamageFactor(opp)));
+  if (opp.hp > 0) opponent.lastDamagedBy = owner.state.slot;
   opp.hp = Math.max(0, opp.hp - dmg);
 }
 
@@ -147,7 +149,7 @@ function applyZoneDamage(opponent: InternalFighter, amount: number): void {
  */
 function applyArcCoilPulse(owner: InternalFighter, opponent: InternalFighter, tick: number, events: CombatEvent[]): void {
   const opp = opponent.state;
-  applyZoneDamage(opponent, CORE_CONSTANTS.ARC_COIL_PULSE_DAMAGE);
+  applyZoneDamage(owner, opponent, CORE_CONSTANTS.ARC_COIL_PULSE_DAMAGE);
   if (hasStatus(opp, 'super_armor')) return;
   const frames = CORE_CONSTANTS.ARC_COIL_PARALYSIS_FRAMES;
   if (!isReactionAction(opp.action.state) && opp.action.state !== 'victory' && opp.action.state !== 'defeat') {
@@ -163,60 +165,61 @@ function applyArcCoilPulse(owner: InternalFighter, opponent: InternalFighter, ti
 /** 步驟 6：更新所有地面區域計時、狀態與持續扣血（區域持續傷害不發 hit 事件）。 */
 export function updateGroundZones(
   owner: InternalFighter,
-  opponent: InternalFighter,
+  fighters: readonly InternalFighter[],
   phase: MatchPhase,
   tick: number,
   events: CombatEvent[],
 ): void {
   const f = owner.state;
-  const opp = opponent.state;
-
   for (let i = f.zones.length - 1; i >= 0; i--) {
     const zone = f.zones[i];
     if (!zone) continue;
     const meta = owner.zoneMeta.get(zone.id);
 
-    if (phase === 'fighting') {
-      if (zone.kind === 'hot_oil') {
-        const inside =
-          opp.grounded &&
-          horizontalDistance(opp.position, zone.position) <= zone.radius &&
-          opp.hp > 0;
+    zone.remainingFrames -= 1;
+    if (phase === 'fighting' && zone.kind !== 'smoke_screen') {
+      for (const opponent of fighters) {
+        if (!isOpponent(owner, opponent)) continue;
+        const opp = opponent.state;
+        const counters = meta?.damageTickCounters;
 
-        if (inside) {
-          applyStatusEffect(
-            opp,
-            'burn_slow',
-            CORE_CONSTANTS.HOT_OIL_BURN_SLOW_FRAMES,
-            CORE_CONSTANTS.HOT_OIL_BURN_SLOW_MAGNITUDE,
-            f.slot,
-            tick,
-            events,
-          );
-
-          if (meta && opp.invulnerableFrames === 0 && !opponent.juggleInvulnerable) {
-            meta.damageTickCounter += 1;
-            if (meta.damageTickCounter >= CORE_CONSTANTS.HOT_OIL_DAMAGE_INTERVAL) {
-              meta.damageTickCounter = 0;
-              // SPEC §6.5 & §11：區域持續傷害不發 hit 事件（避免渲染誤播受擊）
-              applyZoneDamage(opponent, CORE_CONSTANTS.HOT_OIL_DAMAGE);
-              onChefOilDamageTick(owner, tick, events);
+        if (zone.kind === 'hot_oil') {
+          const inside =
+            opp.grounded && opp.hp > 0 &&
+            horizontalDistance(opp.position, zone.position) <= zone.radius;
+          if (inside) {
+            applyStatusEffect(
+              opp,
+              'burn_slow',
+              CORE_CONSTANTS.HOT_OIL_BURN_SLOW_FRAMES,
+              CORE_CONSTANTS.HOT_OIL_BURN_SLOW_MAGNITUDE,
+              f.slot,
+              tick,
+              events,
+            );
+            if (counters && opp.invulnerableFrames === 0 && !opponent.juggleInvulnerable &&
+              advanceDamageCounter(counters, opp.slot, CORE_CONSTANTS.HOT_OIL_DAMAGE_INTERVAL)) {
+              applyZoneDamage(owner, opponent, CORE_CONSTANTS.HOT_OIL_DAMAGE);
+              if (!f.eliminated) onChefOilDamageTick(owner, tick, events);
+            }
+          } else if (counters) {
+            counters[opp.slot] = 0;
+          }
+        } else if (zone.kind === 'arc_coil') {
+          const affected = isOpponentAffectedByZone(opponent, zone) && opp.action.state !== 'guard';
+          if (fighters.length === 2) {
+            if (affected && isArcCoilPulseFrame(zone)) applyArcCoilPulse(owner, opponent, tick, events);
+          } else if (counters) {
+            const exposure = affected ? (counters[opp.slot] ?? 0) + 1 : 0;
+            counters[opp.slot] = exposure;
+            if (exposure >= CORE_CONSTANTS.ARC_COIL_FIRST_PULSE &&
+              (exposure - CORE_CONSTANTS.ARC_COIL_FIRST_PULSE) % CORE_CONSTANTS.ARC_COIL_PULSE_INTERVAL === 0) {
+              applyArcCoilPulse(owner, opponent, tick, events);
             }
           }
-        } else if (meta) {
-          meta.damageTickCounter = 0;
+        } else {
+          updateExpansionZone(owner, opponent, zone, tick, events);
         }
-      } else if (zone.kind !== 'smoke_screen') {
-        updateExpansionZone(owner, opponent, zone, tick, events);
-      }
-    }
-
-    zone.remainingFrames -= 1;
-
-    // arc_coil 脈衝於遞減後判定（elapsed = totalFrames − remainingFrames 與公開狀態一致）
-    if (phase === 'fighting' && zone.kind === 'arc_coil' && isArcCoilPulseFrame(zone)) {
-      if (isOpponentAffectedByZone(opponent, zone) && opp.action.state !== 'guard') {
-        applyArcCoilPulse(owner, opponent, tick, events);
       }
     }
 
@@ -234,8 +237,14 @@ export function updateGroundZones(
   }
 }
 
+function advanceDamageCounter(counters: number[], slot: FighterSlot, interval: number): boolean {
+  const next = (counters[slot] ?? 0) + 1;
+  counters[slot] = next === interval ? 0 : next;
+  return next === interval;
+}
+
 /** 新增區域的作用條件：對手在地面、在區內、未 KO，且非躺地／無敵／浮空無敵。 */
-function isOpponentAffectedByZone(opponent: InternalFighter, zone: GroundZoneState): boolean {
+function isOpponentAffectedByZone(opponent: InternalFighter, zone: GroundZoneState<FighterSlot>): boolean {
   const opp = opponent.state;
   if (!opp.grounded || opp.hp <= 0) return false;
   if (horizontalDistance(opp.position, zone.position) > zone.radius) return false;
@@ -245,13 +254,13 @@ function isOpponentAffectedByZone(opponent: InternalFighter, zone: GroundZoneSta
 function updateExpansionZone(
   owner: InternalFighter,
   opponent: InternalFighter,
-  zone: GroundZoneState,
+  zone: GroundZoneState<FighterSlot>,
   tick: number,
   events: CombatEvent[],
 ): void {
   const f = owner.state;
   const opp = opponent.state;
-  const meta = owner.zoneMeta.get(zone.id);
+  const counters = owner.zoneMeta.get(zone.id)?.damageTickCounters;
   const affected = isOpponentAffectedByZone(opponent, zone);
 
   switch (zone.kind) {
@@ -271,14 +280,11 @@ function updateExpansionZone(
 
     case 'steam_cloud':
       // 擁有者在區內時對手失去面向追蹤（movement.ts）；對手在區內每 20 幀扣 2 hp
-      if (affected && meta) {
-        meta.damageTickCounter += 1;
-        if (meta.damageTickCounter >= CORE_CONSTANTS.STEAM_CLOUD_DAMAGE_INTERVAL) {
-          meta.damageTickCounter = 0;
-          applyZoneDamage(opponent, CORE_CONSTANTS.STEAM_CLOUD_DAMAGE);
+      if (counters) {
+        if (!affected) counters[opp.slot] = 0;
+        else if (advanceDamageCounter(counters, opp.slot, CORE_CONSTANTS.STEAM_CLOUD_DAMAGE_INTERVAL)) {
+          applyZoneDamage(owner, opponent, CORE_CONSTANTS.STEAM_CLOUD_DAMAGE);
         }
-      } else if (meta) {
-        meta.damageTickCounter = 0;
       }
       break;
 
@@ -293,15 +299,11 @@ function updateExpansionZone(
           tick,
           events,
         );
-        if (meta) {
-          meta.damageTickCounter += 1;
-          if (meta.damageTickCounter >= CORE_CONSTANTS.CRYO_FIELD_DAMAGE_INTERVAL) {
-            meta.damageTickCounter = 0;
-            applyZoneDamage(opponent, CORE_CONSTANTS.CRYO_FIELD_DAMAGE);
-          }
+        if (counters && advanceDamageCounter(counters, opp.slot, CORE_CONSTANTS.CRYO_FIELD_DAMAGE_INTERVAL)) {
+          applyZoneDamage(owner, opponent, CORE_CONSTANTS.CRYO_FIELD_DAMAGE);
         }
-      } else if (meta) {
-        meta.damageTickCounter = 0;
+      } else if (counters) {
+        counters[opp.slot] = 0;
       }
       break;
 

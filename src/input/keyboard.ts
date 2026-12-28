@@ -2,7 +2,8 @@
  * 鍵盤輸入提供者：支援單人與雙人同鍵盤分區、按下鎖存、斜向正規化與失焦清空（SPEC §8）。
  */
 
-import { INPUT_BUTTONS } from '../types/input';
+import type { TargetCycle } from '../types/combat';
+import { DEFAULT_TARGET_SWITCH_BINDINGS, INPUT_BUTTONS } from '../types/input';
 import type {
   ButtonState,
   InputButton,
@@ -11,6 +12,7 @@ import type {
   PlayerInputProvider,
   PlayerInputSource,
   PlayerInputState,
+  TargetSwitchBindings,
 } from '../types/input';
 import { nextButtonState } from './edges';
 import type { TouchController } from './touch';
@@ -58,6 +60,7 @@ export function createKeyboardProvider(
   source: Extract<PlayerInputSource, { kind: 'keyboard' }>,
   layout: KeyboardLayout,
   env: InputEnv,
+  targetSwitch: TargetSwitchBindings['keyboard'] = DEFAULT_TARGET_SWITCH_BINDINGS.keyboard,
 ): PlayerInputProvider {
   const boundKeys = new Set<KeyCode>([
     ...layout.move.up,
@@ -65,6 +68,8 @@ export function createKeyboardProvider(
     ...layout.move.left,
     ...layout.move.right,
     ...layout.pause,
+    ...targetSwitch.next,
+    ...targetSwitch.prev,
   ]);
 
   const codeToButtons = new Map<KeyCode, InputButton[]>();
@@ -82,6 +87,7 @@ export function createKeyboardProvider(
 
   const pressedCodes = new Set<KeyCode>();
   const latchedButtons = new Set<InputButton>();
+  let latchedTarget: TargetCycle | undefined;
   const prevHeld: Record<InputButton, boolean> = {
     light: false,
     heavy: false,
@@ -111,6 +117,11 @@ export function createKeyboardProvider(
         }
       }
     }
+    if (targetSwitch.next.includes(code) && !isAnyPressed(targetSwitch.next, pressedCodes)) {
+      latchedTarget = 1;
+    } else if (targetSwitch.prev.includes(code) && !isAnyPressed(targetSwitch.prev, pressedCodes)) {
+      latchedTarget = -1;
+    }
     pressedCodes.add(code);
   };
 
@@ -124,6 +135,7 @@ export function createKeyboardProvider(
   const clearAll = (): void => {
     pressedCodes.clear();
     latchedButtons.clear();
+    latchedTarget = undefined;
   };
 
   const onVisibilityChange = (rawEvent: Event): void => {
@@ -167,11 +179,14 @@ export function createKeyboardProvider(
       }
       latchedButtons.clear();
 
+      const targetCycle = latchedTarget;
+      latchedTarget = undefined;
       return {
         tick,
         move: { x: mx, y: my },
         buttons,
         source: 'keyboard',
+        ...(targetCycle === undefined ? {} : { targetCycle }),
       };
     },
     dispose(): void {

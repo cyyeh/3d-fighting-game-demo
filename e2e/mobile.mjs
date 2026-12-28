@@ -64,6 +64,7 @@ import {
   LAN_CHROMIUM_ARGS,
   LAN_RAW_IP_ARG,
   LanWebRtcConnectError,
+  RoomPageResourceError,
   PREVIEW_CSP,
   auditLanDisconnect,
   auditLanLobby,
@@ -75,6 +76,25 @@ import {
   lanPauseResume,
   peerFromPage,
   scanFallbackInit,
+  auditCrowdHud,
+  auditMobileBackdrop,
+  auditRoomLayout,
+  auditSpectatorBar,
+  auditStandings,
+  auditTargetSwitch,
+  createLanKeyboardBot,
+  disbandRoom,
+  lanSelect,
+  openRoomPeers,
+  roomAssemble,
+  roomFight,
+  roomLineup,
+  roomDisconnect,
+  roomPairSeat,
+  roomPageResourceError,
+  roomRotate,
+  roomSelect,
+  roomSetRole,
 } from './lanAudit.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -324,6 +344,19 @@ const uncovered = [];
 const lanGuardSamples = [];
 const timeline = [];
 
+function recordLanGuards(device, snap, error = null) {
+  lanGuardSamples.push({
+    device,
+    ok: Boolean(snap),
+    error,
+    wasmCount: snap?.wasmCount ?? null,
+    created: snap?.created ?? null,
+    closed: snap?.closed ?? null,
+    iceServerViolations: snap?.iceServerViolations ?? null,
+    configsOk: snap ? snap.configs.every((c) => c.iceServersLen === 0 && !c.hasStunTurn) : false,
+  });
+}
+
 function recordUncovered(area, reason, detail = {}) {
   uncovered.push({ device: currentDevice || 'global', area, reason, detail });
 }
@@ -396,17 +429,24 @@ async function probeRenderer(browser) {
 async function launchBrowser() {
   if (ENGINE === 'webkit') {
     const browser = await webkit.launch({ headless: !HEADED });
-    const renderer = await probeRenderer(browser);
-    return { browser, renderer, gpu: Boolean(renderer && !/swiftshader|llvmpipe/i.test(renderer)) };
+    try {
+      const renderer = await probeRenderer(browser);
+      return { browser, renderer, gpu: Boolean(renderer && !/swiftshader|llvmpipe/i.test(renderer)) };
+    } catch (error) {
+      await browser.close().catch(() => {});
+      throw error;
+    }
   }
   if (GPU_MODE !== 'swiftshader') {
+    let candidate;
     try {
-      const browser = await chromium.launch({ headless: !HEADED, args: [...GPU_ARGS, ...COMMON_ARGS] });
-      const renderer = await probeRenderer(browser);
-      if (renderer && !/swiftshader/i.test(renderer)) return { browser, renderer, gpu: true };
-      await browser.close();
-    } catch {
-      /* 退回軟體算繪 */
+      candidate = await chromium.launch({ headless: !HEADED, args: [...GPU_ARGS, ...COMMON_ARGS] });
+      const renderer = await probeRenderer(candidate);
+      if (renderer && !/swiftshader|llvmpipe|software/i.test(renderer)) return { browser: candidate, renderer, gpu: true };
+      throw new Error(`硬體 WebGL 不可用（renderer=${renderer ?? 'null'}）`);
+    } catch (error) {
+      await candidate?.close().catch(() => {});
+      if (GPU_MODE === 'hardware') throw error;
     }
   }
   const browser = await chromium.launch({ headless: !HEADED, args: COMMON_ARGS });
@@ -583,16 +623,7 @@ class Session {
           guardError = String(e?.message ?? e);
           return null;
         });
-      lanGuardSamples.push({
-        device: this.dev.label,
-        ok: Boolean(snap),
-        error: guardError,
-        wasmCount: snap?.wasmCount ?? null,
-        created: snap?.created ?? null,
-        closed: snap?.closed ?? null,
-        iceServerViolations: snap?.iceServerViolations ?? null,
-        configsOk: snap ? snap.configs.every((c) => c.iceServersLen === 0 && !c.hasStunTurn) : false,
-      });
+      recordLanGuards(this.dev.label, snap, guardError);
     }
     await this.context.close().catch(() => {});
   }
@@ -1387,6 +1418,20 @@ async function checkPortraitOverlayOnTop(s) {
 }
 
 /** R3：390×844 直向標題零溢位（h1 不超出容器與視口、頁面無橫向捲動）。 */
+async function checkBlockingRoomPortrait(peer) {
+  const overlay = await peer.page.locator('.ui-portrait-overlay.is-blocking:not(.is-hidden)').evaluate((node) => {
+    const card = node.querySelector('.ui-portrait-card');
+    const box = card.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+    return {
+      onTop: card.contains(hit), dismiss: Boolean(node.querySelector('.ui-portrait-dismiss')?.getClientRects().length),
+      text: card.querySelector('.ui-portrait-title')?.textContent?.trim(),
+    };
+  });
+  check('T2 直向對戰引導位於上層且隱藏選單略過鈕', overlay.onTop && !overlay.dismiss && Boolean(overlay.text), overlay);
+  await auditRoomLayout(peer, check, 'T2 直向提示', ['.ui-portrait-overlay.is-blocking .ui-portrait-card']);
+}
+
 async function checkPortraitTitleR3(s) {
   const r = await s.page.evaluate(() => {
     const h = document.querySelector('.ui-screen-title .ui-title-heading');
@@ -2859,7 +2904,7 @@ async function runLanCrossRatio(browser, s) {
       startSyncSegment('match-2-rematch', h2, g2);
     } else if (preUlt.screen !== 'battle' || (preUlt.timerFrames ?? 0) < 1500) {
       await sampleSync('match-1-before-restart');
-      await auditLanDisconnect(guest, host, check, { label: '跨比例必殺前重開新局離房', mode: 'leave' });
+      await auditLanDisconnect(guest, host, check, { label: '跨比例必殺前重開新局離房', mode: 'host_leave' });
       await guest.tap('[data-lan-action="reset"]');
       await guest.waitFor((x) => x.screen === 'lan_lobby' && x.lan?.lobbyStep === 'choose', 'guest reset for ult', 5000);
       await enterCrossRatioBattle('跨比例雙頁(必殺新局)', false);
@@ -2912,7 +2957,7 @@ async function runLanCrossRatio(browser, s) {
     );
 
     // 斷線收尾
-    const disc = await auditLanDisconnect(guest, host, check, { label: '跨比例斷線（房主離開）', mode: 'leave' });
+    const disc = await auditLanDisconnect(guest, host, check, { label: '跨比例斷線（房主離開）', mode: 'host_leave' });
 
     // 加入方由失敗面板返回大廳 → 返回模式 → 返回標題，並確認 N9（created === closed）
     await guest.tap('[data-lan-action="reset"]');
@@ -3183,6 +3228,310 @@ async function runTablet(browser, id) {
 // 主流程
 // ---------------------------------------------------------------------------
 
+const ROOM_MOBILE_IDS = ['landscape', 'short', 'portrait', 'tablet', 'tablet-android'];
+const ROOM_MOBILE_OPTIONS = {
+  engine: ENGINE, applyCsp: APPLY_CSP, emulateProxy: EMULATE_PROXY,
+  proxyMaxInflight: PROXY_MAX_INFLIGHT, latencyMs: PROXY_ASSET_LATENCY_MS,
+};
+
+async function finalizeMobileRoomPeer(peer) {
+  const lan = await finalizePeer(peer, check);
+  recordLanGuards(peer.label, lan);
+}
+
+function roomMobileDevice(id) {
+  const { label, viewport, deviceScaleFactor, userAgent, safeArea } = DEVICES[id];
+  return { label: `房間 ${label}`, viewport, dpr: deviceScaleFactor, userAgent, safeArea, isMobile: true, hasTouch: true };
+}
+
+async function auditMobileRoomLobby(host, guests, report) {
+  const members = [host, ...guests];
+  const pairing = await roomAssemble(host, guests, check, {
+    label: `T1 ${host.label}`, onUncovered: (entry) => recordUncovered('room.N2', entry.reason, entry),
+    async onOffer() {
+      await auditRoomLayout(host, check, `${host.label} 配對面板`,
+        ['[data-lan-pairing-seat]', '[data-lan-qr]', '[data-lan-code-input]'], { scrollable: true });
+      await auditMobileBackdrop(host, check, `${host.label} 配對面板`);
+    },
+  });
+  await checkCtaReachable(host, 'T1 滿席大廳', '開始選角 →');
+  const rows = await host.page.locator('[data-lan-seat]').evaluateAll((nodes) => {
+    const scrolls = [];
+    for (let parent = nodes[0]?.parentElement; parent; parent = parent.parentElement) {
+      if (parent.scrollHeight > parent.clientHeight) scrolls.push([parent, parent.scrollTop]);
+    }
+    const rows = nodes.map((node) => {
+      node.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+      const rect = node.getBoundingClientRect();
+      const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return { seat: Number(node.dataset.lanSeat), inView: rect.top >= -1 && rect.bottom <= innerHeight + 1,
+        hit: node.contains(hit) };
+    });
+    for (const [element, top] of scrolls) element.scrollTop = top;
+    return rows;
+  });
+  check('T1 大廳名冊 8 席均可見或可縱向捲動到達', rows.length === 8 && rows.every((row) => row.inView && row.hit), rows);
+  await auditRoomLayout(host, check, 'T1 滿席名冊與操作列',
+    ['[data-lan-seat]', '[data-lan-format]', '[data-lan-counts]', '[data-lan-lineup-issue]', '[data-lan-action="start-select"]'],
+    { scrollable: true });
+  await auditMobileBackdrop(host, check, `${host.label} 8 席大廳`);
+  for (const guest of guests) await roomSetRole(guest, 'spectator');
+  const blocked = await host.waitFor((s) => s.lan.room.lineupIssue === 'too_few_fighters', 'T1 身分切換後開戰阻擋', 1000);
+  const issue = await host.page.locator('[data-lan-lineup-issue]').isVisible();
+  check('T1 改為一人參戰時名冊提示清楚並停用開戰', issue && !blocked.lan.room.canStart &&
+    await host.page.locator('[data-lan-action="start-select"]').isDisabled());
+  report.lobbies[host.label] = pairing;
+  await disbandRoom(host, members, check);
+  await Promise.all(members.map(finalizeMobileRoomPeer));
+}
+
+async function auditRoomTouchStick(peer, host) {
+  const rect = await peer.page.locator('.ui-touch-stick-zone').boundingBox();
+  if (!rect) throw new Error('T2 參戰搖桿未顯示');
+  const { x, y, width, height } = rect;
+  const center = { x: x + width / 2, y: y + height / 2 };
+  const pointer = { ...center, id: 1 };
+  const moved = { ...pointer, x: center.x + 45 };
+  const from = (await host.snap()).fighterDetail[1];
+  const dispatch = async (type, point) => {
+    if (peer.cdp) {
+      await peer.cdp.send('Input.dispatchTouchEvent', { type, touchPoints: point ? [point] : [] });
+    } else {
+      await peer.page.evaluate(({ type, point }) => {
+        const node = document.querySelector('.ui-touch-stick-zone');
+        const event = { touchStart: 'pointerdown', touchMove: 'pointermove', touchEnd: 'pointerup' }[type];
+        node.dispatchEvent(new PointerEvent(event, {
+          pointerId: 1, pointerType: 'touch', bubbles: true, cancelable: true,
+          clientX: point?.x, clientY: point?.y, buttons: type === 'touchEnd' ? 0 : 1,
+        }));
+      }, { type, point });
+    }
+  };
+  await dispatch('touchStart', pointer);
+  try {
+    await dispatch('touchMove', moved);
+    const state = await host.waitFor((s) => Math.hypot(s.fighterDetail[1].x - from.x, s.fighterDetail[1].z - from.z) > 0.05,
+      'T2 房主看到行動席 1 觸控位移', 1500, 16);
+    check('T2 844×390 真實觸控拖曳驅動房主的席 1 位移',
+      state.fighterDetail[1].action === 'move', state.fighterDetail[1].action);
+  } finally {
+    await dispatch('touchEnd');
+  }
+}
+
+async function runMobileRoomBattle(browser, report) {
+  const measurement = {};
+  try {
+    // Both devices stay connected across the role swap, each on its own GPU process.
+    for (const id of ['landscape', 'tablet-android']) {
+      measurement[id] = await launchBrowser();
+    }
+    report.measurement = {
+      isolated: true, rawIp: LAN_RAW_IP,
+      renderers: Object.fromEntries(Object.entries(measurement).map(([id, value]) => [id, value.renderer])),
+    };
+    await scenarioMobileRoomBattle(browser, report, measurement);
+  } finally {
+    await Promise.all(Object.values(measurement).map(({ browser: device }) => device.close()));
+  }
+}
+
+async function scenarioMobileRoomBattle(browser, report, measurement) {
+  const ids = ['landscape', 'short', 'tablet', 'tablet-android', 'portrait'];
+  const peers = await openRoomPeers(browser, `${ORIGIN}/`, [
+    {}, ...ids.map((id) => ({ ...roomMobileDevice(id), browser: measurement[id]?.browser })),
+    { light: true }, { light: true },
+  ], ROOM_MOBILE_OPTIONS);
+  const [host, landscape, short, tablet, android, portrait] = peers;
+  check('B3 兩個量測視口各佔一個瀏覽器，其他成員共用陪測瀏覽器',
+    landscape.ctx.browser() === measurement.landscape.browser && android.ctx.browser() === measurement['tablet-android'].browser &&
+    new Set([browser, landscape.ctx.browser(), android.ctx.browser()]).size === 3 &&
+    [landscape, android].every((peer) => peer.ctx.browser().contexts().flatMap((ctx) => ctx.pages()).length === 1) &&
+    [host, short, tablet, portrait, ...peers.slice(6)].every((peer) => peer.ctx.browser() === browser));
+  const fighters1 = [0, 1, 2, 3, 6, 7];
+  const fighters2 = [0, 4, 6, 7];
+  const stageId = 'coffee_roastery';
+  // 採同場地及相同職業組合，比較同一頁的 2P 與多人 GPU 資源。
+  const picks = ['chef', 'firefighter', 'barista', 'boxer', 'firefighter', 'chef', 'mechanic', 'chef'];
+  const budget = { avgFps: 30, p95Ms: FRAME_P95_BUDGET_MS, calls: 80, triangles: 250000 };
+  const onUncovered = (entry) => recordUncovered('room.N2', entry.reason, entry);
+  const botsFor = (seats) => new Map(seats.map((seat) =>
+    [peers[seat], createLanKeyboardBot(peers[seat], undefined, 30 + seat, { aggressive: true })]));
+  try {
+    report.baseline = {};
+    for (const actor of [landscape, android]) {
+      await lanConnect(host, actor, { check, label: `B1 ${actor.label}`, testWrongRole: false, onUncovered });
+      await lanSelect(host, actor, check, { hostFighter: picks[0], guestFighter: picks[1], stageId });
+      const bots = new Map([host, actor].map((peer, index) =>
+        [peer, createLanKeyboardBot(peer, index, 51 + index, { aggressive: true })]));
+      const baseline = await roomFight(host, [host, actor], check, {
+        durationMs: 6400, bots, checkSync: false, measure: { peer: actor, label: `B1 ${actor.label}`, baseline: true },
+      });
+      report.baseline[actor.label] = baseline.render;
+      await auditLanDisconnect(host, actor, check, { label: `B1 回房間 ${actor.label}` });
+    }
+    report.pairing = await roomAssemble(host, peers.slice(1), check, { label: 'T2', onUncovered });
+    await roomLineup(host, peers, check, { fighters: fighters1 });
+    await roomSelect(host, peers, check, { picks, stageId, label: 'T2 第 1 局' });
+    for (const peer of [landscape, short, tablet, android]) await auditCrowdHud(peer, check);
+    await auditTargetSwitch(landscape, host, check, { via: 'touch' });
+    await auditRoomTouchStick(landscape, host);
+    const menuStart = (await host.snap()).tick;
+    await short.tap('.hud-pause-trigger');
+    await short.page.locator('.ui-pause-overlay:not(.is-hidden)').waitFor({ state: 'visible' });
+    await auditMobileBackdrop(short, check, 'T2 行動暫停選單');
+    check('T2 行動加入方暫停不暫停房主', (await host.snap()).tick > menuStart && !(await host.snap()).paused);
+    await short.tap(short.page.getByRole('button', { name: '繼續對戰', exact: true }));
+    await auditSpectatorBar(android, check);
+    const portraitGate = portrait.page.locator('.ui-portrait-overlay:not(.is-hidden)');
+    if (await portraitGate.isVisible()) {
+      await checkBlockingRoomPortrait(portrait);
+      const before = (await host.snap()).tick;
+      await host.waitFor((s) => s.tick > before + 15, '直向引導不阻塞房間', 2000);
+      check('T2 直向引導期間房主持續模擬', !(await host.snap()).paused);
+    }
+    await portrait.page.setViewportSize({ width: 844, height: 390 });
+    await portraitGate.waitFor({ state: 'hidden', timeout: 5000 });
+    await auditCrowdHud(portrait, check);
+    await auditSpectatorBar(portrait, check);
+    await portrait.page.setViewportSize(DEVICES.portrait.viewport);
+    report.crowd = await roomFight(host, peers, check, {
+      durationMs: 6400, bots: botsFor(fighters1), label: 'T2 第 1 局',
+      measure: { peer: landscape, label: 'B3 844×390 六人', baseline2p: report.baseline[landscape.label], budget },
+    });
+    const complete = await roomFight(host, peers, check, {
+      durationMs: 135000, bots: botsFor(fighters1), checkSync: false, label: 'T2 第 1 局完整對戰',
+    });
+    report.firstMatch = complete;
+    if (complete.lostPeers.length) {
+      check('T2 賽後輪替需要全體成員持續連線', false, complete.lostPeers);
+      return;
+    }
+    report.standings = await auditStandings(peers, check, { label: 'T2 六人結算' });
+    for (const peer of [landscape, short, tablet, android, portrait]) {
+      await auditRoomLayout(peer, check, `${peer.label} 結算與賽後輪替`,
+        ['[data-lan-standing]', '[data-lan-action="role-fighter"]', '[data-lan-action="role-spectator"]'], { scrollable: true });
+      await auditMobileBackdrop(peer, check, `${peer.label} 結算`);
+    }
+    await roomRotate(host, peers, check, {
+      roles: { 1: 'spectator', 2: 'spectator', 3: 'spectator', 4: 'fighter' }, decision: 'reselect_fighters',
+    });
+    await roomSelect(host, peers, check, { picks, stageId, label: 'T2 第 2 局' });
+    for (const peer of [landscape, short, tablet, android]) await auditCrowdHud(peer, check);
+    await auditSpectatorBar(landscape, check);
+    report.squad = await roomFight(host, peers, check, {
+      durationMs: 6400, bots: botsFor(fighters2), label: 'T2 第 2 局',
+      measure: { peer: android, label: 'B3 1024×768 四人', baseline2p: report.baseline[android.label], budget },
+    });
+    await disbandRoom(host, peers, check);
+    await Promise.all(peers.map(finalizeMobileRoomPeer));
+  } catch (error) {
+    throw roomPageResourceError(error, peers, browser);
+  } finally {
+    await Promise.all(peers.map((peer) => peer.close()));
+  }
+}
+
+async function runWebKitRoomSubset(browser, measurementBrowser, report) {
+  const url = `${ORIGIN}/`;
+  const peers = await openRoomPeers(browser, url, [
+    {}, { ...roomMobileDevice('landscape'), browser: measurementBrowser }, { light: true },
+  ], ROOM_MOBILE_OPTIONS);
+  const [host, phone, companion] = peers;
+  const onUncovered = (entry) => recordUncovered('room.N2', entry.reason, entry);
+  const picks = ['chef', 'firefighter', 'boxer'];
+  const stageId = 'coffee_roastery';
+  try {
+    check('T3 行動量測頁使用獨立瀏覽器', phone.ctx.browser() === measurementBrowser &&
+      measurementBrowser.contexts().flatMap((ctx) => ctx.pages()).length === 1 &&
+      [host, companion].every((peer) => peer.ctx.browser() === browser));
+    report.webkitSubset = { pairing: await roomAssemble(host, [phone, companion], check, {
+      label: 'T3 三頁子集', onUncovered, testPairing: false,
+    }) };
+    await roomSelect(host, peers, check, { picks, stageId, label: 'T3 三人參戰' });
+    await auditCrowdHud(phone, check);
+    const bots = new Map(peers.map((peer, index) =>
+      [peer, createLanKeyboardBot(peer, index, 29 + index, { aggressive: true })]));
+    report.webkitSubset.fight = await roomFight(host, peers, check, {
+      durationMs: 6400, bots, label: 'T3 三頁快照',
+      measure: { peer: phone, label: 'T3 三頁 WebKit 行動 low', budget: {
+        avgFps: 30, p95Ms: FRAME_P95_BUDGET_MS, calls: 80, triangles: 250000,
+      } },
+    });
+    await roomDisconnect(host, companion, check);
+    await roomDisconnect(host, phone, check, { survivors: [host] });
+    await roomRotate(host, [host], check, { decision: 'return_room' });
+    await roomPairSeat(host, phone, 1, { check, label: 'T3 回補行動席', onUncovered });
+    await roomPairSeat(host, companion, 2, { check, label: 'T3 回補陪測席', onUncovered });
+    await roomLineup(host, peers, check, { fighters: [0, 2] });
+    await roomSelect(host, peers, check, { picks, stageId, label: 'T3 兩人參戰與行動觀戰' });
+    await auditSpectatorBar(phone, check);
+    await auditMobileBackdrop(phone, check, 'T3 WebKit 行動觀戰');
+    await disbandRoom(host, peers, check);
+    await Promise.all(peers.map(finalizeMobileRoomPeer));
+  } finally {
+    await Promise.all(peers.map((peer) => peer.close()));
+  }
+}
+
+async function runMobileRooms(browser) {
+  const report = { lobbies: {}, coverage: 'pending' };
+  perf.room = report;
+  const url = `${ORIGIN}/`;
+  if (ENGINE === 'webkit') {
+    const probe = await browser.newPage();
+    let rtcAvailable;
+    try {
+      rtcAvailable = await probe.evaluate(() => typeof RTCPeerConnection === 'function');
+    } finally {
+      await probe.close();
+    }
+    if (!rtcAvailable) {
+      recordUncovered('room', 'WebKit 沒有 RTCPeerConnection，無法執行八頁或三頁房間');
+      report.coverage = 'unavailable';
+      return;
+    }
+  }
+  try {
+    for (const id of ROOM_MOBILE_IDS) {
+      currentDevice = DEVICES[id].label;
+      log(`T1 8 席大廳：${currentDevice}`);
+      const [host, ...guests] = await openRoomPeers(browser, url, [
+        roomMobileDevice(id), ...Array.from({ length: 7 }, () => ({ light: true })),
+      ], ROOM_MOBILE_OPTIONS);
+      try {
+        await auditMobileRoomLobby(host, guests, report);
+      } catch (error) {
+        throw roomPageResourceError(error, [host, ...guests], browser);
+      } finally {
+        await Promise.all([host, ...guests].map((peer) => peer.close()));
+      }
+    }
+    currentDevice = 'T2 跨裝置多人';
+    await runMobileRoomBattle(browser, report);
+    report.coverage = uncovered.some((entry) => entry.area.startsWith('room')) ? 'partial' : 'full';
+  } catch (error) {
+    if (ENGINE !== 'webkit' || !(error instanceof RoomPageResourceError)) {
+      report.coverage = 'failed';
+      throw error;
+    }
+    recordUncovered('room', `WebKit 八頁房間資源不足，從三頁子集續測：${String(error.cause).split('\n')[0]}`);
+    report.coverage = 'partial';
+    currentDevice = 'T3 WebKit 三頁子集';
+    await browser.close().catch(() => {});
+    const subsetBrowser = await webkit.launch({ headless: !HEADED });
+    let measurement;
+    try {
+      measurement = await launchBrowser();
+      await runWebKitRoomSubset(subsetBrowser, measurement.browser, report);
+    } finally {
+      await Promise.all([subsetBrowser.close(), measurement?.browser.close()]);
+    }
+  } finally {
+    currentDevice = '';
+  }
+}
+
 async function main() {
   mkdirSync(ART, { recursive: true });
   const server = await startPreview();
@@ -3228,6 +3577,7 @@ async function main() {
     tablet: () => runTablet(browser, 'tablet'),
     'tablet-android': () => runTablet(browser, 'tablet-android'),
     install: () => runInstallMatrix(browser),
+    room: () => runMobileRooms(browser),
   };
   const selected = ONLY.length ? ONLY : Object.keys(runs);
   const fatal = [];
@@ -3306,7 +3656,7 @@ async function main() {
     if (failed.length) console.log(`失敗項目：\n${failed.map((c) => `  - ${c.name} ${c.detail}`).join('\n')}`);
     await browser.close().catch(() => {});
     cleanupServer();
-    process.exitCode = failed.length === 0 ? 0 : 1;
+    process.exitCode = failed.length > 0 ? 1 : uncovered.some((entry) => entry.area.startsWith('room')) ? 2 : 0;
   }
 }
 

@@ -480,3 +480,24 @@ describe('createInputProvider：觸控來源', () => {
     expect(controller.readStick().x).toBeCloseTo(0.5, 9);
   });
 });
+
+it('latches touch target selection and cycling until poll, and clears them when disabled', () => {
+  const controller = createTouchController();
+  const provider = createTouchProvider(controller);
+  controller.targetCycle(-1);
+  controller.targetSelect(0);
+  expect(provider.poll(1)).toMatchObject({ targetSelect: 0 });
+  expect(provider.poll(2).targetCycle).toBeUndefined();
+  controller.targetCycle(1);
+  expect(provider.poll(3).targetCycle).toBe(1);
+  expect(provider.poll(4).targetCycle).toBeUndefined();
+  controller.targetSelect(7);
+  controller.setEnabled(false);
+  controller.targetCycle(-1);
+  controller.setEnabled(true);
+  const afterResume = provider.poll(5);
+  expect(afterResume.targetSelect).toBeUndefined();
+  expect(afterResume.targetCycle).toBeUndefined();
+  provider.dispose();
+  controller.dispose();
+});

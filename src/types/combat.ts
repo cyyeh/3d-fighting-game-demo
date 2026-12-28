@@ -9,6 +9,11 @@
  * - 角色以腳底為原點；`facingYaw`（弧度）繞 +Y 旋轉，yaw = 0 面向 +Z，
  *   前方向量 = (sin(yaw), 0, cos(yaw))，與 Three.js `Object3D.rotation.y` 一致。
  * - 時間以固定 60 Hz 模擬「幀（tick）」為單位；1 幀 = 1/60 秒。
+ *
+ * 2–8 人擴充（docs/lan-8p-spec.md §2）：與欄位相關的狀態／事件型別帶泛型參數
+ * `S extends FighterSlot = PlayerSlot`。省略參數 = 既有 2P 型別（精確雙元組、欄位 0 | 1），
+ * 既有 2P 渲染／UI／遊戲層零改動；2–8 人模組改用 `<FighterSlot>`（至少 2 項的變長元組）。
+ * `X<PlayerSlot>` 一律可指派給 `X<FighterSlot>`，2–8 人消費端可直接吃 2P 狀態。
  */
 
 import type { PlayerInputState } from './input';
@@ -132,6 +137,163 @@ export type AIDifficulty = (typeof AI_DIFFICULTIES)[number];
 export type PlayerSlot = 0 | 1;
 export const PLAYER_SLOTS = [0, 1] as const satisfies readonly PlayerSlot[];
 
+// ---------------------------------------------------------------------------
+// 2–8 人：參戰者欄位、隊伍、對戰格式與房間席位（docs/lan-8p-spec.md §1–§2）
+// ---------------------------------------------------------------------------
+
+/**
+ * 2–8 人對局的參戰者欄位（0 起算，0 / 1 與 PlayerSlot 相同）。
+ * 房間對局依「參戰席位由小到大」排定欄位：房主參戰時恆為 0。
+ */
+export type FighterSlot = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
+export const FIGHTER_SLOTS = [0, 1, 2, 3, 4, 5, 6, 7] as const satisfies readonly FighterSlot[];
+
+/** 房間總人數上限（房主 + 最多 7 位加入方）。 */
+export const MAX_ROOM_PLAYERS = 8;
+/** 開戰最少參戰人數。 */
+export const MIN_BATTLE_FIGHTERS = 2;
+/** 同場格鬥上限。 */
+export const MAX_BATTLE_FIGHTERS = 8;
+/** 觀戰上限（= 房間上限 − 最少參戰人數）。 */
+export const MAX_ROOM_SPECTATORS = MAX_ROOM_PLAYERS - MIN_BATTLE_FIGHTERS;
+
+export function isFighterSlot(value: unknown): value is FighterSlot {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < MAX_BATTLE_FIGHTERS;
+}
+
+/** 分隊：0 = A 隊（左半環出生）、1 = B 隊（右半環出生）。 */
+export type TeamId = 0 | 1;
+export const TEAM_IDS = [0, 1] as const satisfies readonly TeamId[];
+
+/**
+ * 對戰格式（房主於大廳選定）：
+ * - ffa：自由大亂鬥，最後存活者勝出（2 人時即經典 1v1／BO3）。
+ * - team_2v2／team_3v3／team_4v4：兩隊各 N 人、同隊免誤傷，任一隊全滅即結算。
+ */
+export const BATTLE_FORMATS = ['ffa', 'team_2v2', 'team_3v3', 'team_4v4'] as const;
+export type BattleFormat = (typeof BATTLE_FORMATS)[number];
+export type TeamBattleFormat = Exclude<BattleFormat, 'ffa'>;
+
+/** 分隊格式每隊人數。 */
+export const TEAM_FORMAT_SIZE: Readonly<Record<TeamBattleFormat, 2 | 3 | 4>> = {
+  team_2v2: 2,
+  team_3v3: 3,
+  team_4v4: 4,
+};
+
+export function isTeamFormat(format: BattleFormat): format is TeamBattleFormat {
+  return format !== 'ffa';
+}
+
+/** 格式允許的參戰人數（含端點）。ffa = 2..8；team_NvN = 恰好 2N。 */
+export function battleFighterRange(format: BattleFormat): { readonly min: number; readonly max: number } {
+  if (format === 'ffa') return { min: MIN_BATTLE_FIGHTERS, max: MAX_BATTLE_FIGHTERS };
+  const n = TEAM_FORMAT_SIZE[format] * 2;
+  return { min: n, max: n };
+}
+
+export type BattleLineupIssue =
+  | 'too_few_fighters'
+  | 'too_many_fighters'
+  | 'teams_required'
+  | 'teams_unexpected'
+  | 'team_size_mismatch';
+
+/**
+ * 開戰前名單檢查（大廳開戰鈕、房主 match_start 前、核心 reset 前共用）。
+ * `teams` 依 FighterSlot 索引；ffa 必須為 null／省略，分隊格式長度須等於人數且兩隊各 N 人。
+ * 回傳 null = 合法。
+ */
+export function validateBattleLineup(
+  format: BattleFormat,
+  fighterCount: number,
+  teams?: readonly TeamId[] | null,
+): BattleLineupIssue | null {
+  const range = battleFighterRange(format);
+  if (!Number.isInteger(fighterCount) || fighterCount < range.min) return 'too_few_fighters';
+  if (fighterCount > range.max) return 'too_many_fighters';
+  if (format === 'ffa') return teams == null ? null : 'teams_unexpected';
+  if (teams == null) return 'teams_required';
+  if (teams.length !== fighterCount) return 'team_size_mismatch';
+  const size = TEAM_FORMAT_SIZE[format];
+  let a = 0;
+  let b = 0;
+  for (const t of teams) {
+    if (t === 0) a += 1;
+    else if (t === 1) b += 1;
+    else return 'team_size_mismatch';
+  }
+  return a === size && b === size ? null : 'team_size_mismatch';
+}
+
+/**
+ * 依格式與人數的預設回合規則：
+ * - 2 人（ffa）= DEFAULT_MATCH_RULES（BO3、60 秒，與既有 1v1 完全相同）
+ * - 3–8 人 ffa = 單回合定勝負（roundsToWin 1）、99 秒
+ * - 分隊 = BO3（roundsToWin 2）、99 秒
+ */
+export function defaultMatchRulesFor(format: BattleFormat, fighterCount: number): MatchRules {
+  if (format === 'ffa' && fighterCount <= MIN_BATTLE_FIGHTERS) {
+    return { roundsToWin: DEFAULT_MATCH_RULES.roundsToWin, roundTimeSeconds: DEFAULT_MATCH_RULES.roundTimeSeconds };
+  }
+  return { roundsToWin: format === 'ffa' ? 1 : 2, roundTimeSeconds: 99 };
+}
+
+/** 房間席位（0 = 房主；1–7 = 加入方，各自一條往房主的 WebRTC 連線）。與 FighterSlot 為不同概念。 */
+export type RoomSeatIndex = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
+export const ROOM_SEAT_INDICES = [0, 1, 2, 3, 4, 5, 6, 7] as const satisfies readonly RoomSeatIndex[];
+/** 房主席位。 */
+export const ROOM_HOST_SEAT = 0 as const satisfies RoomSeatIndex;
+/** 加入方席位（1–7，房主最多同時維護 7 條連線）。 */
+export type GuestSeatIndex = Exclude<RoomSeatIndex, 0>;
+export const GUEST_SEAT_INDICES = [1, 2, 3, 4, 5, 6, 7] as const satisfies readonly GuestSeatIndex[];
+
+/** 房間成員身分：參戰或觀戰（開局前與賽後可自由切換）。 */
+export type RoomRole = 'fighter' | 'spectator';
+
+/**
+ * 同步模式：
+ * - lockstep：房間恰 2 人且皆參戰（房主 + 1 位加入方）→ 沿用既有 2P 固定延遲 Lockstep。
+ * - host_snapshot：其餘情形（3–8 人參戰或有任何觀戰者、或房主觀戰）→ 房主權威 60 Hz 模擬 + 快照廣播。
+ */
+export type RoomSyncMode = 'lockstep' | 'host_snapshot';
+
+export function roomSyncModeFor(memberCount: number, fighterSeats: readonly RoomSeatIndex[]): RoomSyncMode {
+  return memberCount === 2 && fighterSeats.length === 2 && fighterSeats.includes(ROOM_HOST_SEAT)
+    ? 'lockstep'
+    : 'host_snapshot';
+}
+
+/** 參戰席位 → FighterSlot：依席位由小到大排序後的索引（回傳依 FighterSlot 索引的席位清單）。 */
+export function seatsByFighterSlot(fighterSeats: readonly RoomSeatIndex[]): RoomSeatIndex[] {
+  return [...fighterSeats].sort((x, y) => x - y);
+}
+
+/**
+ * 依欄位集合決定的「每欄位一項」清單：2P（S = PlayerSlot）為精確雙元組；
+ * 2–8 人（S = FighterSlot）為至少 2 項的變長元組，`noUncheckedIndexedAccess` 下索引 0 / 1 仍為 T。
+ */
+export type SlotTuple<T, S extends FighterSlot = PlayerSlot> = [S] extends [PlayerSlot] ? [T, T] : [T, T, ...T[]];
+export type ReadonlySlotTuple<T, S extends FighterSlot = PlayerSlot> = [S] extends [PlayerSlot]
+  ? readonly [T, T]
+  : readonly [T, T, ...T[]];
+
+/** 淘汰原因：ko = 回合中血量歸零（3+ 人或分隊）；disconnect = 非房主斷線／心跳逾時（SimulationInput.forfeits）。 */
+export type EliminationReason = 'ko' | 'disconnect';
+
+export interface EliminationInfo<S extends FighterSlot = PlayerSlot> {
+  /** 淘汰發生的模擬幀。 */
+  tick: number;
+  reason: EliminationReason;
+  /** 本回合名次（1 起算；同幀淘汰者並列，取該區間最佳名次）。 */
+  placement: number;
+  /** 最後造成傷害者（擊殺公告用）；斷線或無法歸屬為 null。 */
+  by: S | null;
+}
+
+/** 手動切換鎖定目標：+1 = 下一位、-1 = 上一位（依 FighterSlot 循環，略過無效目標）。 */
+export type TargetCycle = -1 | 1;
+
 /** 每個欄位由人類或 AI 操控。PvE 預設 P1 = human、P2 = ai。 */
 export type ControllerKind = 'human' | 'ai';
 
@@ -229,14 +391,14 @@ export const STATUS_EFFECT_KINDS = [
  */
 export type StatusEffectKind = (typeof STATUS_EFFECT_KINDS)[number];
 
-export interface StatusEffectState {
+export interface StatusEffectState<S extends FighterSlot = PlayerSlot> {
   kind: StatusEffectKind;
   remainingFrames: number;
   totalFrames: number;
   /** 效果強度（例：緩速 0.3 = 移速 -30%；腎上腺素 0.2 = 攻速 +20%）。 */
   magnitude: number;
   /** 施加者。自我強化時等於自身欄位。 */
-  source: PlayerSlot;
+  source: S;
 }
 
 export const FIGHTER_MECHANIC_KINDS = [
@@ -290,11 +452,11 @@ export const GROUND_ZONE_KINDS = [
  */
 export type GroundZoneKind = (typeof GROUND_ZONE_KINDS)[number];
 
-export interface GroundZoneState {
+export interface GroundZoneState<S extends FighterSlot = PlayerSlot> {
   /** 對局內唯一遞增 ID，供 VFX 綁定生命週期。 */
   id: number;
   kind: GroundZoneKind;
-  owner: PlayerSlot;
+  owner: S;
   /** 區域中心（y 恆為 0）。 */
   position: Vec3;
   radius: number;
@@ -321,10 +483,10 @@ export const PROJECTILE_KINDS = [
  */
 export type ProjectileKind = (typeof PROJECTILE_KINDS)[number];
 
-export interface ProjectileState {
+export interface ProjectileState<S extends FighterSlot = PlayerSlot> {
   id: number;
   kind: ProjectileKind;
-  owner: PlayerSlot;
+  owner: S;
   position: Vec3;
   velocity: Vec3;
   /** 碰撞半徑（公尺）。 */
@@ -374,8 +536,8 @@ export interface ComboState {
   damage: number;
 }
 
-export interface FighterState {
-  slot: PlayerSlot;
+export interface FighterState<S extends FighterSlot = PlayerSlot> {
+  slot: S;
   fighterId: FighterId;
   /** 腳底原點世界座標；水平距離場地中心不得超過 ARENA_GEOMETRY.combatRadius。 */
   position: Vec3;
@@ -398,13 +560,22 @@ export interface FighterState {
   stunFrames: number;
   /** 無敵剩餘幀數（起身保護、特定招式起手）。 */
   invulnerableFrames: number;
-  statusEffects: StatusEffectState[];
+  statusEffects: StatusEffectState<S>[];
   mechanic: FighterMechanicState;
   /** 本角色擁有、仍存在的地面區域。 */
-  zones: GroundZoneState[];
+  zones: GroundZoneState<S>[];
   /** 本角色擁有、仍存在的投射物。 */
-  projectiles: ProjectileState[];
+  projectiles: ProjectileState<S>[];
   combo: ComboState;
+  // ---- 2–8 人擴充（選用；新核心一律填寫，含 2 人對局。docs/lan-8p-spec.md §3） ----
+  /** 目前鎖定目標；null = 無有效目標（對手全數淘汰）。2 人對局恆為對手。 */
+  targetSlot?: S | null;
+  /** 隊伍；ffa 為 null。 */
+  teamId?: TeamId | null;
+  /** 已淘汰：不再碰撞、受擊、被鎖定、接受輸入；回合重置時清除。2 人 KO 結算不設此旗標。 */
+  eliminated?: boolean;
+  /** 淘汰資訊；存活為 null。 */
+  elimination?: EliminationInfo<S> | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -433,34 +604,42 @@ export const COMBAT_BASELINE = {
   wakeupInvulnerableFrames: 30,
 } as const;
 
-export interface MatchConfig {
+export interface MatchConfig<S extends FighterSlot = PlayerSlot> {
   mode: GameMode;
   /** 僅 PvE 有效；PvP 為 null。 */
   aiDifficulty: AIDifficulty | null;
-  controllers: readonly [ControllerKind, ControllerKind];
-  /** 允許同角色對戰（鏡像戰由渲染層切換 alternate 材質變體）。 */
-  fighters: readonly [FighterId, FighterId];
+  controllers: ReadonlySlotTuple<ControllerKind, S>;
+  /** 允許同角色對戰（鏡像戰由渲染層切換 alternate 材質變體）。2–8 人時長度 = 參戰人數。 */
+  fighters: ReadonlySlotTuple<FighterId, S>;
   stageId: StageId;
   rules: MatchRules;
   /** 決定性亂數種子（核心與 AI 不得使用 Math.random）。 */
   seed: number;
+  /** 選用：對戰格式；省略 = 'ffa'（2 人即經典 1v1）。 */
+  format?: BattleFormat;
+  /** 選用：依 FighterSlot 索引的隊伍；分隊格式必填、ffa 必須省略或 null（見 validateBattleLineup）。 */
+  teams?: ReadonlySlotTuple<TeamId, S> | null;
 }
 
 export type MatchPhase = 'round_intro' | 'fighting' | 'ko' | 'round_end' | 'match_end';
 
 export type RoundEndReason = 'ko' | 'double_ko' | 'timeout';
 
-export interface RoundResult {
+export interface RoundResult<S extends FighterSlot = PlayerSlot> {
   /** 1 起算。 */
   round: number;
-  /** null = 平手。 */
-  winner: PlayerSlot | null;
+  /** null = 平手；分隊格式恆為 null（改讀 winnerTeam）。 */
+  winner: S | null;
   reason: RoundEndReason;
-  remainingHp: readonly [number, number];
+  remainingHp: ReadonlySlotTuple<number, S>;
+  /** 選用（新核心一律填寫）：本回合名次，依 FighterSlot 索引，1 起算、並列同名次。 */
+  placements?: ReadonlySlotTuple<number, S>;
+  /** 選用：分隊格式勝隊；平手或 ffa 為 null。 */
+  winnerTeam?: TeamId | null;
 }
 
-export interface MatchState {
-  config: MatchConfig;
+export interface MatchState<S extends FighterSlot = PlayerSlot> {
+  config: MatchConfig<S>;
   /** 對局累計模擬幀。 */
   tick: number;
   phase: MatchPhase;
@@ -469,16 +648,24 @@ export interface MatchState {
   /** 目前回合（1 起算）。 */
   round: number;
   roundTimerFrames: number;
-  roundWins: [number, number];
-  results: RoundResult[];
-  fighters: [FighterState, FighterState];
-  /** 僅 phase = 'match_end' 時有值；null = 尚未結束或平手。 */
-  winner: PlayerSlot | null;
+  /** 依 FighterSlot 索引的回合勝場（分隊：勝隊每位成員各 +1）。 */
+  roundWins: SlotTuple<number, S>;
+  results: RoundResult<S>[];
+  fighters: SlotTuple<FighterState<S>, S>;
+  /** 僅 phase = 'match_end' 時有值；null = 尚未結束或平手。分隊格式恆為 null（改讀 winnerTeam）。 */
+  winner: S | null;
   /**
    * 建議的呈現時間倍率（KO 慢動作 < 1）。核心本身仍以固定 tick 前進，
    * 由整合層依此倍率調整每個渲染幀推進的 tick 數。
    */
   timeScale: number;
+  // ---- 2–8 人擴充（選用；新核心一律填寫。docs/lan-8p-spec.md §3.6） ----
+  /** 本場最終名次（依 FighterSlot 索引，1 起算、可並列）；match_end 前為 null。 */
+  placements?: SlotTuple<number, S> | null;
+  /** 分隊格式兩隊回合勝場；ffa 為 null。 */
+  teamRoundWins?: [number, number] | null;
+  /** 分隊格式勝隊（僅 match_end 有值）；ffa、平手或尚未結束為 null。 */
+  winnerTeam?: TeamId | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -510,25 +697,25 @@ interface CombatEventBase {
 }
 
 /** 出招開始（揮空音效、武器拖尾起點）。 */
-export interface MoveStartEvent extends CombatEventBase {
+export interface MoveStartEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'move_start';
-  slot: PlayerSlot;
+  slot: S;
   moveId: MoveId;
 }
 
 /** 攻擊判定首次生效（無論是否命中；用於砸地塵煙、噴火、水柱起點等）。 */
-export interface AttackActiveEvent extends CombatEventBase {
+export interface AttackActiveEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'attack_active';
-  slot: PlayerSlot;
+  slot: S;
   moveId: MoveId;
   /** 判定中心世界座標。 */
   position: Vec3;
 }
 
-export interface HitEvent extends CombatEventBase {
+export interface HitEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'hit';
-  attacker: PlayerSlot;
-  defender: PlayerSlot;
+  attacker: S;
+  defender: S;
   moveId: MoveId | null;
   source: HitSource;
   /** 接觸點世界座標（打擊火花位置）。 */
@@ -543,10 +730,10 @@ export interface HitEvent extends CombatEventBase {
   feedback: ImpactFeedback;
 }
 
-export interface GuardEvent extends CombatEventBase {
+export interface GuardEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'guard';
-  attacker: PlayerSlot;
-  defender: PlayerSlot;
+  attacker: S;
+  defender: S;
   moveId: MoveId | null;
   position: Vec3;
   guardDamage: number;
@@ -554,130 +741,130 @@ export interface GuardEvent extends CombatEventBase {
   feedback: ImpactFeedback;
 }
 
-export interface GuardBreakEvent extends CombatEventBase {
+export interface GuardBreakEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'guard_break';
   /** 被破防者。 */
-  slot: PlayerSlot;
+  slot: S;
   position: Vec3;
   feedback: ImpactFeedback;
 }
 
-export interface SuperArmorAbsorbEvent extends CombatEventBase {
+export interface SuperArmorAbsorbEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'super_armor_absorb';
-  slot: PlayerSlot;
+  slot: S;
   position: Vec3;
   damage: number;
 }
 
-export interface KnockdownEvent extends CombatEventBase {
+export interface KnockdownEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'knockdown';
-  slot: PlayerSlot;
+  slot: S;
   position: Vec3;
 }
 
-export interface WakeupEvent extends CombatEventBase {
+export interface WakeupEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'wakeup';
-  slot: PlayerSlot;
+  slot: S;
   invulnerableFrames: number;
 }
 
-export interface DashEvent extends CombatEventBase {
+export interface DashEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'dash';
-  slot: PlayerSlot;
+  slot: S;
   position: Vec3;
   direction: Vec3;
 }
 
-export interface JumpEvent extends CombatEventBase {
+export interface JumpEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'jump';
-  slot: PlayerSlot;
+  slot: S;
   position: Vec3;
 }
 
-export interface LandEvent extends CombatEventBase {
+export interface LandEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'land';
-  slot: PlayerSlot;
+  slot: S;
   position: Vec3;
   /** 被擊飛後重摔落地。 */
   hard: boolean;
 }
 
 /** 被擊飛撞上場地邊界（半徑 12m 圓）。 */
-export interface BoundaryImpactEvent extends CombatEventBase {
+export interface BoundaryImpactEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'boundary_impact';
-  slot: PlayerSlot;
+  slot: S;
   position: Vec3;
   /** 指向場地中心的邊界法線。 */
   normal: Vec3;
   feedback: ImpactFeedback;
 }
 
-export interface ProjectileSpawnEvent extends CombatEventBase {
+export interface ProjectileSpawnEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'projectile_spawn';
   projectileId: number;
-  owner: PlayerSlot;
+  owner: S;
   kind: ProjectileKind;
   position: Vec3;
   direction: Vec3;
 }
 
-export interface ProjectileEndEvent extends CombatEventBase {
+export interface ProjectileEndEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'projectile_end';
   projectileId: number;
-  owner: PlayerSlot;
+  owner: S;
   kind: ProjectileKind;
   position: Vec3;
   reason: 'hit' | 'guarded' | 'expired' | 'boundary';
 }
 
-export interface ZoneSpawnEvent extends CombatEventBase {
+export interface ZoneSpawnEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'zone_spawn';
   zoneId: number;
-  owner: PlayerSlot;
+  owner: S;
   kind: GroundZoneKind;
   position: Vec3;
   radius: number;
   durationFrames: number;
 }
 
-export interface ZoneEndEvent extends CombatEventBase {
+export interface ZoneEndEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'zone_end';
   zoneId: number;
-  owner: PlayerSlot;
+  owner: S;
   kind: GroundZoneKind;
 }
 
-export interface StatusAppliedEvent extends CombatEventBase {
+export interface StatusAppliedEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'status_applied';
-  slot: PlayerSlot;
+  slot: S;
   status: StatusEffectKind;
   durationFrames: number;
-  source: PlayerSlot;
+  source: S;
 }
 
-export interface StatusEndedEvent extends CombatEventBase {
+export interface StatusEndedEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'status_ended';
-  slot: PlayerSlot;
+  slot: S;
   status: StatusEffectKind;
 }
 
-export interface MechanicEvent extends CombatEventBase {
+export interface MechanicEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'mechanic';
-  slot: PlayerSlot;
+  slot: S;
   mechanic: FighterMechanicKind;
   /** full = 量表滿、depleted = 歸零、activated / deactivated = 強化開關。 */
   change: 'full' | 'depleted' | 'activated' | 'deactivated';
 }
 
-export interface MeterFullEvent extends CombatEventBase {
+export interface MeterFullEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'meter_full';
-  slot: PlayerSlot;
+  slot: S;
 }
 
 /** 必殺技發動（整合層可切換演出鏡頭）。 */
-export interface UltimateStartEvent extends CombatEventBase {
+export interface UltimateStartEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'ultimate_start';
-  slot: PlayerSlot;
+  slot: S;
   moveId: MoveId;
   /** 建議演出鏡頭長度（幀）。 */
   cinematicFrames: number;
@@ -694,13 +881,16 @@ export interface RoundFightEvent extends CombatEventBase {
   round: number;
 }
 
-export interface KoEvent extends CombatEventBase {
+export interface KoEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'ko';
   round: number;
-  /** null = 雙方同時 KO。 */
-  winner: PlayerSlot | null;
-  loser: PlayerSlot | null;
+  /** null = 雙方同時 KO（2–8 人：最後存活者同幀全滅；分隊格式恆為 null，改讀 winnerTeam）。 */
+  winner: S | null;
+  /** 造成本回合結算的被 KO 者；多人同幀時取最小欄位。 */
+  loser: S | null;
   position: Vec3;
+  /** 選用：分隊勝隊；ffa 或全滅平手為 null。 */
+  winnerTeam?: TeamId | null;
 }
 
 export interface TimeUpEvent extends CombatEventBase {
@@ -715,51 +905,83 @@ export interface SlowMotionEvent extends CombatEventBase {
   durationFrames: number;
 }
 
-export interface RoundEndEvent extends CombatEventBase {
+export interface RoundEndEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'round_end';
-  result: RoundResult;
+  result: RoundResult<S>;
 }
 
-export interface MatchEndEvent extends CombatEventBase {
+export interface MatchEndEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
   type: 'match_end';
-  winner: PlayerSlot | null;
-  roundWins: readonly [number, number];
+  winner: S | null;
+  roundWins: ReadonlySlotTuple<number, S>;
+  /** 選用（新核心一律填寫）：本場最終名次，同 MatchState.placements。 */
+  placements?: ReadonlySlotTuple<number, S>;
+  /** 選用：分隊勝隊；ffa 或平手為 null。 */
+  winnerTeam?: TeamId | null;
 }
 
-export type CombatEvent =
-  | MoveStartEvent
-  | AttackActiveEvent
-  | HitEvent
-  | GuardEvent
-  | GuardBreakEvent
-  | SuperArmorAbsorbEvent
-  | KnockdownEvent
-  | WakeupEvent
-  | DashEvent
-  | JumpEvent
-  | LandEvent
-  | BoundaryImpactEvent
-  | ProjectileSpawnEvent
-  | ProjectileEndEvent
-  | ZoneSpawnEvent
-  | ZoneEndEvent
-  | StatusAppliedEvent
-  | StatusEndedEvent
-  | MechanicEvent
-  | MeterFullEvent
-  | UltimateStartEvent
+/**
+ * 2–8 人：參戰者被淘汰（3+ 人或分隊的回合中 KO，或任何人數的斷線 forfeits）。
+ * 決定回合勝負的最後一次 KO 另發 `ko` + `slow_motion`；中途淘汰不觸發全場慢動作。
+ */
+export interface EliminatedEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
+  type: 'eliminated';
+  slot: S;
+  reason: EliminationReason;
+  placement: number;
+  by: S | null;
+  position: Vec3;
+}
+
+/** 2–8 人：鎖定目標改變（回合中；回合開始的初始指派不發事件）。2 人對局不發。 */
+export interface TargetChangedEvent<S extends FighterSlot = PlayerSlot> extends CombatEventBase {
+  type: 'target_changed';
+  slot: S;
+  /** null = 已無有效目標。 */
+  target: S | null;
+  /** auto = 目標淘汰／遮蔽後自動重鎖；manual = 輸入 targetCycle／targetSelect。 */
+  reason: 'auto' | 'manual';
+}
+
+export type CombatEvent<S extends FighterSlot = PlayerSlot> =
+  | MoveStartEvent<S>
+  | AttackActiveEvent<S>
+  | HitEvent<S>
+  | GuardEvent<S>
+  | GuardBreakEvent<S>
+  | SuperArmorAbsorbEvent<S>
+  | KnockdownEvent<S>
+  | WakeupEvent<S>
+  | DashEvent<S>
+  | JumpEvent<S>
+  | LandEvent<S>
+  | BoundaryImpactEvent<S>
+  | ProjectileSpawnEvent<S>
+  | ProjectileEndEvent<S>
+  | ZoneSpawnEvent<S>
+  | ZoneEndEvent<S>
+  | StatusAppliedEvent<S>
+  | StatusEndedEvent<S>
+  | MechanicEvent<S>
+  | MeterFullEvent<S>
+  | UltimateStartEvent<S>
   | RoundStartEvent
   | RoundFightEvent
-  | KoEvent
+  | KoEvent<S>
   | TimeUpEvent
   | SlowMotionEvent
-  | RoundEndEvent
-  | MatchEndEvent;
+  | RoundEndEvent<S>
+  | MatchEndEvent<S>
+  | EliminatedEvent<S>
+  | TargetChangedEvent<S>;
 
 export type CombatEventType = CombatEvent['type'];
 
-/** 依 type 取出事件型別，例：`CombatEventOf<'hit'>`。 */
-export type CombatEventOf<T extends CombatEventType> = Extract<CombatEvent, { type: T }>;
+/** 依 type 取出事件型別，例：`CombatEventOf<'hit'>`、`CombatEventOf<'hit', FighterSlot>`。 */
+export type CombatEventOf<T extends CombatEventType, S extends FighterSlot = PlayerSlot> = Extract<
+  CombatEvent<S>,
+  { type: T }
+>;
 
 // ---------------------------------------------------------------------------
 // 靜態職業規格（資料見 src/data/roster.ts）
@@ -856,9 +1078,10 @@ export interface FighterCombatProfile {
 // ---------------------------------------------------------------------------
 
 /** 單一模擬幀的完整輸入。 */
-export interface SimulationInput {
+export interface SimulationInput<S extends FighterSlot = PlayerSlot> {
   tick: number;
-  players: readonly [PlayerInputState, PlayerInputState];
+  /** 依 FighterSlot 索引；長度須等於 config.fighters.length（已淘汰欄位傳 neutralInput）。 */
+  players: ReadonlySlotTuple<PlayerInputState, S>;
   /**
    * 目前鏡頭水平朝向（弧度，同 facingYaw 慣例），用於把螢幕相對移動輸入轉為世界方向。
    * 無頭測試可傳入固定值（佔位鏡頭為 Math.PI，即朝 -Z 看）。
@@ -869,15 +1092,32 @@ export interface SimulationInput {
    * 鏡頭 yaw 各異；Lockstep 交換「量化後」的 yaw，雙端以相同數值套入以維持位元級決定性。
    * 提供時 slot i 的移動軸以 playerViewYaws[i] 轉世界方向；未提供時兩欄位皆退回 viewYaw。
    */
-  playerViewYaws?: readonly [number, number];
+  playerViewYaws?: ReadonlySlotTuple<number, S>;
+  /**
+   * 選用（房主權威／2P 斷線收尾）：本 tick 起以 `disconnect` 淘汰的欄位。冪等（已淘汰者忽略），
+   * 於步驟 1 之後、輸入緩衝之前處理；非 fighting 階段記為待處理，於下一個 fighting tick 生效。
+   */
+  forfeits?: readonly S[];
 }
 
-export interface CombatSimulation {
-  readonly state: DeepReadonly<MatchState>;
+/**
+ * 戰鬥模擬 facade。`CombatSimulation`（預設）= 既有 2P；`CombatSimulation<FighterSlot>` = 2–8 人。
+ * `createCombatSimulation` 以多載同時提供兩者（同一實作）。
+ */
+export interface CombatSimulation<S extends FighterSlot = PlayerSlot> {
+  readonly state: DeepReadonly<MatchState<S>>;
   /** 推進恰好一個固定 tick，回傳本 tick 產生的事件。 */
-  step(input: SimulationInput): readonly CombatEvent[];
-  reset(config: MatchConfig): void;
+  step(input: SimulationInput<S>): readonly CombatEvent<S>[];
+  reset(config: MatchConfig<S>): void;
 }
+
+/** 2–8 人別名。 */
+export type MultiMatchConfig = MatchConfig<FighterSlot>;
+export type MultiMatchState = MatchState<FighterSlot>;
+export type MultiFighterState = FighterState<FighterSlot>;
+export type MultiCombatEvent = CombatEvent<FighterSlot>;
+export type MultiSimulationInput = SimulationInput<FighterSlot>;
+export type MultiCombatSimulation = CombatSimulation<FighterSlot>;
 
 /** PvE AI：讀取唯讀狀態，產生與真人相同格式的輸入。 */
 export interface PveController {

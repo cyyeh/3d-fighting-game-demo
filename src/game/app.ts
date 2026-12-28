@@ -15,10 +15,11 @@ import { WEBGL_UNAVAILABLE_MESSAGE, shadowMapSizeForQuality } from '../render/re
 import { createViewportWatcher, viewportCssVars } from '../render/viewport';
 import { AUDIO_UNLOCK_EVENTS, createAudioSystem } from '../audio/index';
 import { createGameUi } from '../ui/index';
-import { createLanHost, joinLanHost } from '../net/index';
-import { FIGHTER_IDS, type DeepReadonly, type FighterId, type FighterState, type StageId } from '../types/combat';
+import { FIGHTER_IDS, type DeepReadonly, type FighterId, type MultiFighterState, type FighterSlot, type BattleFormat, type TeamId, type EliminationReason, type StageId } from '../types/combat';
 import { INPUT_BUTTONS, type InputButton } from '../types/input';
 import type {
+  BattleCameraStatus,
+  BattlePerfSnapshot,
   CreateAudioSystem,
   CreateBattleView,
   CreateGameRenderer,
@@ -72,10 +73,12 @@ import {
 import {
   combineProviders,
   createPadPauseWatcher,
+  createTargetSelection,
   defaultInputConfig,
   describeInputStatus,
   listConnectedGamepads,
   planInputs,
+  planRoomInput,
   planSources,
   type SlotInput,
   type SlotInputPlan,
@@ -133,6 +136,22 @@ export interface GameDebugSnapshot {
   install: InstallDebugSnapshot;
   /** 區網對戰：連線、Lockstep 與暫停狀態（唯讀複本；非區網時 role 為 null、connectionState 為 'idle'）。 */
   lan: LanDebugSnapshot;
+  crowd: BattlePerfSnapshot | null;
+  camera: BattleCameraStatus | null;
+  multi: GameDebugMulti | null;
+}
+
+export interface GameDebugMulti {
+  fighterCount: number;
+  format: BattleFormat;
+  teams: readonly TeamId[] | null;
+  localSlot: FighterSlot | null;
+  hp: readonly number[];
+  targetSlots: readonly (FighterSlot | null)[];
+  eliminated: readonly (EliminationReason | null)[];
+  placements: readonly number[] | null;
+  winner: FighterSlot | null;
+  winnerTeam: TeamId | null;
 }
 
 export interface GameDebugTouch {
@@ -216,7 +235,7 @@ function lanBuildId(): string {
 const DEBUG_CHEST_HEIGHT = 1.15;
 
 function debugFighter(
-  fighter: DeepReadonly<FighterState>,
+  fighter: DeepReadonly<MultiFighterState>,
   view: BattleSession['view'] | null,
   canvas: HTMLCanvasElement | null,
 ): GameDebugFighter {
@@ -306,8 +325,11 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
     env: { target: window, document },
   });
   const inputEnv: InputEnv = { target: window, getGamepads: readGamepads, document, touch };
-  const createSlotInput = (plan: SlotInputPlan): SlotInput =>
-    combineProviders(planSources(plan).map((source) => createInputProvider(source, inputConfig, inputEnv)));
+  const targetSelection = createTargetSelection();
+  const createSlotInput = (plan: SlotInputPlan): SlotInput => {
+    const inputs = combineProviders(planSources(plan).map((source) => createInputProvider(source, inputConfig, inputEnv)));
+    return { poll: (tick) => targetSelection.apply(inputs.poll(tick)), dispose: () => inputs.dispose() };
+  };
   const portraitMedia = portraitQuery();
   const sessionDeps: BattleSessionDeps = {
     loadCharacterRig,
@@ -328,8 +350,6 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
 
   const lan: LanController = createLanController(
     {
-      createHost: createLanHost,
-      joinHost: joinLanHost,
       random: randomUint32,
       build: lanBuildId(),
       timers: {
@@ -347,7 +367,7 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
         if (disposed) return;
         ui.setLanStatus(status);
         // 本機已載入完成、還在等對手：沿用載入畫面顯示等待文字。
-        if (status?.wait === 'loading' && flow.screen === 'loading') ui.setLoading(1, '等待對手載入完成…');
+        if (status?.wait === 'loading' && flow.screen === 'loading') ui.setLoading(1, '等待參戰者載入完成…');
       },
       canPause: () => canTogglePause(),
     },
@@ -409,14 +429,22 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
    * 本機欄位一律規劃觸控來源（PvE 與房主為 P1、加入方為 P2）：觸控停用時該來源輸出中立，
    * 切換設定不需重建 BattleSession。區網對手欄位沒有本機來源。
    */
-  const currentPlans = () =>
-    planInputs(flow.mode, settings.gamepadOrder, { touch: true, localSlot: flow.localSlot });
+  const currentPlans = () => {
+    if (lan.status?.room?.localRole === 'spectator' && (!flow.room || flow.room.localSlot === null)) {
+      const observer = planRoomInput(null, false);
+      return [observer, observer] as const;
+    }
+    return planInputs(flow.mode, settings.gamepadOrder, { touch: true, localSlot: flow.localSlot });
+  };
   const touchActive = (): boolean => resolveTouchActive(settings.touchControls, device);
   /** 觸控裝置處於直向：UI 顯示橫屏引導，對戰自動暫停且不接受觸控輸入。 */
   const portraitBlocked = (): boolean =>
     device.touch && (viewportBox ? !viewportBox.landscape : portraitMedia?.matches === true);
+  const isSpectating = (): boolean =>
+    flow.room?.localSlot === null || session?.view.cameraStatus.role === 'spectator';
+  const guestMenuOpen = (): boolean => lan.status?.role === 'guest' && lan.localPaused;
   const touchLive = (): boolean =>
-    isTouchLive({
+    !isSpectating() && !guestMenuOpen() && isTouchLive({
       active: touchActive(),
       screen: flow.screen,
       paused: flow.paused,
@@ -435,11 +463,17 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
    * 離開對戰、暫停、轉成直向或 context 遺失時 setEnabled(false) 會立即清空搖桿與按壓（防卡鍵）。
    */
   const syncTouch = (): void => {
-    touch.setEnabled(touchLive());
-    session?.view.setTouchFraming(touchActive() && flow.screen === 'battle');
+    const live = touchLive();
+    touch.setEnabled(live);
+    if (!live && (flow.screen !== 'battle' || flow.paused || guestMenuOpen() || isSpectating())) targetSelection.clear();
+    session?.view.setTouchFraming(!isSpectating() && touchActive() && flow.screen === 'battle');
+  };
+  const syncPauseMenu = (): void => {
+    ui.setPaused(flow.paused || guestMenuOpen());
+    syncTouch();
   };
   const pushTouchBinding = (): void => {
-    ui.setTouchControls({ controls: touch, active: touchActive(), touchDevice: device.touch });
+    ui.setTouchControls({ controls: touch, active: touchActive() && !isSpectating(), touchDevice: device.touch });
   };
 
   const pauseWatcher = createPadPauseWatcher();
@@ -452,7 +486,10 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
     }
     const before = lan.localPaused;
     lan.togglePause();
-    if (lan.localPaused !== before) audio.playUi(lan.localPaused ? 'pause' : 'resume');
+    if (lan.localPaused !== before) {
+      syncPauseMenu();
+      audio.playUi(lan.localPaused ? 'pause' : 'resume');
+    }
   };
   /** 直向引導或 context 遺失期間對戰不得繼續：尚未暫停就暫停（區網：本機尚未暫停就送出暫停）。 */
   const enforcePause = (): void => {
@@ -487,7 +524,15 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
   // ---------------------------------------------------------------------------
 
   const previewFromFlow = (): readonly [FighterPreview | null, FighterPreview | null] => {
-    const [a, b] = flow.fighters;
+    const lineup = flow.roomFighters;
+    const self = lan.status?.room?.seats.find((seat) => seat.self && seat.role === 'fighter');
+    const local = self?.fighterId ?? lineup?.[0];
+    const opponent = lan.status?.room?.seats.find((seat) =>
+      !seat.self && seat.role === 'fighter' && seat.state === 'open' && seat.fighterId,
+    );
+    const [a, b] = lineup && local
+      ? [local, self ? opponent?.fighterId ?? null : lineup[1]]
+      : flow.fighters;
     const variants = a && b ? variantsFor([a, b]) : (['primary', 'primary'] as const);
     return [
       a ? { fighterId: a, variant: variants[0], pose: 'idle' } : null,
@@ -542,6 +587,7 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
   // ---------------------------------------------------------------------------
 
   const disposeSession = (): void => {
+    targetSelection.clear();
     loadAbort?.abort();
     loadAbort = null;
     if (session) {
@@ -556,14 +602,25 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
     matchEndSeconds = 0;
   };
 
-  const startLoading = (): void => {
-    disposeSession();
+  const startLoading = (previous: FlowState): void => {
     const [a, b] = flow.fighters;
     const stageId = flow.stageId;
-    // 區網：種子由房主在 match_start 分發，雙端以同一份設定建立模擬；輸入由 Lockstep driver 供給。
     const inRoom = lanRoom();
     const lockstep = inRoom ? lan.driver : null;
-    const lanUnready = inRoom && (!lockstep || flow.matchSeed === null);
+    const roomDriver = inRoom ? lan.roomDriver : null;
+    const roomConfig = inRoom ? lan.matchConfig : null;
+    if (session && lockstep && roomConfig && previous.room?.syncMode === 'lockstep' &&
+      previous.room.localSlot === lockstep.localSlot && previous.stageId === stageId &&
+      previous.fighters[0] === a && previous.fighters[1] === b) {
+      targetSelection.clear();
+      session.rematch(roomConfig.seed, lockstep);
+      stats = createMatchStats();
+      matchEndSeconds = 0;
+      lan.notifyLocalReady();
+      return;
+    }
+    disposeSession();
+    const lanUnready = inRoom && (!roomConfig || (!lockstep && !roomDriver));
     if (!gameRenderer || !a || !b || !stageId || lanUnready) {
       if (inRoom) {
         // 區網無法單方面退回選場地：釋放連線並回大廳顯示原因（對手收到 leave）。
@@ -579,7 +636,7 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
     const fighters: readonly [FighterId, FighterId] = [a, b];
     const controller = new AbortController();
     loadAbort = controller;
-    const config = createMatchConfig({
+    const config = roomConfig ?? createMatchConfig({
       mode: flow.mode,
       aiDifficulty: flow.mode === 'pve' ? flow.aiDifficulty : null,
       fighters,
@@ -598,6 +655,7 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
         if (loadAbort === controller) ui.setLoading(progress);
       },
       ...(lockstep ? { lockstep } : {}),
+      ...(roomDriver ? { room: roomDriver } : {}),
     })
       .then((loaded) => {
         if (loadAbort !== controller || controller.signal.aborted || disposed) {
@@ -606,7 +664,7 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
         }
         loadAbort = null;
         session = loaded;
-        stats = createMatchStats();
+        stats = createMatchStats(config.fighters.length);
         matchEndSeconds = 0;
         audio.setAmbience(config.stageId);
         // 區網：送出 match_ready，等雙方都就緒後由 lan 控制器發 battle_loaded 同步開打。
@@ -634,7 +692,10 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
     if (state.screen === 'result') {
       if (!session) return;
       shownScreen = 'result';
-      ui.show({ id: 'result', summary: buildMatchSummary(session.state, stats), localSlot: state.localSlot });
+      ui.show({
+        id: 'result', summary: buildMatchSummary(session.state, stats, state.room), localSlot: state.localSlot,
+        ...(state.room ? { room: state.room } : {}),
+      });
       return;
     }
     if (state.screen === 'lan_lobby') {
@@ -657,7 +718,8 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
 
     // 2. 暫停狀態
     if (next.paused !== prev.paused) {
-      ui.setPaused(next.paused);
+      ui.setPaused(next.paused || guestMenuOpen());
+      if (next.paused) targetSelection.clear();
       audio.setPaused(next.paused);
       if (event.type === 'toggle_pause') audio.playUi(next.paused ? 'pause' : 'resume');
     }
@@ -683,22 +745,15 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
 
     // 5. 建立新資源
     if (next.screen === 'character_select') startPreload();
-    if (next.battleId !== prev.battleId) startLoading();
+    if (next.battleId !== prev.battleId) startLoading(prev);
     if (rematched && session) {
-      const lockstep = lanRoom() ? lan.driver : null;
-      if (lockstep) {
-        // 區網再戰：房主的新種子＋新對局 driver；重置完成即送 match_ready，雙方就緒前 driver 不推進。
-        session.rematch(next.matchSeed ?? randomSeed(), lockstep);
-        lan.notifyLocalReady();
-      } else {
-        session.rematch(randomSeed());
-      }
+      session.rematch(randomSeed());
       stats = createMatchStats();
       matchEndSeconds = 0;
     }
 
-    // 6. 觸控：離開對戰或暫停時立即清空；進入對戰時若仍在直向引導或 context 遺失則維持暫停。
-    //    區網：對手在本機載入期間先暫停的旗標於進入對戰時套用。
+    // 6. 觸控與房主暫停狀態。
+    if (next.screen !== prev.screen && (next.room || prev.room)) pushTouchBinding();
     syncTouch();
     if (next.screen === 'battle' && prev.screen !== 'battle') lan.syncPause();
     enforcePause();
@@ -722,9 +777,26 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
       return;
     }
     audio.unlock();
-    // 區網流程中的換頁、選角同步、暫停、投票與離開由 lan 控制器處理（送訊息並改發 lan_* 流程事件）。
-    if (lan.handleIntent(intent)) return;
+    // 區網流程中的換頁、選角同步、暫停、再戰與離開由 lan 控制器處理（送訊息並改發 lan_* 流程事件）。
+    const beforeMenu = guestMenuOpen();
+    if (lan.handleIntent(intent)) {
+      if (beforeMenu !== guestMenuOpen()) syncPauseMenu();
+      return;
+    }
     switch (intent.type) {
+      case 'target_select':
+        if (flow.screen === 'battle' && !flow.paused && !guestMenuOpen() && !isSpectating() &&
+          flow.room && flow.room.localSlot !== intent.slot && session?.state.fighters[intent.slot]) {
+          targetSelection.select(intent.slot);
+        }
+        return;
+      case 'spectator_view':
+        if (flow.screen === 'battle' && session && isSpectating()) {
+          if (intent.action === 'prev' || intent.action === 'next') {
+            session.view.cycleFollow(intent.action === 'prev' ? -1 : 1);
+          } else session.view.setSpectatorMode(intent.action);
+        }
+        return;
       case 'ui_sound':
         audio.playUi(intent.cue);
         return;
@@ -791,6 +863,9 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
     }
     audio.unlock();
   };
+  const onPageHide = (): void => {
+    lan.handleIntent({ type: 'lan_leave' });
+  };
   const onPageShow = (): void => {
     audio.unlock();
     refreshInstallEnvironment();
@@ -846,6 +921,7 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
   window.addEventListener('keydown', onKeyDown);
   for (const type of AUDIO_UNLOCK_EVENTS) window.addEventListener(type, onGesture, gestureOptions);
   window.addEventListener('pageshow', onPageShow);
+  window.addEventListener('pagehide', onPageHide);
   document.addEventListener('visibilitychange', onVisibility);
   portraitMedia?.addEventListener?.('change', onPortraitMediaChange);
   standaloneMedia?.addEventListener?.('change', refreshInstallEnvironment);
@@ -898,11 +974,17 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
           return;
         }
         const paused = flow.paused;
-        const events = active.frame(dt, paused);
+        const wasSpectating = isSpectating();
+        const blockLocal = guestMenuOpen() || (lan.status?.role === 'guest' && portraitBlocked());
+        const events = active.frame(dt, paused, blockLocal);
         // 區網：推進途中偵測到 desync 或斷線會同步回大廳並釋放這個 session。
         if (session !== active) return;
+        if (wasSpectating !== isSpectating()) {
+          pushTouchBinding();
+          syncTouch();
+        }
         if (events.length > 0) {
-          audio.handleEvents(events, active.state);
+          audio.handleEvents(events, active.state, active.view.cameraStatus.focusSlots);
           recordStats(stats, events);
           if (flow.screen === 'battle') for (const announcement of announcementsFor(events, active.state)) ui.announce(announcement);
         }
@@ -913,10 +995,20 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
         }
         active.render();
         if (flow.screen === 'battle') {
-          ui.updateHud({ state: active.state, dt: paused ? 0 : dt, paused });
+          const camera = active.view.cameraStatus;
+          ui.updateHud({
+            state: active.state, dt: paused ? 0 : dt, paused,
+            ...(flow.room ? { camera: { ...camera, focusSlots: [...camera.focusSlots] } } : {}),
+          });
           if (!paused && active.state.phase === 'match_end') {
             matchEndSeconds += dt;
-            if (matchEndSeconds >= RESULT_DELAY_SECONDS) dispatch({ type: 'match_finished' });
+            // One render frame can carry several simulation steps. Match the
+            // forfeiture to the terminal event, before any later steps advanced the tick.
+            const matchEnd = events.find((event) => event.type === 'match_end');
+            const endedByDisconnect = matchEnd !== undefined && events.some((event) =>
+              event.type === 'eliminated' && event.reason === 'disconnect' && event.tick === matchEnd.tick,
+            );
+            if (endedByDisconnect || matchEndSeconds >= RESULT_DELAY_SECONDS) dispatch({ type: 'match_finished' });
           }
         }
         return;
@@ -964,11 +1056,14 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
   return {
     snapshot() {
       const state = session?.state ?? null;
+      const view = isBattleScreen(flow.screen) && flow.screen !== 'loading' ? session?.view : null;
+      const perf = view?.perf;
+      const camera = view?.cameraStatus;
       return {
         screen: flow.screen,
         paused: flow.paused,
         mode: flow.mode,
-        fighters: flow.fighters,
+        fighters: [flow.fighters[0], flow.fighters[1]],
         stageId: flow.stageId,
         phase: state?.phase ?? null,
         round: state?.round ?? null,
@@ -992,6 +1087,20 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
         audioState: audio.state,
         install: installDebugSnapshot(installUiState(), manifestLink()),
         lan: lan.snapshot(),
+        crowd: perf ? { ...perf, profile: { ...perf.profile }, vfx: { ...perf.vfx } } : null,
+        camera: camera ? { ...camera, focusSlots: [...camera.focusSlots] } : null,
+        multi: state && view ? {
+          fighterCount: state.fighters.length,
+          format: state.config.format ?? 'ffa',
+          teams: state.config.teams ? [...state.config.teams] : null,
+          localSlot: flow.room ? flow.room.localSlot : flow.localSlot,
+          hp: state.fighters.map((fighter) => fighter.hp),
+          targetSlots: state.fighters.map((fighter) => fighter.targetSlot ?? null),
+          eliminated: state.fighters.map((fighter) => fighter.elimination?.reason ?? null),
+          placements: state.placements ? [...state.placements] : null,
+          winner: state.winner,
+          winnerTeam: state.winnerTeam ?? null,
+        } : null,
       };
     },
     dispose() {
@@ -1008,6 +1117,7 @@ export function startGameApp(hosts: GameAppHosts): GameApp {
       window.removeEventListener('keydown', onKeyDown);
       for (const type of AUDIO_UNLOCK_EVENTS) window.removeEventListener(type, onGesture, gestureOptions);
       window.removeEventListener('pageshow', onPageShow);
+      window.removeEventListener('pagehide', onPageHide);
       document.removeEventListener('visibilitychange', onVisibility);
       portraitMedia?.removeEventListener?.('change', onPortraitMediaChange);
       standaloneMedia?.removeEventListener?.('change', refreshInstallEnvironment);

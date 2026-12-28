@@ -7,22 +7,23 @@
  *
  * - `renderer.compile(scene, camera)` 走 `scene.traverse`（含隱藏與視錐外物件），一次編好現況下的全部材質。
  * - rig 材質另以 transparent 狀態再編一次（three 每個材質以 programs Map 保留各變體，之後切換不再編譯），
- *   編完還原 transparent 並標記 needsUpdate，下一次 render 取回原本的不透明 program。
+ *   context 恢復時若 rig 已淡出，也預熱其不透明變體。編完還原 transparent 並標記 needsUpdate。
  */
 
 import type { Camera, Material, Object3D, Scene } from 'three';
+import { RIG_OPACITY_VARIANTS } from '../assets/characters/materials/rigFx';
 
 export interface ShaderPrewarmRenderer {
   compile(scene: Object3D, camera: Camera, targetScene?: Scene | null): unknown;
 }
 
-function collectOpaqueMaterials(root: Object3D, out: Set<Material>): void {
+function collectOpacityVariants(root: Object3D, out: Set<Material>): void {
   root.traverse((object) => {
     const material = (object as { material?: Material | Material[] }).material;
     if (!material) return;
     const list = Array.isArray(material) ? material : [material];
     for (const m of list) {
-      if (m && m.transparent === false) out.add(m);
+      if (m && (!m.transparent || m.userData[RIG_OPACITY_VARIANTS])) out.add(m);
     }
   });
 }
@@ -45,16 +46,16 @@ export function prewarmBattleShaders(
     return 0;
   }
   const toggled = new Set<Material>();
-  for (const root of rigRoots) collectOpaqueMaterials(root, toggled);
+  for (const root of rigRoots) collectOpacityVariants(root, toggled);
   if (toggled.size === 0) return 0;
-  for (const m of toggled) m.transparent = true;
+  for (const m of toggled) m.transparent = !m.transparent;
   try {
     for (const root of rigRoots) renderer.compile(root, camera, scene);
   } catch {
     // 同上：預熱失敗只影響第一次切換透明的流暢度。
   } finally {
     for (const m of toggled) {
-      m.transparent = false;
+      m.transparent = !m.transparent;
       m.needsUpdate = true;
     }
   }

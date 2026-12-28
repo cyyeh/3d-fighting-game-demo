@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createCombatSimulation, createMatchConfig } from '../../src/core/index';
+import { createCombatSimulation, createMatchConfig, createMultiMatchConfig } from '../../src/core/index';
 import { createPveController } from '../../src/ai/index';
 import { FIXED_TIMESTEP_SECONDS, type FighterId, type PlayerSlot, type SimulationInput } from '../../src/types/combat';
 import { neutralInput, type PlayerInputState } from '../../src/types/input';
@@ -14,6 +14,7 @@ import {
   variantsFor,
   type BattleSessionDeps,
   type LanStepDriver,
+  type RoomStepDriver,
 } from '../../src/game/session';
 
 interface Ledger {
@@ -552,5 +553,55 @@ describe('區網 Lockstep driver 整合', () => {
     session.rematch(6);
     expect(session.state.tick).toBe(0);
     session.dispose();
+  });
+});
+
+describe('多人 BattleSession', () => {
+  it('以欄位順序載入並釋放所有 8 具 rig，觀戰逐幀取樣且零模擬步進', async () => {
+    const ledger = newLedger();
+    const progress: number[] = [];
+    const config = createMultiMatchConfig({
+      fighters: ['chef', 'chef', 'police', 'chef', 'boxer', 'boxer', 'chef', 'worker'],
+    });
+    const source = createCombatSimulation(config);
+    const state = { ...source.state, tick: 42 };
+    const room: RoomStepDriver = {
+      kind: 'replica',
+      localSlot: null,
+      sendInput() { throw new Error('spectator input'); },
+      sample: () => ({ state, events: [] }),
+    };
+    const deps = makeDeps(ledger);
+    const session = await loadBattleSession({
+      config, room, quality: 'low', gameRenderer: renderer,
+      plans: planInputs('pvp', 'p1_first'),
+      onProgress: (fraction) => progress.push(fraction),
+      deps: {
+        ...deps,
+        createRoomSimulation: () => ({
+          state: source.state,
+          step() { throw new Error('replica simulated'); },
+          reset() { throw new Error('replica reset'); },
+        }),
+        createSlotInput() { throw new Error('spectator created combat controls'); },
+        createBattleView(options) {
+          expect(options.localSlot).toBeNull();
+          expect(options.rigs.map((rig) => rig.fighterId)).toEqual(config.fighters);
+          return deps.createBattleView(options);
+        },
+      },
+    });
+    expect(progress).toHaveLength(10);
+    expect(progress.at(-1)).toBe(1);
+    session.frame(FIXED_TIMESTEP_SECONDS, false);
+    expect(session.state.tick).toBe(42);
+    expect(ledger.frames.at(-1)?.prevPoses).toHaveLength(8);
+    expect(ledger.frames.at(-1)?.alpha).toBe(1);
+    session.dispose();
+    session.dispose();
+    expect(ledger.log).toEqual([
+      'view', 'rig:chef:primary', 'rig:chef:alternate', 'rig:police:primary', 'rig:chef:primary',
+      'rig:boxer:primary', 'rig:boxer:alternate', 'rig:chef:alternate', 'rig:worker:primary', 'stage:kitchen',
+    ]);
   });
 });

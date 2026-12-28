@@ -462,7 +462,7 @@ export function createModalController(ctx: ModalHostContext): ModalController {
         el('div', { className: 'ui-table-scroll', children: [table] }),
         el('p', {
           className: 'ui-tip-note',
-          text: '提示：單人 AI（PvE）與同區網雙人對戰（LAN PvP）皆採各機獨立單人操控——無論擔任房主（P1）或加入方（P2），於各自裝置皆使用相同的單人鍵盤與手把配置；插上手把按任意鍵即自動識別並可與鍵盤併用。手機／平板橫向多點觸控請切換至「行動觸控操作」分頁。',
+          text: '提示：單人 AI（PvE）與同區網 2–8 人房間（LAN PvP）皆採各機獨立單人操控——各自裝置使用相同的單人鍵盤與手把配置；3–8 人對戰可按 Q／E 或手把右搖桿／L3／Back 切換鎖定目標。手機／平板橫向多點觸控請切換至「行動觸控操作」分頁。',
         }),
       ],
     });
@@ -548,7 +548,7 @@ export function createModalController(ctx: ModalHostContext): ModalController {
         el('div', { className: 'ui-table-scroll', children: [table] }),
         el('p', {
           className: 'ui-tip-note',
-          text: '提示：手機與平板建議橫向雙手握持遊玩單人 AI（PvE）與同區網雙人對戰（LAN PvP）——無論擔任房主（P1）或加入方（P2），皆以相同的虛擬搖桿與 9 鍵操控自身角色（支援手機↔桌機、手機↔手機跨裝置直連）。可隨時至「系統設定」切換自動／開啟／關閉。',
+          text: '提示：手機與平板建議橫向雙手握持遊玩單人 AI（PvE）與同區網 2–8 人房間——參戰時皆以虛擬搖桿與 9 鍵操作（3–8 人額外顯示「切換目標」鈕），觀戰時自動隱藏觸控戰鬥鍵並改為觀戰視角列。可隨時至「系統設定」切換自動／開啟／關閉。',
         }),
       ],
     });
@@ -726,8 +726,8 @@ export function createModalController(ctx: ModalHostContext): ModalController {
         body: '攻擊命中、成功防禦與受擊皆會累積氣條；氣量達 100% 滿氣時可按下必殺技鍵（或觸控「必殺」鍵）施放專屬高張力終結技。',
       },
       {
-        title: '同區網雙人對戰（LAN PvP）',
-        body: '兩台裝置連同一 Wi-Fi／區網後，透過 QR Code 掃碼或複製貼上連線碼以 WebRTC 直連（無後端伺服器），各機獨立單人操作並全程鎖步同步。',
+        title: '同區網 2–8 人房間與觀戰（LAN）',
+        body: '房主佔席 0 並逐席產生 QR／連線碼（最多 8 席），支援經典 2 人鎖步、3–8 人自由大亂鬥或 2v2／3v3／4v4 分隊（同隊免誤傷）；開局前與賽後可自由切換參戰／觀戰，觀戰支援鳥瞰、跟隨與自動焦點鏡頭。',
       },
     ];
 

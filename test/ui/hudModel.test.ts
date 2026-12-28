@@ -1,13 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import { createCombatSimulation, createMatchConfig } from '../../src/core';
+import { createCombatSimulation, createMatchConfig, createMultiMatchConfig } from '../../src/core';
 import { ROSTER, ROSTER_ORDER } from '../../src/data/roster';
 import { STAGE_ORDER } from '../../src/data/stages';
+import type { BattleCameraStatus, BattleRoomInfo } from '../../src/game/contracts';
 import {
+  buildMiniBarSnapshots,
   COMBO_HOLD_SECONDS,
   DAMAGE_TRAIL_DECAY_PER_SECOND,
   DAMAGE_TRAIL_HOLD_SECONDS,
   createActiveAnnouncement,
   createHudTracker,
+  findNextTargetSlot,
+  hudMarkerColor,
+  resolveHudLayout,
+  resolveSpectatorBarState,
   stepAnnouncement,
   stepComboDisplay,
   stepHudTracker,
@@ -238,5 +244,109 @@ describe('ui/hudModel', () => {
       ['human', 'ai'],
     );
     expect(winAnn.headline).toContain('化學研究員');
+  });
+
+  it('tracks 3–8P HUD state, layouts, mini-bars, target cycling, spectator bar, and eliminated/team announcements', () => {
+    const sim = createCombatSimulation(
+      createMultiMatchConfig({
+        fighters: ['chef', 'boxer', 'police', 'barista'],
+        format: 'team_2v2',
+        teams: [0, 0, 1, 1],
+        stageId: 'kitchen',
+        seed: 42,
+      }),
+    );
+
+    const tracker = createHudTracker(4);
+    const prevHp = [1, 1, 1, 1];
+    const snap = stepHudTracker(tracker, { state: sim.state, dt: 1 / 60, paused: false }, prevHp);
+
+    expect(snap.fighters).toHaveLength(4);
+    expect(snap.roundWins).toHaveLength(4);
+    expect(snap.teamRoundWins).toEqual([0, 0]);
+    expect(snap.fighters[0].teamId).toBe(0);
+    expect(snap.fighters[2]?.teamId).toBe(1);
+
+    // Layout resolution across duel / crowd / spectator / eliminated
+    const duelRoom: BattleRoomInfo = {
+      localSlot: 0,
+      format: 'ffa',
+      teams: null,
+      slotSeats: [0, 1],
+      syncMode: 'lockstep',
+      isHost: true,
+    };
+    const crowdRoom: BattleRoomInfo = {
+      localSlot: 0,
+      format: 'team_2v2',
+      teams: [0, 0, 1, 1],
+      slotSeats: [0, 1, 2, 3],
+      syncMode: 'host_snapshot',
+      isHost: true,
+    };
+    const specRoom: BattleRoomInfo = { ...crowdRoom, localSlot: null };
+    const elimCam: BattleCameraStatus = {
+      role: 'spectator',
+      spectatorMode: 'follow',
+      followSlot: 2,
+      focusSlots: [2, 1],
+      localEliminated: true,
+    };
+
+    expect(resolveHudLayout(2, null, null)).toBe('duel');
+    expect(resolveHudLayout(2, duelRoom, null)).toBe('duel');
+    expect(resolveHudLayout(2, { ...duelRoom, localSlot: null }, null)).toBe('spectator');
+    expect(resolveHudLayout(4, crowdRoom, null)).toBe('crowd');
+    expect(resolveHudLayout(4, specRoom, null)).toBe('spectator');
+    expect(resolveHudLayout(4, crowdRoom, elimCam)).toBe('spectator');
+
+    // Mini-bars exclude self and same-team teammates from clickableTarget
+    const mini = buildMiniBarSnapshots(snap, {
+      localSlot: 0,
+      targetSlot: 2,
+      followSlot: null,
+      slotSeats: [0, 1, 2, 3],
+      teams: [0, 0, 1, 1],
+    });
+    expect(mini).toHaveLength(4);
+    expect(mini[0]?.isLocal).toBe(true);
+    expect(mini[0]?.clickableTarget).toBe(false);
+    expect(mini[1]?.team).toBe('a');
+    expect(mini[1]?.clickableTarget).toBe(false); // teammate
+    expect(mini[2]?.team).toBe('b');
+    expect(mini[2]?.isTarget).toBe(true);
+    expect(mini[2]?.clickableTarget).toBe(true);
+    expect(mini[3]?.clickableTarget).toBe(true);
+    expect(hudMarkerColor(2, 1)).toBe('#3b82e8');
+    expect(hudMarkerColor(2, null)).toBe('#f2b705');
+
+    // Target cycling skips self & teammate
+    expect(findNextTargetSlot(snap.fighters, 0, 2, [0, 0, 1, 1])).toBe(3);
+    expect(findNextTargetSlot(snap.fighters, 0, 3, [0, 0, 1, 1])).toBe(2);
+
+    // Spectator bar view
+    const specView = resolveSpectatorBarState(elimCam, snap.fighters, [0, 1, 2, 3]);
+    expect(specView.mode).toBe('follow');
+    expect(specView.followAttr).toBe('2');
+    expect(specView.localEliminated).toBe(true);
+    expect(specView.summaryText).toContain('鎮暴警員');
+    expect(specView.summaryText).toContain('4/4');
+
+    // Eliminated & team winner announcements
+    const dcAnn = createActiveAnnouncement(
+      { kind: 'eliminated', slot: 3, reason: 'disconnect', placement: 4, by: null },
+      ['chef', 'boxer', 'police', 'barista'],
+      undefined,
+      [0, 1, 2, 3],
+    );
+    expect(dcAnn.headline).toBe('斷線淘汰');
+    expect(dcAnn.subtext).toContain('席 3');
+    expect(dcAnn.subtext).toContain('第 4 名');
+
+    const teamAnn = createActiveAnnouncement(
+      { kind: 'match_winner', winner: null, winnerTeam: 1 },
+      ['chef', 'boxer', 'police', 'barista'],
+    );
+    expect(teamAnn.headline).toContain('B 隊');
   });
 });

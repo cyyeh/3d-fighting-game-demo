@@ -109,7 +109,7 @@ describe('展示台可見區回報', () => {
       run([
         { type: 'open_mode_select' },
         { type: 'select_mode', mode: 'pvp', aiDifficulty: null },
-        { type: 'lan_connected', localSlot: 1 },
+        { type: 'lan_room_screen', screen: 'character_select', selection: [null, null], stageId: null, localSlot: 1 },
       ]),
       run(TO_BATTLE),
     ];
@@ -126,13 +126,23 @@ describe('區網對戰流程（mode pvp = LAN）', () => {
     { type: 'select_mode', mode: 'pvp', aiDifficulty: 'basic' },
   ];
   const lobby = run(LOBBY);
-  const roomAs = (localSlot: 0 | 1): FlowState => reduceFlow(lobby, { type: 'lan_connected', localSlot });
-  const START: FlowEvent = { type: 'lan_match_start', fighters: ['chef', 'police'], stageId: 'kitchen', seed: 777 };
+  const selectAs = (localSlot: 0 | 1): Extract<FlowEvent, { type: 'lan_room_screen' }> => ({
+    type: 'lan_room_screen', screen: 'character_select', localSlot, selection: [null, null], stageId: null,
+  });
+  const stageAs = (localSlot: 0 | 1): FlowEvent => ({
+    type: 'lan_room_screen', screen: 'stage_select', localSlot, selection: [null, null],
+    fighters: ['chef', 'police'], stageId: null,
+  });
+  const roomAs = (localSlot: 0 | 1): FlowState => reduceFlow(lobby, selectAs(localSlot));
+  const startAs = (localSlot: 0 | 1) => ({
+    type: 'lan_match_start',
+    fighters: ['chef', 'police'],
+    stageId: 'kitchen',
+    seed: 777,
+    room: { localSlot, isHost: localSlot === 0, format: 'ffa', teams: null, slotSeats: [0, 1], syncMode: 'lockstep' },
+  }) as const;
   const battleAs = (localSlot: 0 | 1): FlowState =>
-    run(
-      [{ type: 'lan_goto', screen: 'stage_select', fighters: ['chef', 'police'] }, START, { type: 'battle_loaded' }],
-      roomAs(localSlot),
-    );
+    run([stageAs(localSlot), startAs(localSlot), { type: 'battle_loaded' }], roomAs(localSlot));
 
   it('模式選擇選區網對戰 → lan_lobby（不帶 AI 難度、不沿用舊選角）；返回回模式選擇', () => {
     expect(lobby).toMatchObject({ screen: 'lan_lobby', mode: 'pvp', aiDifficulty: null, fighters: [null, null], localSlot: 0 });
@@ -149,7 +159,7 @@ describe('區網對戰流程（mode pvp = LAN）', () => {
     expect(afterPve.fighters).toEqual([null, null]);
   });
 
-  it('連線後進選角並帶入 localSlot（房主 0、加入方 1）；大廳以外的畫面不接受 lan_connected', () => {
+  it('房主開始選角後同步換頁並帶相容欄位，其他模式忽略房間換頁', () => {
     for (const slot of [0, 1] as const) {
       const room = roomAs(slot);
       expect(room).toMatchObject({ screen: 'character_select', mode: 'pvp', localSlot: slot, fighters: [null, null] });
@@ -162,9 +172,9 @@ describe('區網對戰流程（mode pvp = LAN）', () => {
       });
       expect(isLanRoom(room)).toBe(true);
     }
-    expect(reduceFlow(INITIAL_FLOW, { type: 'lan_connected', localSlot: 1 })).toBe(INITIAL_FLOW);
+    expect(reduceFlow(INITIAL_FLOW, selectAs(1))).toBe(INITIAL_FLOW);
     const pve = run(TO_BATTLE.slice(0, 2));
-    expect(reduceFlow(pve, { type: 'lan_connected', localSlot: 1 })).toBe(pve);
+    expect(reduceFlow(pve, selectAs(1))).toBe(pve);
   });
 
   it('房間內 UI 的確認／返回／再戰不直接換頁（加入方的 back 也不換頁），只接受 lan_* 系統事件', () => {
@@ -172,7 +182,7 @@ describe('區網對戰流程（mode pvp = LAN）', () => {
       const room = roomAs(slot);
       expect(reduceFlow(room, { type: 'confirm_fighters', fighters: ['chef', 'police'] })).toBe(room);
       expect(reduceFlow(room, { type: 'back' })).toBe(room);
-      const stage = reduceFlow(room, { type: 'lan_goto', screen: 'stage_select', fighters: ['chef', 'police'] });
+      const stage = reduceFlow(room, stageAs(slot));
       expect(stage).toMatchObject({ screen: 'stage_select', fighters: ['chef', 'police'], localSlot: slot });
       expect(screenModelFor(stage)).toEqual({
         id: 'stage_select',
@@ -183,7 +193,7 @@ describe('區網對戰流程（mode pvp = LAN）', () => {
       });
       expect(reduceFlow(stage, { type: 'back' })).toBe(stage);
       expect(reduceFlow(stage, { type: 'confirm_stage', stageId: 'kitchen' })).toBe(stage);
-      expect(reduceFlow(stage, { type: 'lan_goto', screen: 'character_select' })).toMatchObject({
+      expect(reduceFlow(stage, { ...selectAs(slot), selection: ['chef', 'police'] })).toMatchObject({
         screen: 'character_select',
         fighters: ['chef', 'police'],
       });
@@ -200,20 +210,21 @@ describe('區網對戰流程（mode pvp = LAN）', () => {
     }
   });
 
-  it('lan_goto：缺角色不進選場地；同畫面不變；非區網流程忽略', () => {
+  it('選場地須帶參戰名單且起於房間後段，其他模式忽略房間事件', () => {
     const room = roomAs(0);
-    expect(reduceFlow(room, { type: 'lan_goto', screen: 'stage_select' })).toBe(room);
-    expect(reduceFlow(room, { type: 'lan_goto', screen: 'character_select' })).toBe(room);
-    expect(reduceFlow(lobby, { type: 'lan_goto', screen: 'stage_select', fighters: ['chef', 'chef'] })).toBe(lobby);
+    expect(reduceFlow(room, {
+      type: 'lan_room_screen', screen: 'stage_select', localSlot: 0, selection: [null, null], stageId: null,
+    })).toBe(room);
+    expect(reduceFlow(lobby, stageAs(0))).toBe(lobby);
     const pve = run(TO_BATTLE.slice(0, 3));
-    expect(reduceFlow(pve, { type: 'lan_goto', screen: 'character_select' })).toBe(pve);
-    expect(reduceFlow(pve, START)).toBe(pve);
+    expect(reduceFlow(pve, selectAs(0))).toBe(pve);
+    expect(reduceFlow(pve, startAs(0))).toBe(pve);
     expect(reduceFlow(pve, { type: 'lan_exit' })).toBe(pve);
   });
 
   it('match_start：選場地 → 載入（battleId+1、帶種子）→ battle_loaded 開打；畫面模型帶 localSlot', () => {
-    const stage = reduceFlow(roomAs(1), { type: 'lan_goto', screen: 'stage_select', fighters: ['chef', 'police'] });
-    const loading = reduceFlow(stage, START);
+    const stage = reduceFlow(roomAs(1), stageAs(1));
+    const loading = reduceFlow(stage, startAs(1));
     expect(loading).toMatchObject({
       screen: 'loading',
       fighters: ['chef', 'police'],
@@ -232,60 +243,48 @@ describe('區網對戰流程（mode pvp = LAN）', () => {
       fighters: ['chef', 'police'],
       stageId: 'kitchen',
       localSlot: 1,
+      room: startAs(1).room,
     });
   });
 
   it('match_start 的角色為最終值：加入方仍在選角（解除鎖定競態）也直接載入', () => {
-    const loading = reduceFlow(roomAs(1), START);
+    const loading = reduceFlow(roomAs(1), startAs(1));
     expect(loading).toMatchObject({ screen: 'loading', fighters: ['chef', 'police'], stageId: 'kitchen', matchSeed: 777 });
   });
 
-  it('再戰：結算或對戰中收到同組合 match_start → rematchId+1、換新種子、不重新載入；組合不同則重新載入', () => {
-    const battle = battleAs(0);
-    const result = reduceFlow(battle, { type: 'match_finished' });
-    for (const from of [result, reduceFlow(battle, { type: 'pause' })]) {
-      const again = reduceFlow(from, { ...START, seed: 888 } as FlowEvent);
-      expect(again).toMatchObject({
-        screen: 'battle',
-        paused: false,
-        matchSeed: 888,
-        rematchId: from.rematchId + 1,
-        battleId: from.battleId,
-      });
-    }
-    const other = reduceFlow(result, { type: 'lan_match_start', fighters: ['chef', 'police'], stageId: 'warehouse', seed: 5 });
-    expect(other).toMatchObject({ screen: 'loading', stageId: 'warehouse', battleId: result.battleId + 1, rematchId: result.rematchId });
-    // 載入中又收到 match_start：以最新的為準重新載入。
-    const loading = run([{ type: 'lan_goto', screen: 'stage_select', fighters: ['chef', 'police'] }, START], roomAs(0));
-    expect(reduceFlow(loading, { ...START, seed: 9 } as FlowEvent)).toMatchObject({
-      screen: 'loading',
-      matchSeed: 9,
-      battleId: loading.battleId + 1,
+  it('區網再戰重新經過就緒握手；新對局可以變更同步模式、參戰席位與觀戰角色', () => {
+    const result = reduceFlow(battleAs(0), { type: 'match_finished' });
+    const again = reduceFlow(result, {
+      ...startAs(0), seed: 888, fighters: ['chef', 'police', 'worker'],
+      room: { localSlot: null, isHost: true, slotSeats: [1, 3, 5], format: 'ffa', teams: null, syncMode: 'host_snapshot' },
+    });
+    expect(again).toMatchObject({
+      screen: 'loading', paused: false, matchSeed: 888, battleId: result.battleId + 1, rematchId: result.rematchId,
+    });
+    const battle = reduceFlow(again, { type: 'battle_loaded' });
+    expect(screenModelFor(battle)).toMatchObject({
+      id: 'battle', fighters: ['chef', 'police', 'worker'],
+      room: { localSlot: null, slotSeats: [1, 3, 5], syncMode: 'host_snapshot' },
     });
   });
 
-  it('結算後房主權威換頁：重新選角／更換場地（保留角色）；對戰畫面中（match_end 演出）收到也接受', () => {
+  it('結算或結果演出期間接受房主換頁，清除前一場對局資料', () => {
     const battle = battleAs(1);
     const result = reduceFlow(battle, { type: 'match_finished' });
     for (const from of [battle, result]) {
-      expect(reduceFlow(from, { type: 'lan_goto', screen: 'character_select' })).toMatchObject({
-        screen: 'character_select',
-        fighters: ['chef', 'police'],
-        localSlot: 1,
-        paused: false,
+      expect(reduceFlow(from, selectAs(1))).toMatchObject({
+        screen: 'character_select', localSlot: 1, paused: false, room: undefined, matchSeed: null,
       });
-      expect(reduceFlow(from, { type: 'lan_goto', screen: 'stage_select' })).toMatchObject({
-        screen: 'stage_select',
-        fighters: ['chef', 'police'],
-        stageId: 'kitchen',
+      expect(reduceFlow(from, stageAs(1))).toMatchObject({
+        screen: 'stage_select', fighters: ['chef', 'police'], matchSeed: null,
       });
     }
   });
 
   it('lan_exit 可從任何房間畫面觸發，固定回 lan_lobby、解除暫停、localSlot 歸 0；大廳內再收到不變', () => {
     const room = roomAs(1);
-    const stage = reduceFlow(room, { type: 'lan_goto', screen: 'stage_select', fighters: ['chef', 'police'] });
-    const loading = reduceFlow(stage, START);
+    const stage = reduceFlow(room, stageAs(1));
+    const loading = reduceFlow(stage, startAs(1));
     const battle = reduceFlow(loading, { type: 'battle_loaded' });
     const paused = reduceFlow(battle, { type: 'pause' });
     const result = reduceFlow(battle, { type: 'match_finished' });

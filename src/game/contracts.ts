@@ -18,20 +18,30 @@ import type { Camera, Object3D, PerspectiveCamera, Scene, WebGLRenderer } from '
 import type {
   AIDifficulty,
   AttackActionState,
+  BattleFormat,
+  BattleLineupIssue,
   CombatEvent,
   DeepReadonly,
+  EliminationReason,
   FighterId,
+  FighterSlot,
   GameMode,
+  GuestSeatIndex,
   MatchState,
   PlayerSlot,
+  RoomRole,
+  RoomSeatIndex,
+  RoomSyncMode,
   RoundResult,
   StageId,
+  TargetCycle,
+  TeamId,
 } from '../types/combat';
-import type { CharacterVariant, QualityTier } from '../types/assets';
+import type { CharacterVariant, CrowdPerformanceProfile, CrowdTier, QualityTier } from '../types/assets';
 import type { KeyboardLayoutId, TouchControlsSink } from '../types/input';
 import type { StageSceneInstance } from '../types/stage';
 import type { CharacterRigInstanceExt } from '../assets/characters';
-import type { NetErrorCategory, NetErrorCode, RematchChoice } from '../net/index';
+import type { NetErrorCategory, NetErrorCode, RematchChoice, RoomPhase, RoomSeatEventKind } from '../net/index';
 
 // ---------------------------------------------------------------------------
 // 設定（game 持有並存 localStorage；UI 修改經 UiIntent 回報）
@@ -255,30 +265,86 @@ export interface FighterPose {
   yaw: number;
 }
 
-/** game 每個渲染幀交給 BattleView 的資料。 */
+/** game 每個渲染幀交給 BattleView 的資料。2–8 人（docs/lan-8p-spec.md §5.1）：2P 狀態／事件可直接傳入（協變）。 */
 export interface BattleFrame {
-  /** 核心即時狀態（唯讀；core 會原地修改，不要保存參照跨幀比較）。 */
-  readonly state: DeepReadonly<MatchState>;
-  /** 本渲染幀最後一次 step 之前的雙方姿態；插值 = lerp(prevPoses, state, alpha)，yaw 走最短角。 */
-  readonly prevPoses: readonly [FighterPose, FighterPose];
+  /** 核心即時狀態（唯讀；core 會原地修改，不要保存參照跨幀比較）。加入方／觀戰為 createSnapshotBuffer 插值結果。 */
+  readonly state: DeepReadonly<MatchState<FighterSlot>>;
+  /**
+   * 本渲染幀最後一次 step 之前的各欄位姿態（依 FighterSlot，長度 = state.fighters.length）；
+   * 插值 = lerp(prevPoses, state, alpha)，yaw 走最短角。
+   */
+  readonly prevPoses: readonly [FighterPose, FighterPose, ...FighterPose[]];
   /** 0–1：accumulator / FIXED_TIMESTEP_SECONDS。 */
   readonly alpha: number;
   /** 真實渲染幀秒數（已夾限 ≤ 0.1）；暫停時 0。用於 rig 淡入淡出、鏡頭平滑。 */
   readonly dt: number;
   /** 呈現秒數 = dt × state.timeScale（KO 慢動作 < dt）；暫停時 0。用於粒子、場地動態、rig timestep。 */
   readonly scaledDt: number;
-  /** 本渲染幀內所有 step 產生的事件（依 tick 先後）。暫停時為空。 */
-  readonly events: readonly CombatEvent[];
+  /** 本渲染幀內所有 step 產生的事件（依 tick 先後；快照模式每個事件只送一次）。暫停時為空。 */
+  readonly events: readonly CombatEvent<FighterSlot>[];
   readonly paused: boolean;
+}
+
+/** 觀戰視角：overview = 全場鳥瞰框住全體存活者；follow = 跟隨指定角色；auto = 依近期 hit／eliminated／必殺自動焦點。 */
+export const SPECTATOR_CAMERA_MODES = ['overview', 'follow', 'auto'] as const;
+export type SpectatorCameraMode = (typeof SPECTATOR_CAMERA_MODES)[number];
+
+/**
+ * 鏡頭角色：duel = 既有 2P 鎖定鏡頭（localSlot 省略且 2 人）；fighter = 本機參戰者框住「本機 + targetSlot」；
+ * spectator = 觀戰（localSlot 為 null，或本機參戰者已淘汰）。
+ */
+export type BattleCameraRole = 'duel' | 'fighter' | 'spectator';
+
+export interface BattleCameraStatus {
+  readonly role: BattleCameraRole;
+  /** role 為 spectator 時的視角；其餘為 null。 */
+  readonly spectatorMode: SpectatorCameraMode | null;
+  /** follow／auto 目前跟隨的欄位；overview 或非觀戰為 null。 */
+  readonly followSlot: FighterSlot | null;
+  /** 60 Hz 骨架、遮擋射線、VFX 優先與音效全音量的焦點欄位（≤ 3；本機、鎖定目標或跟隨對象與其目標）。 */
+  readonly focusSlots: readonly FighterSlot[];
+  /** 本機參戰者已淘汰（自動轉為 spectator／follow，inputYaw 凍結為淘汰前的值）。 */
+  readonly localEliminated: boolean;
+}
+
+/** 降載除錯快照（每幀原地更新；game 可直接併入 GameDebugSnapshot，E2E 效能預算讀這裡）。 */
+export interface BattlePerfSnapshot {
+  readonly tier: CrowdTier;
+  /** 實際生效的檔位（crowdPerformanceProfile(fighterCount, { mobile, quality })）。 */
+  readonly profile: CrowdPerformanceProfile;
+  readonly fighterCount: number;
+  /** 上一幀實際呼叫 rig.playState 的骨架數（焦點 + 交錯的非焦點）。 */
+  readonly skeletonUpdates: number;
+  /** 腳底假陰影 InstancedMesh 的實例數（duel 恆 0，未建立）。 */
+  readonly blobShadowInstances: number;
+  /** 欄位／隊伍辨識環的實例數（duel 恆 0，未建立）。 */
+  readonly markerInstances: number;
+  /** 上一幀遮擋射線條數（≤ profile.maxOcclusionRays）。 */
+  readonly occlusionRays: number;
+  /** 套用 reducedDetail 的骨架數。 */
+  readonly reducedDetailRigs: number;
+  readonly vfx: Readonly<VfxStats>;
 }
 
 export interface BattleViewOptions {
   gameRenderer: GameRenderer;
   stage: StageSceneInstance;
-  /** 依 PlayerSlot 索引；鏡像戰 P2 已以 variant 'alternate' 載入。 */
-  rigs: readonly [CharacterRigInstanceExt, CharacterRigInstanceExt];
+  /**
+   * 依 FighterSlot 索引（長度 = 參戰人數 2–8）。材質變體已依 characterVariantForSlot(fighters, slot) 載入
+   * （2 人時等同既有鏡像戰 P2 alternate 規則）。
+   */
+  rigs: readonly [CharacterRigInstanceExt, CharacterRigInstanceExt, ...CharacterRigInstanceExt[]];
   quality: QualityTier;
-  initialState: DeepReadonly<MatchState>;
+  initialState: DeepReadonly<MatchState<FighterSlot>>;
+  /**
+   * 本機參戰欄位。省略（undefined）= 既有 2P 行為（鎖定鏡頭框住 P1／P2，PvE、本機 2P、區網 Lockstep 皆同）；
+   * FighterSlot = 本機參戰者（3+ 人框住本機 + targetSlot）；null = 觀戰者。
+   */
+  localSlot?: FighterSlot | null;
+  /** 降載檔位的行動旗標；省略 = gameRenderer.mobile。 */
+  mobile?: boolean;
+  /** 觀戰初始視角（省略 = 'auto'）。 */
+  spectatorMode?: SpectatorCameraMode;
 }
 
 export interface BattleView {
@@ -296,7 +362,7 @@ export interface BattleView {
   update(frame: BattleFrame): void;
   render(): void;
   /** round_intro 開始（含再戰 reset 後）：清除 VFX 與暫態、鏡頭立即對準雙方（不平滑）。 */
-  resetRound(state: DeepReadonly<MatchState>): void;
+  resetRound(state: BattleFrame['state']): void;
   /**
    * 觸控覆層顯示中（game 依 TouchUiBinding.active 且畫面為 battle 呼叫）：低高度橫屏改用觸控安全構圖，
    * 只做投影偏移（camera.setViewOffset）與取景寬度收窄，不改鏡頭位置規則（CAMERA_CLEARANCE）與 inputYaw。
@@ -314,6 +380,27 @@ export interface BattleView {
    * 並 gameRenderer.applyStage(scene, null)。不 dispose stage 與 rigs（由 game 的 BattleSession 釋放）。可重複呼叫。
    */
   dispose(): void;
+
+  // ---- 2–8 人（docs/lan-8p-spec.md §5.1）：2P 呼叫端可完全忽略以下成員 ----
+
+  /** 建立時的 localSlot（undefined = 既有 2P）。 */
+  readonly localSlot: FighterSlot | null | undefined;
+  /** 目前鏡頭角色、觀戰視角、跟隨與焦點欄位（每幀原地更新的唯讀檢視；需保存請複製）。 */
+  readonly cameraStatus: Readonly<BattleCameraStatus>;
+  /** 降載檔位與每幀統計（原地更新的唯讀檢視）。 */
+  readonly perf: Readonly<BattlePerfSnapshot>;
+  /**
+   * 切換觀戰視角（role 為 spectator 時立即生效、平滑過渡；參戰中先記住，淘汰後套用）。
+   * 'follow' 且尚未指定跟隨對象時，跟隨最小欄位的存活者。冪等。
+   */
+  setSpectatorMode(mode: SpectatorCameraMode): void;
+  /**
+   * 跟隨上一位（-1）／下一位（+1）存活參戰者（依欄位循環、略過已淘汰），並切到 'follow'。
+   * 回傳新的跟隨欄位；非觀戰或沒有存活者時回傳 null 且不改變。
+   */
+  cycleFollow(dir: TargetCycle): FighterSlot | null;
+  /** 跟隨指定欄位並切到 'follow'；欄位不存在或已淘汰回傳 false 且不改變。 */
+  followSlot(slot: FighterSlot): boolean;
 }
 
 export type CreateBattleView = (options: BattleViewOptions) => BattleView;
@@ -357,20 +444,28 @@ export type CreateShowroomView = (options: { gameRenderer: GameRenderer; quality
 // ---------------------------------------------------------------------------
 
 export interface VfxContext {
-  readonly state: DeepReadonly<MatchState>;
-  readonly rigs: readonly [CharacterRigInstanceExt, CharacterRigInstanceExt];
+  readonly state: DeepReadonly<MatchState<FighterSlot>>;
+  /** 依 FighterSlot 索引（2–8 具）。 */
+  readonly rigs: readonly [CharacterRigInstanceExt, CharacterRigInstanceExt, ...CharacterRigInstanceExt[]];
   readonly camera: PerspectiveCamera;
+  /** 焦點欄位（BattleCameraStatus.focusSlots）：總池滿時優先保留；省略 = 全部視為焦點（既有 2P 行為）。 */
+  readonly focusSlots?: readonly FighterSlot[];
 }
 
 export interface VfxStats {
   activeParticles: number;
   pooledObjects: number;
+  /** 2–8 人：目前顯示的地面區域／光束（含水柱）數，皆 ≤ 固定池上限。 */
+  activeZones?: number;
+  activeBeams?: number;
+  /** 2–8 人：因總活躍粒子硬上限而略過的噴發次數（累計，clear() 歸零）。 */
+  cappedEmissions?: number;
 }
 
 export interface VfxSystem {
   /** 加入戰鬥 scene 的根節點。 */
   readonly root: Object3D;
-  handleEvent(event: CombatEvent, context: VfxContext): void;
+  handleEvent(event: CombatEvent<FighterSlot>, context: VfxContext): void;
   /**
    * dt = BattleFrame.scaledDt。地面區域（熱油池、濃煙）與投射物（油花、水柱、水龍）
    * 建議每幀依 state.fighters[i].zones / projectiles 的 id 對帳生成／回收，而非只靠事件。
@@ -382,7 +477,14 @@ export interface VfxSystem {
   dispose(): void;
 }
 
-export type CreateVfxSystem = (options: { quality: QualityTier }) => VfxSystem;
+export type CreateVfxSystem = (options: {
+  quality: QualityTier;
+  /**
+   * 2–8 人降載檔位（vfxEmissionScale、總活躍粒子硬上限、非焦點持續噴發減頻）。
+   * 省略 = duel（既有 2P 行為與池上限完全不變）。池上限恆不隨人數成長。
+   */
+  crowd?: CrowdPerformanceProfile;
+}) => VfxSystem;
 
 // ---------------------------------------------------------------------------
 // 音效（src/audio/）— Web Audio 程序化合成，全程一個實例
@@ -410,7 +512,16 @@ export interface AudioSystem {
    * 戰鬥事件 → SFX：打擊（依 strength）、格擋、破防、4 職業招式（依 moveId / projectile / zone kind）、
    * 回合宣告／FIGHT／KO／時間到／勝負的程序化提示音（不做真人語音）。
    */
-  handleEvents(events: readonly CombatEvent[], state: DeepReadonly<MatchState>): void;
+  handleEvents(
+    events: readonly CombatEvent<FighterSlot>[],
+    state: DeepReadonly<MatchState<FighterSlot>>,
+    /**
+     * 2–8 人（選用）：BattleView.cameraStatus.focusSlots。非焦點角色的 cue 音量 ×0.6、同 cue 節流間隔 ×2。
+     * 省略 = 全部視為焦點。同時發聲 ≤ maxConcurrentVoices；同 cue 最短間隔依
+     * crowdPerformanceProfile(state.fighters.length).sameCueMinIntervalMs（2 人為 0 = 不節流）。
+     */
+    focusSlots?: readonly FighterSlot[],
+  ): void;
   /** KO 慢動作：依倍率壓低音高或加低通。1 = 正常。 */
   setTimeScale(scale: number): void;
   /** 場地環境音（低音量循環）；null 停止。 */
@@ -434,7 +545,11 @@ export type LanRole = 'host' | 'guest';
  * 大廳步驟（game 推導）：
  * choose → host_gathering → host_offer（顯示 Offer QR＋複製，收 Answer）→ host_connecting → connected；
  * choose → guest_scan（收 Offer）→ guest_gathering → guest_answer（顯示 Answer QR＋複製，等 open）→ connected；
- * 任何步驟不可恢復錯誤 → failed（error 非 null）；connected 後 game 隨即切 character_select。
+ * 任何步驟不可恢復錯誤 → failed（error 非 null）。
+ * 2–8 人房間（src/game/LAN8_PLAN.md §2）：一律走星狀房間協議；首位加入方連通後雙方停在 room（名冊），
+ * 由房主按「開始選角」才進 character_select。房主在 room 為空席產生配對碼時回到 host_gathering → host_offer
+ * → host_connecting → room（LanRoomStatus.pairingSeat = 該席；其他已連線成員不受影響）。
+ * connected 僅保留給舊 2P 路徑相容（新控制器不再使用）。
  */
 export type LanLobbyStep =
   | 'choose'
@@ -445,6 +560,7 @@ export type LanLobbyStep =
   | 'guest_gathering'
   | 'guest_answer'
   | 'connected'
+  | 'room'
   | 'failed';
 
 /** idle = 沒有 peer；awaiting_answer = 房主已出 Offer 等 Answer；connecting = 已交換碼等 DataChannel open＋hello。 */
@@ -496,8 +612,13 @@ export interface LanStatus {
   readonly stageCursor: StageId | null;
   readonly wait: LanWaitReason;
   readonly pausedBy: LanPausedBy;
-  /** 結算投票（依 PlayerSlot）；每次 match_start／return_to 後清空。 */
+  /** 結算投票（依 PlayerSlot）；每次 match_start／return_to 後清空。房間協議改由房主決定，恆為 [null, null]。 */
   readonly votes: readonly [RematchChoice | null, RematchChoice | null];
+  /**
+   * 2–8 人房間名冊（新房間控制器恆填寫；選用只為相容既有 fixture）。
+   * 房間內 localSlot（PlayerSlot）語意 = 房主 0／加入方 1，只供既有 2P 介面；多人一律看 room.selfSeat／localFighterSlot。
+   */
+  readonly room?: LanRoomStatus;
 }
 
 /** window.__ARENA__.snapshot().lan（恆存在；非 LAN 時 role null、connectionState 'idle'）。 */
@@ -520,7 +641,88 @@ export interface LanDebugSnapshot {
   readonly localCode: string | null;
   readonly matchId: number | null;
   readonly lastError: NetErrorCode | null;
+  /** 2–8 人房間（新房間控制器恆填寫；未在房間為 null）。 */
+  readonly room?: LanRoomDebugSnapshot | null;
 }
+
+// ---------------------------------------------------------------------------
+// 2–8 人星狀區網房間（docs/lan-8p-spec.md §5.2；實作計畫 src/game/LAN8_PLAN.md）
+// 房主（席位 0）是名冊唯一真相；UI 只讀以下型別並以 UiIntent 回報操作。
+// ---------------------------------------------------------------------------
+
+/** 席位連線：offering = 已出配對碼等回覆；closed = 對局中斷線（保留名次，回房間大廳後轉 empty）。 */
+export type LanSeatState = 'empty' | 'offering' | 'connecting' | 'open' | 'closed';
+
+export interface LanSeatView {
+  readonly seat: RoomSeatIndex;
+  readonly state: LanSeatState;
+  /** 本機所在席位。 */
+  readonly self: boolean;
+  /** 未佔用（empty／offering／connecting）為 null。 */
+  readonly role: RoomRole | null;
+  /** 分隊格式的參戰者為 0｜1；ffa 或觀戰為 null。 */
+  readonly team: TeamId | null;
+  readonly fighterId: FighterId | null;
+  readonly locked: boolean;
+  /** 整數 ms。房主端各席 seatRttMs（席位 0 = null）；加入方只有自己席位（往房主 RTT），其餘 null。 */
+  readonly rttMs: number | null;
+  /** 本場對局的參戰欄位（seatsByFighterSlot）；尚未開局或觀戰為 null。 */
+  readonly fighterSlot: FighterSlot | null;
+}
+
+export interface LanRoomStatus {
+  readonly selfSeat: RoomSeatIndex;
+  readonly isHost: boolean;
+  /** 名冊階段（room_roster.phase）。 */
+  readonly phase: RoomPhase;
+  readonly format: BattleFormat;
+  /** 長度恆為 8，依席位索引。 */
+  readonly seats: readonly LanSeatView[];
+  readonly memberCount: number;
+  readonly fighterCount: number;
+  readonly spectatorCount: number;
+  /** validateBattleLineup(format, fighterCount, teams)；null = 合法。 */
+  readonly lineupIssue: BattleLineupIssue | null;
+  /** 房主且 lineupIssue 為 null（「開始選角」與選場地「開戰」鈕的啟用條件）。 */
+  readonly canStart: boolean;
+  /** 名冊推算（roomSyncModeFor）；對局中為本場實際值。 */
+  readonly syncMode: RoomSyncMode;
+  readonly localRole: RoomRole;
+  /** 本場本機參戰欄位；觀戰或尚未開局為 null。 */
+  readonly localFighterSlot: FighterSlot | null;
+  /** 房主正在顯示配對面板的席位；無則 null（加入方恆 null）。 */
+  readonly pairingSeat: GuestSeatIndex | null;
+  /** 最近一則席位提示（room_seat_event），約 4 s 後清為 null。 */
+  readonly notice: { readonly seat: RoomSeatIndex; readonly event: RoomSeatEventKind } | null;
+}
+
+/** window.__ARENA__.snapshot().lan.room（唯讀複本；seats 為 8 筆複本）。 */
+export interface LanRoomDebugSnapshot extends LanRoomStatus {
+  /** host_snapshot：房主最近廣播／加入方最近收到的快照 seq；lockstep 或未開局為 null。 */
+  readonly snapshotSeq: number | null;
+  /** 加入方插值延遲（SnapshotBuffer.delayTicks）；房主與 lockstep 為 null。 */
+  readonly interpDelayTicks: number | null;
+}
+
+/** 對戰／結算畫面的房間資訊（ScreenModel.battle／result 的 room；PvE 與舊 2P 省略）。 */
+export interface BattleRoomInfo {
+  /** 本機參戰欄位；null = 觀戰者。 */
+  readonly localSlot: FighterSlot | null;
+  readonly format: BattleFormat;
+  /** 依 FighterSlot；ffa 為 null。 */
+  readonly teams: readonly TeamId[] | null;
+  /** FighterSlot → 席位。 */
+  readonly slotSeats: readonly RoomSeatIndex[];
+  readonly syncMode: RoomSyncMode;
+  readonly isHost: boolean;
+}
+
+/** 觀戰視角列的 5 個按鈕：overview／follow／auto → setSpectatorMode；prev／next → cycleFollow(-1｜1)。 */
+export const SPECTATOR_BAR_ACTIONS = ['overview', 'follow', 'prev', 'next', 'auto'] as const;
+export type SpectatorBarAction = (typeof SPECTATOR_BAR_ACTIONS)[number];
+
+/** HUD 版型（src/ui 純函式依 fighters 數、room.localSlot 與 camera.role 推得）。 */
+export type HudLayout = 'duel' | 'crowd' | 'spectator';
 
 // ---------------------------------------------------------------------------
 // UI（src/ui/、src/styles/）— DOM 疊在 canvas 上；不 import render / audio / game 實作
@@ -552,16 +754,25 @@ export interface MatchSummaryPlayer {
   roundWins: number;
   maxCombo: number;
   damageDealt: number;
+  /** 2–8 人房間（房間對局恆填寫）：席位、隊伍、整場名次（MatchState.placements）、淘汰原因（未淘汰 null）。 */
+  seat?: RoomSeatIndex;
+  teamId?: TeamId | null;
+  placement?: number | null;
+  eliminated?: EliminationReason | null;
 }
 
 export interface MatchSummary {
   mode: GameMode;
   aiDifficulty: AIDifficulty | null;
   stageId: StageId;
-  /** null = 平手。 */
-  winner: PlayerSlot | null;
-  players: readonly [MatchSummaryPlayer, MatchSummaryPlayer];
-  results: readonly RoundResult[];
+  /** null = 平手（分隊恆 null，看 winnerTeam）。 */
+  winner: FighterSlot | null;
+  /** 依 FighterSlot（2–8）。 */
+  players: readonly [MatchSummaryPlayer, MatchSummaryPlayer, ...MatchSummaryPlayer[]];
+  results: readonly RoundResult<FighterSlot>[];
+  /** 2–8 人：對戰格式與勝隊（ffa 為 null）。 */
+  format?: BattleFormat;
+  winnerTeam?: TeamId | null;
 }
 
 /**
@@ -585,7 +796,8 @@ export type ScreenModel =
   | {
       readonly id: 'stage_select';
       readonly mode: GameMode;
-      readonly fighters: readonly [FighterId, FighterId];
+      /** 依 FighterSlot（房間 2–8 人）。 */
+      readonly fighters: readonly [FighterId, FighterId, ...FighterId[]];
       readonly selected: StageId | null;
       /** LAN 加入方（1）唯讀：游標跟隨 LanStatus.stageCursor，確認鈕停用並顯示「等待房主開戰」。 */
       readonly localSlot: PlayerSlot;
@@ -595,12 +807,20 @@ export type ScreenModel =
       readonly id: 'battle';
       readonly mode: GameMode;
       readonly aiDifficulty: AIDifficulty | null;
-      readonly fighters: readonly [FighterId, FighterId];
+      /** 依 FighterSlot（房間 2–8 人）。 */
+      readonly fighters: readonly [FighterId, FighterId, ...FighterId[]];
       readonly stageId: StageId;
-      /** HUD「你／對手」標示與 update() 回傳 fighters[localSlot].meterFull（觸控必殺鍵發光）。 */
+      /** HUD「你／對手」標示與 update() 回傳 fighters[localSlot].meterFull（觸控必殺鍵發光）。房間內以 room.localSlot 為準。 */
       readonly localSlot: PlayerSlot;
+      /** 房間對局（lockstep 與 host_snapshot 皆填）；PvE 省略。 */
+      readonly room?: BattleRoomInfo;
     }
-  | { readonly id: 'result'; readonly summary: MatchSummary; readonly localSlot: PlayerSlot };
+  | {
+      readonly id: 'result';
+      readonly summary: MatchSummary;
+      readonly localSlot: PlayerSlot;
+      readonly room?: BattleRoomInfo;
+    };
 
 export type ScreenId = ScreenModel['id'];
 
@@ -608,16 +828,32 @@ export type ScreenId = ScreenModel['id'];
 export type Announcement =
   | { readonly kind: 'round'; readonly round: number; readonly final: boolean }
   | { readonly kind: 'fight' }
-  | { readonly kind: 'ko'; readonly winner: PlayerSlot | null }
+  | { readonly kind: 'ko'; readonly winner: FighterSlot | null; readonly winnerTeam?: TeamId | null }
   | { readonly kind: 'time_up' }
-  | { readonly kind: 'round_winner'; readonly winner: PlayerSlot | null; readonly round: number }
-  | { readonly kind: 'match_winner'; readonly winner: PlayerSlot | null };
+  | {
+      readonly kind: 'round_winner';
+      readonly winner: FighterSlot | null;
+      readonly round: number;
+      readonly winnerTeam?: TeamId | null;
+    }
+  | { readonly kind: 'match_winner'; readonly winner: FighterSlot | null; readonly winnerTeam?: TeamId | null }
+  /** 3–8 人中途淘汰（EliminatedEvent；決勝那次之後照常接 ko）。 */
+  | {
+      readonly kind: 'eliminated';
+      readonly slot: FighterSlot;
+      readonly reason: EliminationReason;
+      readonly placement: number;
+      readonly by: FighterSlot | null;
+    };
 
 /** battle 畫面每個渲染幀的 HUD 資料。延遲扣血條、連段淡出等動畫由 UI 自行以 dt 推進。 */
 export interface HudModel {
-  readonly state: DeepReadonly<MatchState>;
+  /** 2–8 人；加入方／觀戰為插值狀態。 */
+  readonly state: DeepReadonly<MatchState<FighterSlot>>;
   readonly dt: number;
   readonly paused: boolean;
+  /** 房間對局：BattleView.cameraStatus 複本（HUD 版型、觀戰列高亮、本機淘汰轉觀戰）；PvE 省略。 */
+  readonly camera?: Readonly<BattleCameraStatus>;
 }
 
 /** UI → game 的意圖。UI 不自行切換畫面，一律等 game 呼叫 show()。 */
@@ -666,7 +902,28 @@ export type UiIntent =
   /** 選角：本機鎖定／解除（雙方皆鎖定後由房主推進到 stage_select）。 */
   | { readonly type: 'lan_select_lock'; readonly fighterId: FighterId; readonly locked: boolean }
   /** 選場地：房主游標移動（加入方送出會被忽略）。 */
-  | { readonly type: 'lan_stage_cursor'; readonly stageId: StageId };
+  | { readonly type: 'lan_stage_cursor'; readonly stageId: StageId }
+  // --- 2–8 人房間（LAN8_PLAN.md §2）。非房主送出房主專用意圖一律忽略。
+  /** 房主：為空席產生配對碼（→ host_offer、pairingSeat = seat）；對 offering 席位 = 重新顯示原碼。 */
+  | { readonly type: 'lan_open_seat'; readonly seat: GuestSeatIndex }
+  /** 房主：取消配對（offering／connecting）或移除成員（open → 對方 room_kicked）。冪等。 */
+  | { readonly type: 'lan_release_seat'; readonly seat: GuestSeatIndex }
+  /** 房主：收起配對面板回名冊（offering 席位的碼仍有效）。 */
+  | { readonly type: 'lan_close_pairing' }
+  /** 本機切換參戰／觀戰（lobby、character_select、result 階段；房主也可）。 */
+  | { readonly type: 'lan_set_role'; readonly role: RoomRole }
+  /** 分隊格式選隊：省略 seat = 本機；房主可帶 seat 調整他人。 */
+  | { readonly type: 'lan_set_team'; readonly team: TeamId; readonly seat?: RoomSeatIndex }
+  /** 房主：對戰格式（ffa／team_2v2／team_3v3／team_4v4）。 */
+  | { readonly type: 'lan_set_format'; readonly format: BattleFormat }
+  /** 房主：名冊 → 選角（canStart 才有效）。 */
+  | { readonly type: 'lan_start_select' }
+  /** 房主賽後：回房間大廳（room_return_to lobby，所有連線保留）。 */
+  | { readonly type: 'lan_return_room' }
+  /** 3–8 人對戰：點選迷你血條鎖定目標（併入本機下一筆輸入的 targetSelect）。 */
+  | { readonly type: 'target_select'; readonly slot: FighterSlot }
+  /** 觀戰視角列（觀戰者或本機已淘汰時有效）。 */
+  | { readonly type: 'spectator_view'; readonly action: SpectatorBarAction };
 
 /** game → UI 的觸控綁定。 */
 export interface TouchUiBinding {

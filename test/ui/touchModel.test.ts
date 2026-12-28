@@ -131,6 +131,17 @@ describe('ui/touchModel', () => {
         contextLost: true,
       }),
     ).toBe(false);
+    // Spectators (or eliminated fighters switched to spectator) MUST hide touch overlay
+    expect(
+      shouldShowTouchOverlay({
+        active: true,
+        screen: 'battle',
+        paused: false,
+        portraitBlocked: false,
+        contextLost: false,
+        spectating: true,
+      }),
+    ).toBe(false);
   });
 
   it('computes portrait orientation prompt visibility and non-deadlocking menu dismissal', () => {
@@ -298,6 +309,9 @@ describe('行動前端邊界與樣式回歸保護', () => {
     expect(css).toContain('.ui-root.is-touch-device .ui-pause-overlay');
     expect(css).toContain('.ui-root.is-touch-device .ui-modal-backdrop');
     expect(css).toContain('.ui-root.is-touch-device .ui-screen-lan');
+    expect(css).toContain('.ui-root.is-touch-device .ui-lan-room-panel');
+    expect(css).toContain('.ui-root.is-touch-device .hud-spectator-bar');
+    expect(css).toContain('.ui-root.is-touch-device .ui-touch-target-btn');
     expect(css).toMatch(/\.ui-title-sub\s*\{[^}]*text-wrap:\s*balance;/s);
     // 標準寫法必須先寫 -webkit-backdrop-filter 再寫 backdrop-filter，避免 LightningCSS 壓縮時移除標準屬性
     expect(css).toMatch(/-webkit-backdrop-filter:\s*none;\s*backdrop-filter:\s*none;/);

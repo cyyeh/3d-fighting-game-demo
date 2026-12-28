@@ -115,6 +115,7 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
   let resultHandle: ResultScreenHandle | null = null;
   let touchBinding: TouchUiBinding | null = null;
   let battlePaused = false;
+  let hudSpectating = false;
   let renderContextLost = false;
   let isPortrait = readIsPortrait(portraitMedia);
   let portraitDismissedForMenu = false;
@@ -138,7 +139,7 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
       return selectHandle.getHighlightedFighters();
     }
     if (currentScreen.id === 'result') {
-      return [currentScreen.summary.players[0].fighterId, currentScreen.summary.players[1].fighterId];
+      return currentScreen.summary.players.map((p) => p.fighterId);
     }
     return [];
   };
@@ -185,8 +186,12 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
       paused: battlePaused,
       portraitBlocked,
       contextLost: renderContextLost,
+      spectating: hudSpectating,
     });
     touchOverlay.setVisible(showTouch);
+    const showTargetCycle =
+      showTouch && battleHandle !== null && battleHandle.getLayout() === 'crowd';
+    touchOverlay.setTargetCycleVisible(showTargetCycle);
   };
 
   const portraitPrompt = createPortraitPrompt(() => {
@@ -402,6 +407,7 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
     loadingHandle = null;
     resultHandle = null;
     battlePaused = false;
+    hudSpectating = screen.id === 'battle' && screen.room?.localSlot === null;
     modals.close();
     root.dataset.screen = screen.id;
 
@@ -433,10 +439,11 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
         break;
       case 'battle':
         battleHandle = renderBattleHud(menuCtx, screen);
+        hudSpectating = battleHandle.getLayout() === 'spectator';
         screenLayer.appendChild(battleHandle.element);
         break;
       case 'result':
-        resultHandle = renderResultScreen(menuCtx, screen.summary, screen.localSlot);
+        resultHandle = renderResultScreen(menuCtx, screen.summary, screen.localSlot, screen.room);
         screenLayer.appendChild(resultHandle.element);
         break;
     }
@@ -460,7 +467,14 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
     },
     updateHud(hud: HudModel) {
       if (disposed || !battleHandle) return;
+      const prevLayout = battleHandle.getLayout();
       const localMeterFull = battleHandle.update(hud);
+      const nextLayout = battleHandle.getLayout();
+      const nextSpectating = nextLayout === 'spectator';
+      if (nextSpectating !== hudSpectating || nextLayout !== prevLayout) {
+        hudSpectating = nextSpectating;
+        syncPortraitAndTouch();
+      }
       touchOverlay.sync(localMeterFull);
     },
     announce(announcement: Announcement) {
@@ -557,6 +571,7 @@ export const createGameUi: CreateGameUi = (container, handlers): GameUi => {
     setLanStatus(next: LanStatus | null) {
       if (disposed) return;
       lanStatus = next;
+      lanLobbyHandle?.syncLanStatus(next);
       selectHandle?.syncLanStatus(next);
       stageHandle?.syncLanStatus(next);
       battleHandle?.syncLanStatus(next);
@@ -640,11 +655,18 @@ export {
   TOUCH_BUTTON_SHORT_LABELS,
 } from './format';
 export {
+  buildMiniBarSnapshots,
   createActiveAnnouncement,
   createHudTracker,
+  findNextTargetSlot,
+  hudMarkerColor,
+  resolveHudLayout,
+  resolveSpectatorBarState,
   stepComboDisplay,
   stepDamageTrail,
   stepHudTracker,
+  UI_FIGHTER_SLOT_COLORS,
+  UI_TEAM_COLORS,
   updateDamageTrailForFighter,
 } from './hudModel';
 export {
@@ -698,14 +720,27 @@ export {
   toggleInstallGuidePlaying,
 } from './installGuideModel';
 export {
+  BATTLE_FORMAT_OPTIONS,
+  buildResultStandings,
+  formatBattleFormatLabel,
   formatBattleSlotTag,
+  formatEliminationReason,
   formatLanBadge,
   formatLanPausedBy,
   formatLanVoteSummary,
   formatLanWaitText,
+  formatLineupIssue,
   formatQrScanState,
   formatRematchChoice,
+  formatRoomPausedBy,
+  formatRoomSyncModeLabel,
+  formatSeatNotice,
+  formatSeatStateLabel,
+  formatTeamAttr,
+  formatTeamLabel,
   LAN_TROUBLESHOOT_TIPS,
   resolveLanFailureTitle,
   resolveLanLobbyView,
+  resolveRoomSelectRoster,
+  resolveSeatViewModel,
 } from './lanModel';

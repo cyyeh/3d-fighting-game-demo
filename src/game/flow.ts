@@ -2,13 +2,12 @@
  * 遊戲流程狀態機（純邏輯）：標題 → 模式 → 選角 → 選場地 → 載入 → BO3 對戰 → 結算 → 再戰／換角／換場地／回標題。
  * 副作用（建立／釋放 BattleSession、展示台、音效）由 app.ts 依前後狀態差異執行。
  *
- * 區網對戰（mode 'pvp' 一律為 LAN）：模式選擇 → lan_lobby →（連線）→ 選角 → 選場地 → 載入 → 對戰 → 結算。
- * 連線後的換頁一律由系統事件驅動（lan_goto／lan_match_start／lan_exit，來源是 src/game/lan.ts 依房主權威與
- * 對手訊息決定），UI 的 confirm_fighters／confirm_stage／back／rematch／reselect_* 在 LAN 下不直接換頁。
+ * 區網換頁由房主控制器透過 lan_room_screen、lan_match_start 與 lan_exit 驅動。
+ * 配對期間留在大廳，房主確認參戰名冊後才開始選角。
  */
 
 import type { AIDifficulty, FighterId, GameMode, PlayerSlot, StageId } from '../types/combat';
-import type { ScreenId, ScreenModel, UiIntent } from './contracts';
+import type { BattleRoomInfo, ScreenId, ScreenModel, UiIntent } from './contracts';
 
 export interface FlowState {
   readonly screen: ScreenId;
@@ -17,14 +16,16 @@ export interface FlowState {
   readonly fighters: readonly [FighterId | null, FighterId | null];
   readonly stageId: StageId | null;
   readonly paused: boolean;
-  /** 每次需要新的 BattleSession（新角色或新場地）時遞增。 */
+  /** 每次進入對戰載入（含區網再戰就緒握手）時遞增。 */
   readonly battleId: number;
-  /** 每次同組合再戰時遞增。 */
+  /** PvE 同組合再戰時遞增。 */
   readonly rematchId: number;
-  /** 本機玩家欄位：PvE 與 LAN 房主為 0、LAN 加入方為 1（lan_connected 設定，離開房間後歸 0）。 */
+  /** 相容雙欄位畫面：PvE／房主 0、加入方 1。實際戰鬥欄位見 room.localSlot。 */
   readonly localSlot: PlayerSlot;
-  /** LAN：房主在 match_start 分發的決定性種子；PvE 為 null（由 app 自行取亂數）。 */
+  /** LAN：房主在 room_match_start 分發的決定性種子；PvE 為 null（由 app 自行取亂數）。 */
   readonly matchSeed: number | null;
+  readonly room?: BattleRoomInfo;
+  readonly roomFighters?: readonly [FighterId, FighterId, ...FighterId[]];
 }
 
 /** game 內部事件（非 UI 發出）。 */
@@ -33,18 +34,18 @@ export type FlowSystemEvent =
   | { readonly type: 'battle_load_failed' }
   | { readonly type: 'match_finished' }
   | { readonly type: 'toggle_pause' }
-  /** LAN：DataChannel 開通（hello 握手完成）→ 進入選角。 */
-  | { readonly type: 'lan_connected'; readonly localSlot: PlayerSlot }
-  /** LAN：房主權威換頁（選角 ↔ 選場地、結算 → 選角／選場地）。進選場地時 fighters 為雙方鎖定結果。 */
   | {
-      readonly type: 'lan_goto';
-      readonly screen: 'character_select' | 'stage_select';
-      readonly fighters?: readonly [FighterId, FighterId];
+      readonly type: 'lan_room_screen';
+      readonly screen: 'lan_lobby' | 'character_select' | 'stage_select';
+      readonly localSlot: PlayerSlot;
+      readonly selection: FlowState['fighters'];
+      readonly fighters?: FlowState['roomFighters'];
+      readonly stageId: StageId | null;
     }
-  /** LAN：match_start（fighters／stageId／seed 為最終值）。同組合且已在對戰／結算 → 再戰，否則重新載入。 */
   | {
       readonly type: 'lan_match_start';
-      readonly fighters: readonly [FighterId, FighterId];
+      readonly fighters: NonNullable<FlowState['roomFighters']>;
+      readonly room: BattleRoomInfo;
       readonly stageId: StageId;
       readonly seed: number;
     }
@@ -67,7 +68,7 @@ export const INITIAL_FLOW: FlowState = {
 };
 
 const BATTLE_SCREENS: readonly ScreenId[] = ['loading', 'battle', 'result'];
-/** 連線後的 LAN 畫面（lan_goto／lan_match_start 的合法起點）。 */
+/** 大廳之後的房間畫面。 */
 const LAN_ROOM_SCREENS: readonly ScreenId[] = ['character_select', 'stage_select', 'loading', 'battle', 'result'];
 
 export function isBattleScreen(screen: ScreenId): boolean {
@@ -138,7 +139,7 @@ export function reduceFlow(state: FlowState, event: FlowEvent): FlowState {
         case 'mode_select':
           return { ...state, screen: 'title' };
         case 'lan_lobby':
-          return { ...state, screen: 'mode_select', localSlot: 0, matchSeed: null };
+          return { ...state, screen: 'mode_select', localSlot: 0, matchSeed: null, room: undefined, roomFighters: undefined };
         case 'character_select':
           // LAN：返回＝離開房間，由 lan.ts 改發 lan_exit；這裡不換頁（加入方的 back 也不換頁）。
           return lan ? state : { ...state, screen: 'mode_select' };
@@ -148,54 +149,34 @@ export function reduceFlow(state: FlowState, event: FlowEvent): FlowState {
           return state;
       }
 
-    case 'lan_connected':
-      if (state.screen !== 'lan_lobby') return state;
+    case 'lan_room_screen':
+      if (!isLanFlow(state)) return state;
+      if (event.screen === 'stage_select' && (!event.fighters || !isLanRoom(state))) return state;
       return {
         ...state,
-        screen: 'character_select',
-        mode: 'pvp',
-        aiDifficulty: null,
-        fighters: [null, null],
-        stageId: null,
-        paused: false,
-        localSlot: event.localSlot,
+        screen: event.screen,
+        fighters: event.fighters ? [event.fighters[0], event.fighters[1]] : event.selection,
+        roomFighters: event.fighters,
+        room: undefined,
         matchSeed: null,
-      };
-
-    case 'lan_goto': {
-      if (!isLanRoom(state) || state.screen === event.screen) return state;
-      const fighters = event.fighters ?? bothFighters(state);
-      if (event.screen === 'stage_select') {
-        if (!fighters) return state;
-        return { ...state, screen: 'stage_select', fighters: [fighters[0], fighters[1]], paused: false };
-      }
-      return {
-        ...state,
-        screen: 'character_select',
-        fighters: fighters ? [fighters[0], fighters[1]] : state.fighters,
+        stageId: event.stageId,
+        localSlot: event.localSlot,
         paused: false,
       };
-    }
 
-    case 'lan_match_start': {
+    case 'lan_match_start':
       if (!isLanRoom(state)) return state;
-      const next = {
+      return {
         ...state,
-        fighters: [event.fighters[0], event.fighters[1]] as const,
+        screen: 'loading',
+        fighters: [event.fighters[0], event.fighters[1]],
+        roomFighters: event.fighters,
+        room: event.room,
         stageId: event.stageId,
         matchSeed: event.seed,
         paused: false,
+        battleId: state.battleId + 1,
       };
-      const sameSetup =
-        state.fighters[0] === event.fighters[0] &&
-        state.fighters[1] === event.fighters[1] &&
-        state.stageId === event.stageId;
-      // 已載入同一組角色與場地（對戰中或結算）→ 只重置再戰；其餘一律重新載入。
-      if (sameSetup && (state.screen === 'battle' || state.screen === 'result')) {
-        return { ...next, screen: 'battle', rematchId: state.rematchId + 1 };
-      }
-      return { ...next, screen: 'loading', battleId: state.battleId + 1 };
-    }
 
     case 'lan_exit':
       if (!isLanRoom(state)) return state;
@@ -207,6 +188,8 @@ export function reduceFlow(state: FlowState, event: FlowEvent): FlowState {
         stageId: null,
         localSlot: 0,
         matchSeed: null,
+        room: undefined,
+        roomFighters: undefined,
       };
 
     case 'battle_loaded':
@@ -223,7 +206,7 @@ export function reduceFlow(state: FlowState, event: FlowEvent): FlowState {
       return state.screen === 'battle' && state.paused ? { ...state, paused: false } : state;
 
     case 'toggle_pause':
-      // LAN 的暫停由雙方旗標合成（lan.ts 以 pause／resume 同步），不接受本機直接切換。
+      // 房間暫停由房主控制器同步。
       return state.screen === 'battle' && !lan ? { ...state, paused: !state.paused } : state;
 
     case 'match_finished':
@@ -253,7 +236,7 @@ export function reduceFlow(state: FlowState, event: FlowEvent): FlowState {
     case 'to_title':
       return state.screen === 'title'
         ? state
-        : { ...state, screen: 'title', paused: false, localSlot: 0, matchSeed: null };
+        : { ...state, screen: 'title', paused: false, localSlot: 0, matchSeed: null, room: undefined, roomFighters: undefined };
 
     case 'preview_fighters':
     case 'update_settings':
@@ -271,6 +254,16 @@ export function reduceFlow(state: FlowState, event: FlowEvent): FlowState {
     case 'lan_select_cursor':
     case 'lan_select_lock':
     case 'lan_stage_cursor':
+    case 'lan_open_seat':
+    case 'lan_release_seat':
+    case 'lan_close_pairing':
+    case 'lan_set_role':
+    case 'lan_set_team':
+    case 'lan_set_format':
+    case 'lan_start_select':
+    case 'lan_return_room':
+    case 'target_select':
+    case 'spectator_view':
       return state;
   }
 }
@@ -295,7 +288,7 @@ export function screenModelFor(state: FlowState): ScreenModel | null {
         localSlot: state.localSlot,
       };
     case 'stage_select': {
-      const fighters = bothFighters(state);
+      const fighters = state.roomFighters ?? bothFighters(state);
       return fighters
         ? { id: 'stage_select', mode: state.mode, fighters, selected: state.stageId, localSlot: state.localSlot }
         : null;
@@ -303,7 +296,7 @@ export function screenModelFor(state: FlowState): ScreenModel | null {
     case 'loading':
       return { id: 'loading', label: '載入場地與角色中…' };
     case 'battle': {
-      const fighters = bothFighters(state);
+      const fighters = state.roomFighters ?? bothFighters(state);
       if (!fighters || !state.stageId) return null;
       return {
         id: 'battle',
@@ -312,6 +305,7 @@ export function screenModelFor(state: FlowState): ScreenModel | null {
         fighters,
         stageId: state.stageId,
         localSlot: state.localSlot,
+        ...(state.room ? { room: state.room } : {}),
       };
     }
     case 'result':

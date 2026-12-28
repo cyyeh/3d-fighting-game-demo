@@ -3,9 +3,11 @@
  * 不載入外部音檔。
  */
 
-import type { AudioSettings, AudioSystem, CreateAudioSystem, UiSoundCue } from '../game/contracts';
-import type { CombatEvent, DeepReadonly, MatchState, StageId } from '../types/combat';
-import { cueForUi, cuesForCombatEvent, lowpassHzForTimeScale, voiceForCue, type CueId } from './cues';
+import type { AudioSettings, AudioSystem, CreateAudioSystem } from '../game/contracts';
+import { CROWD_PERF_PROFILES, crowdTierFor } from '../types/assets';
+import type { StageId } from '../types/combat';
+import { eventInFocus } from '../render/crowd';
+import { createCueTimes, cueForUi, cuesForCombatEvent, lowpassHzForTimeScale, voiceForCue, type CueId } from './cues';
 import { createAudioUnlocker } from './unlock';
 
 const MAX_VOICES = 8;
@@ -112,6 +114,7 @@ function createLive(context: AudioContext, initial: AudioSettings): AudioSystem 
   let paused = false;
   let battleEnabled = true;
   let voices = 0;
+  const lastCueTime = createCueTimes();
   let disposed = false;
   const unlocker = createAudioUnlocker(context);
 
@@ -135,13 +138,13 @@ function createLive(context: AudioContext, initial: AudioSettings): AudioSystem 
     }
   };
 
-  const play = (id: CueId): void => {
-    if (disposed || context.state !== 'running' || voices >= MAX_VOICES) return;
+  const play = (id: CueId, volume = 1, limit = MAX_VOICES): boolean => {
+    if (disposed || context.state !== 'running' || voices >= limit) return false;
     const voice = voiceForCue(id);
     const now = context.currentTime;
     const gain = context.createGain();
     gain.connect(master);
-    const peak = Math.max(0.0001, voice.gain);
+    const peak = Math.max(0.0001, voice.gain * volume);
     gain.gain.setValueAtTime(0.0001, now);
     gain.gain.exponentialRampToValueAtTime(peak, now + 0.012);
     gain.gain.exponentialRampToValueAtTime(0.0001, now + Math.max(voice.duration, 0.03));
@@ -167,7 +170,7 @@ function createLive(context: AudioContext, initial: AudioSettings): AudioSystem 
         filter.disconnect();
         done();
       };
-      return;
+      return true;
     }
     const osc = context.createOscillator();
     osc.type = voice.wave;
@@ -180,6 +183,7 @@ function createLive(context: AudioContext, initial: AudioSettings): AudioSystem 
       osc.disconnect();
       done();
     };
+    return true;
   };
 
   return {
@@ -200,18 +204,38 @@ function createLive(context: AudioContext, initial: AudioSettings): AudioSystem 
       if (partial.muted !== undefined) settings.muted = partial.muted;
       applyMaster();
     },
-    playUi(cue: UiSoundCue) {
+    playUi(cue) {
       if (disposed) return;
       play(cueForUi(cue));
     },
-    handleEvents(events: readonly CombatEvent[], state: DeepReadonly<MatchState>) {
+    handleEvents(events, state, focusSlots) {
       if (disposed || !battleEnabled || state.tick < 0) return;
-      let played = 0;
-      for (const event of events) {
-        if (played >= 4) break;
-        for (const cue of cuesForCombatEvent(event)) {
-          play(cue);
-          played += 1;
+      const count = state.fighters.length;
+      if (count === 2) {
+        let played = 0;
+        for (const event of events) {
+          if (played >= 4) break;
+          for (const cue of cuesForCombatEvent(event)) {
+            play(cue);
+            played += 1;
+          }
+        }
+        return;
+      }
+      const profile = CROWD_PERF_PROFILES[crowdTierFor(count)];
+      const now = context.currentTime * 1000;
+      // 同一批次先處理焦點。成功發聲便寫入 now，同 cue 在本批後續會合併。
+      for (let pass = 0; pass < (focusSlots ? 2 : 1); pass += 1) {
+        const focused = pass === 0;
+        const interval = profile.sameCueMinIntervalMs * (focused ? 1 : 2);
+        const volume = focused ? 1 : 0.6;
+        for (const event of events) {
+          if (voices >= profile.maxConcurrentVoices) return;
+          if (eventInFocus(event, focusSlots) !== focused) continue;
+          for (const cue of cuesForCombatEvent(event)) {
+            if (now - lastCueTime[cue] + 1e-6 < interval) continue;
+            if (play(cue, volume, profile.maxConcurrentVoices)) lastCueTime[cue] = now;
+          }
         }
       }
     },

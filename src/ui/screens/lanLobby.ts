@@ -1,20 +1,35 @@
 /**
- * 同區網雙人對戰大廳（lan_lobby）：
- * - 建立房間（房主 P1）與加入房間（加入方 P2）雙流程。
- * - 純前端內嵌 SVG QR Code（createQrSvgElement）、一鍵複製（含 Clipboard / execCommand / 長按三層降級）、
- *   貼上、HTTPS 後置鏡頭掃碼（BarcodeDetector 優先＋動態 import('qr/decode.js') 回退）與自動降級引導。
- * - 支援就地 update(lobby)（不重建 DOM、保留輸入框內容與進行中的掃碼器）。
- * - 折疊式區網排錯提示與斷線／不同步失敗面板。
- * - 離開畫面或 dispose() 時保證停止所有相機 MediaStreamTrack。
+ * 同區網 2–8 人星狀房間大廳（lan_lobby）：
+ * - 建立房間（房主席 0，逐席配對席 1–7）與加入房間（加入方）雙流程。
+ * - 8 席名冊：即時顯示連線狀態、參戰／觀戰切換、FFA 與 2v2／3v3／4v4 分隊設定、RTT、人數統計、≥ 2 人檢查與席位提示。
+ * - 純前端內嵌 SVG QR Code（createQrSvgElement）、一鍵複製（三層降級）、貼上、HTTPS 後置鏡頭掃碼與 5 種自動降級文案。
+ * - 支援就地 update(lobby) 與 syncLanStatus(status)（不重建 DOM、保留輸入框內容與進行中的掃碼器）。
+ * - 保留全大廳唯一 [data-lan-action="reset"] 與唯一 [data-lan-error] 規則；離開畫面或 dispose() 保證停止相機軌道。
  */
 
-import type { LanLobbyModel, LanLobbyStep, UiIntent } from '../../game/contracts';
-import type { FighterId } from '../../types/combat';
+import type {
+  LanLobbyModel,
+  LanLobbyStep,
+  LanRoomStatus,
+  LanStatus,
+  UiIntent,
+} from '../../game/contracts';
+import type {
+  BattleFormat,
+  FighterId,
+  GuestSeatIndex,
+  RoomSeatIndex,
+} from '../../types/combat';
 import { button, clearElement, el, setTextIfChanged } from '../dom';
 import {
+  BATTLE_FORMAT_OPTIONS,
+  formatLineupIssue,
   formatQrScanState,
+  formatRoomSyncModeLabel,
+  formatSeatNotice,
   LAN_TROUBLESHOOT_TIPS,
   resolveLanLobbyView,
+  resolveSeatViewModel,
 } from '../lanModel';
 import type { GuideTabId } from '../modals';
 import { createQrSvgElement } from '../qr/qrSvg';
@@ -29,15 +44,19 @@ export interface LanLobbyContext {
   emit(intent: UiIntent): void;
   openSettings(): void;
   openGuide(tab?: GuideTabId, fighter?: FighterId): void;
+  getLanStatus(): LanStatus | null;
 }
 
 export interface LanLobbyHandle {
   readonly element: HTMLElement;
   update(lobby: LanLobbyModel): void;
-  /** 若相機掃碼開啟中，Esc 先關閉掃碼並回傳 true；否則交由外層返回模式選擇。 */
+  syncLanStatus(status: LanStatus | null): void;
+  /** 若相機掃碼開啟中先關閉掃碼；若房主有成員且配對面板開啟中先收起配對面板；否則交由外層返回。 */
   handleEscape(): boolean;
   dispose(): void;
 }
+
+const SEAT_INDICES: readonly RoomSeatIndex[] = [0, 1, 2, 3, 4, 5, 6, 7];
 
 async function copyTextWithFallback(text: string): Promise<'copied' | 'manual'> {
   if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
@@ -87,6 +106,23 @@ function selectNodeText(node: HTMLElement): void {
   }
 }
 
+interface SeatRowRefs {
+  readonly row: HTMLElement;
+  readonly seatTag: HTMLElement;
+  readonly selfPill: HTMLElement;
+  readonly statePill: HTMLElement;
+  readonly rttNode: HTMLElement;
+  readonly roleSlot: HTMLElement;
+  readonly roleBadge: HTMLElement;
+  readonly teamSlot: HTMLElement;
+  readonly teamBadge: HTMLElement;
+  readonly teamSwitch: HTMLElement;
+  readonly teamABtn: HTMLButtonElement;
+  readonly teamBBtn: HTMLButtonElement;
+  readonly openSeatBtn: HTMLButtonElement | null;
+  readonly releaseSeatBtn: HTMLButtonElement | null;
+}
+
 export function renderLanLobbyScreen(
   ctx: LanLobbyContext,
   initialLobby: LanLobbyModel,
@@ -94,8 +130,10 @@ export function renderLanLobbyScreen(
   const hover = (): void => ctx.emit({ type: 'ui_sound', cue: 'hover' });
 
   let currentLobby: LanLobbyModel = initialLobby;
+  let currentRoom: LanRoomStatus | null = ctx.getLanStatus()?.room ?? null;
   let renderedQrCode: string | null = null;
   let lastStep: LanLobbyStep | null = null;
+  let lastPairingSeat: GuestSeatIndex | null = null;
   let copyFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
 
@@ -119,8 +157,8 @@ export function renderLanLobbyScreen(
           ),
           el('div', {
             children: [
-              el('div', { className: 'ui-kicker', text: 'LAN P2P MULTIPLAYER · ZERO SERVER' }),
-              el('h2', { className: 'ui-page-title', text: '同區網雙人對戰大廳' }),
+              el('div', { className: 'ui-kicker', text: 'LAN 2–8P STAR ROOM · ZERO SERVER' }),
+              el('h2', { className: 'ui-page-title', text: '同區網對戰房間大廳（2–8 人）' }),
             ],
           }),
         ],
@@ -142,10 +180,21 @@ export function renderLanLobbyScreen(
   });
 
   // ---------------------------------------------------------------------------
-  // Status Bar & Single Shared Reset / Regenerate / Error Nodes
+  // Status Bar & Single Shared Reset / Regenerate / Close-Pairing / Error Nodes
   // ---------------------------------------------------------------------------
   const roleBadgeNode = el('span', { className: 'ui-slot-badge is-p1 is-hidden' });
   const statusTextNode = el('span', { className: 'ui-lan-status-text' });
+
+  const closePairingBtn = button(
+    '收起配對面板',
+    'ui-btn ui-btn-secondary ui-btn-sm is-hidden',
+    () => {
+      ctx.emit({ type: 'ui_sound', cue: 'back' });
+      scanner.stop(initialScanState());
+      ctx.emit({ type: 'lan_close_pairing' });
+    },
+    { onHover: hover, attrs: { 'data-lan-action': 'close-pairing' } },
+  );
 
   const regenerateBtn = button(
     '重新產生連線碼',
@@ -158,7 +207,7 @@ export function renderLanLobbyScreen(
     { onHover: hover, attrs: { 'data-lan-action': 'regenerate' } },
   );
 
-  // 全大廳唯一 [data-lan-action="reset"]：進行中放在狀態列，失敗時移入失敗面板操作列
+  // 全大廳唯一 [data-lan-action="reset"]：進行中／名冊放在狀態列，失敗時移入失敗面板操作列
   const resetBtn = button(
     '重設角色',
     'ui-btn ui-btn-ghost ui-btn-sm is-hidden',
@@ -172,7 +221,7 @@ export function renderLanLobbyScreen(
 
   const statusActions = el('div', {
     className: 'ui-lan-status-actions',
-    children: [regenerateBtn, resetBtn],
+    children: [closePairingBtn, regenerateBtn, resetBtn],
   });
 
   const statusBar = el('div', {
@@ -194,13 +243,13 @@ export function renderLanLobbyScreen(
   const inlineErrorSlot = el('div', { className: 'ui-lan-inline-error-slot' });
 
   // ---------------------------------------------------------------------------
-  // Panel 1: Choose Role (Host P1 / Guest P2)
+  // Panel 1: Choose Role (Host / Guest)
   // ---------------------------------------------------------------------------
   const choosePanel = el('div', {
     className: 'ui-lan-choose-grid',
     children: [
       button(
-        '建立房間（房主 P1）',
+        '建立房間（房主・2–8 人）',
         'ui-lan-role-card is-host',
         () => {
           ctx.emit({ type: 'ui_sound', cue: 'confirm' });
@@ -210,25 +259,25 @@ export function renderLanLobbyScreen(
           onHover: hover,
           attrs: { 'data-lan-action': 'create' },
           children: [
-            el('span', { className: 'ui-slot-badge is-p1', text: 'HOST · P1' }),
-            el('h3', { className: 'ui-lan-role-title', text: '建立房間（房主 P1）' }),
+            el('span', { className: 'ui-slot-badge is-p1', text: 'HOST · 席 0' }),
+            el('h3', { className: 'ui-lan-role-title', text: '建立房間（房主・最多 8 人）' }),
             el('p', {
               className: 'ui-lan-role-desc',
-              text: '產生 Offer 連線碼與 QR Code 供對手掃描或複製，再讀取加入方的回覆碼即可連線。',
+              text: '建立星狀區網房間並逐席產生 QR Code 與連線碼，支援 2 人鎖步、3–8 人大亂鬥、2v2／3v3／4v4 分隊與觀戰。',
             }),
             el('ul', {
               className: 'ui-lan-role-bullets',
               children: [
-                el('li', { text: '操控 P1（可使用本機鍵盤、手把或行動觸控）' }),
-                el('li', { text: '雙端選角完成後由房主挑選對戰場地與開戰' }),
+                el('li', { text: '房主佔席 0，可自由切換參戰或觀戰、設定對戰格式與場地' }),
+                el('li', { text: '每位加入方獨立以單人鍵盤、手把或行動觸控操作' }),
               ],
             }),
-            el('span', { className: 'ui-mode-cta', text: '建立房間並產生連線碼 →' }),
+            el('span', { className: 'ui-mode-cta', text: '建立房間並產生配對碼 →' }),
           ],
         },
       ),
       button(
-        '加入房間（加入方 P2）',
+        '加入房間（加入方）',
         'ui-lan-role-card is-guest',
         () => {
           ctx.emit({ type: 'ui_sound', cue: 'confirm' });
@@ -238,17 +287,17 @@ export function renderLanLobbyScreen(
           onHover: hover,
           attrs: { 'data-lan-action': 'join' },
           children: [
-            el('span', { className: 'ui-slot-badge is-p2', text: 'GUEST · P2' }),
-            el('h3', { className: 'ui-lan-role-title', text: '加入房間（加入方 P2）' }),
+            el('span', { className: 'ui-slot-badge is-p2', text: 'GUEST · 席 1–7' }),
+            el('h3', { className: 'ui-lan-role-title', text: '加入房間（加入方）' }),
             el('p', {
               className: 'ui-lan-role-desc',
-              text: '掃描或貼上房主的 Offer 連線碼，產生 Answer 回覆碼讓房主掃描或貼上後自動連通。',
+              text: '掃描或貼上房主為該席產生的 Offer 連線碼，產生 Answer 回覆碼讓房主套用後立即進入 8 席房間名冊。',
             }),
             el('ul', {
               className: 'ui-lan-role-bullets',
               children: [
-                el('li', { text: '操控 P2（各自獨立單人鍵盤、手把或行動觸控）' }),
-                el('li', { text: '與房主即時同步 3D 選角展示台、選場地與對戰' }),
+                el('li', { text: '開局前與賽後可不斷線自由切換「參戰」或「觀戰」' }),
+                el('li', { text: '觀戰可切換全場鳥瞰、角色跟隨與自動焦點鏡頭' }),
               ],
             }),
             el('span', { className: 'ui-mode-cta', text: '加入房間並輸入連線碼 →' }),
@@ -309,7 +358,7 @@ export function renderLanLobbyScreen(
         .then((result) => {
           if (disposed) return;
           if (result === 'copied') {
-            setFeedback('已複製連線碼！可傳送給同區網對手貼上');
+            setFeedback('已複製連線碼！可傳送給同區網成員貼上');
           } else {
             selectNodeText(localCodeNode);
             setFeedback('自動複製受限，請長按上方連線碼手動複製');
@@ -530,11 +579,245 @@ export function renderLanLobbyScreen(
 
   const exchangeGrid = el('div', {
     className: 'ui-lan-exchange-grid is-hidden',
+    attrs: { 'data-lan-pairing-seat': '' },
     children: [localCodeCard, remoteInputCard],
   });
 
   // ---------------------------------------------------------------------------
-  // Panel 4: Failed (Disconnected / Desync / Lobby Failure)
+  // Panel 4: 8-Seat Room Roster Panel
+  // ---------------------------------------------------------------------------
+  const countsNode = el('div', {
+    className: 'ui-lan-room-counts ui-mono-value',
+    attrs: { 'data-lan-counts': '', 'data-fighters': '0', 'data-spectators': '0' },
+  });
+  const syncModeBadge = el('span', { className: 'ui-badge ui-lan-sync-badge' });
+
+  const formatButtons = new Map<BattleFormat, HTMLButtonElement>();
+  const formatGroup = el('div', {
+    className: 'ui-lan-format-group',
+    attrs: { role: 'group', 'aria-label': '對戰格式設定' },
+    children: BATTLE_FORMAT_OPTIONS.map((opt) => {
+      const btn = button(
+        opt.shortLabel,
+        'ui-lan-format-btn',
+        () => {
+          if (!currentRoom?.isHost) return;
+          ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+          ctx.emit({ type: 'lan_set_format', format: opt.value });
+        },
+        {
+          onHover: hover,
+          attrs: {
+            'data-lan-format': opt.value,
+            'aria-pressed': 'false',
+            title: opt.label,
+          },
+        },
+      );
+      formatButtons.set(opt.value, btn);
+      return btn;
+    }),
+  });
+
+  const seatNoticeNode = el('div', {
+    className: 'ui-lan-seat-notice is-hidden',
+    attrs: { role: 'status', 'aria-live': 'polite', 'data-lan-seat-notice': '' },
+  });
+
+  const lineupIssueNode = el('div', {
+    className: 'ui-lan-lineup-issue is-hidden',
+    attrs: { role: 'status', 'aria-live': 'polite', 'data-lan-lineup-issue': '' },
+  });
+
+  const seatRowRefs = new Map<RoomSeatIndex, SeatRowRefs>();
+  const rosterGrid = el('div', {
+    className: 'ui-lan-roster-grid',
+    attrs: { 'data-lan-roster': '', role: 'list', 'aria-label': '8 席房間名冊' },
+  });
+
+  // 全大廳唯一本機身分切換器（移入本機席位列，避免多席隱藏按鈕干擾定位）
+  const selfRoleFighterBtn = button(
+    '參戰',
+    'ui-lan-seg-btn',
+    () => {
+      ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+      ctx.emit({ type: 'lan_set_role', role: 'fighter' });
+    },
+    { onHover: hover, attrs: { 'data-lan-action': 'role-fighter', 'aria-pressed': 'false' } },
+  );
+  const selfRoleSpectatorBtn = button(
+    '觀戰',
+    'ui-lan-seg-btn',
+    () => {
+      ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+      ctx.emit({ type: 'lan_set_role', role: 'spectator' });
+    },
+    { onHover: hover, attrs: { 'data-lan-action': 'role-spectator', 'aria-pressed': 'false' } },
+  );
+  const selfRoleSwitch = el('div', {
+    className: 'ui-lan-seat-seg',
+    children: [selfRoleFighterBtn, selfRoleSpectatorBtn],
+  });
+
+  for (const seat of SEAT_INDICES) {
+    const isGuestSeat = seat !== 0;
+    const seatTag = el('span', {
+      className: `ui-lan-seat-tag${seat === 0 ? ' is-host' : ''}`,
+      text: seat === 0 ? '席 0 · 房主' : `席 ${seat}`,
+    });
+    const selfPill = el('span', { className: 'ui-lan-self-pill is-hidden', text: '你' });
+    const statePill = el('span', { className: 'ui-lan-seat-state', text: '空席' });
+    const rttNode = el('span', {
+      className: 'ui-lan-seat-rtt ui-mono-value',
+      attrs: { 'data-lan-seat-rtt': '' },
+      text: '—',
+    });
+
+    const roleSlot = el('div', { className: 'ui-lan-seat-role-slot' });
+    const roleBadge = el('span', { className: 'ui-lan-seat-role-badge is-hidden', text: '參戰' });
+
+    const teamSlot = el('div', { className: 'ui-lan-seat-team-slot' });
+    const teamBadge = el('span', { className: 'ui-lan-seat-team-badge is-hidden', text: '未分隊' });
+    const teamABtn = button(
+      'A 隊',
+      'ui-lan-seg-btn is-team-a',
+      () => {
+        ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+        ctx.emit({ type: 'lan_set_team', team: 0, seat });
+      },
+      { onHover: hover, attrs: { 'data-lan-action': 'team-a', 'aria-pressed': 'false' } },
+    );
+    const teamBBtn = button(
+      'B 隊',
+      'ui-lan-seg-btn is-team-b',
+      () => {
+        ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+        ctx.emit({ type: 'lan_set_team', team: 1, seat });
+      },
+      { onHover: hover, attrs: { 'data-lan-action': 'team-b', 'aria-pressed': 'false' } },
+    );
+    const teamSwitch = el('div', {
+      className: 'ui-lan-seat-seg',
+      children: [teamABtn, teamBBtn],
+    });
+
+    const openSeatBtn = isGuestSeat
+      ? button(
+          '產生配對碼',
+          'ui-btn ui-btn-secondary ui-btn-xs is-hidden',
+          () => {
+            ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+            ctx.emit({ type: 'lan_open_seat', seat: seat as GuestSeatIndex });
+          },
+          { onHover: hover, attrs: { 'data-lan-action': 'open-seat' } },
+        )
+      : null;
+
+    const releaseSeatBtn = isGuestSeat
+      ? button(
+          '移除',
+          'ui-btn ui-btn-ghost ui-btn-xs is-hidden',
+          () => {
+            ctx.emit({ type: 'ui_sound', cue: 'back' });
+            ctx.emit({ type: 'lan_release_seat', seat: seat as GuestSeatIndex });
+          },
+          { onHover: hover, attrs: { 'data-lan-action': 'release-seat' } },
+        )
+      : null;
+
+    const row = el('div', {
+      className: 'ui-lan-seat-row',
+      attrs: {
+        role: 'listitem',
+        'data-lan-seat': String(seat),
+        'data-lan-seat-state': 'empty',
+        'data-lan-role': '',
+        'data-lan-team': '',
+        'data-lan-self': 'false',
+      },
+      children: [
+        el('div', {
+          className: 'ui-lan-seat-head',
+          children: [
+            el('div', { className: 'ui-lan-seat-id', children: [seatTag, selfPill] }),
+            el('div', { className: 'ui-lan-seat-meta', children: [statePill, rttNode] }),
+          ],
+        }),
+        el('div', {
+          className: 'ui-lan-seat-controls',
+          children: [
+            roleBadge,
+            roleSlot,
+            teamBadge,
+            teamSlot,
+            openSeatBtn,
+            releaseSeatBtn,
+          ],
+        }),
+      ],
+    });
+
+    rosterGrid.appendChild(row);
+    seatRowRefs.set(seat, {
+      row,
+      seatTag,
+      selfPill,
+      statePill,
+      rttNode,
+      roleSlot,
+      roleBadge,
+      teamSlot,
+      teamBadge,
+      teamSwitch,
+      teamABtn,
+      teamBBtn,
+      openSeatBtn,
+      releaseSeatBtn,
+    });
+  }
+
+  const startSelectBtn = button(
+    '開始選角 →',
+    'ui-btn ui-btn-primary',
+    () => {
+      if (!currentRoom?.canStart) return;
+      ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+      scanner.stop(initialScanState());
+      ctx.emit({ type: 'lan_start_select' });
+    },
+    { onHover: hover, attrs: { 'data-lan-action': 'start-select' } },
+  );
+
+  const guestRoomWaitNote = el('span', {
+    className: 'ui-lan-guest-wait-note is-hidden',
+    text: '等待房主按下「開始選角」…',
+  });
+
+  const roomPanel = el('div', {
+    className: 'ui-lan-room-panel is-hidden',
+    children: [
+      el('div', {
+        className: 'ui-lan-room-toolbar',
+        children: [
+          el('div', {
+            className: 'ui-lan-room-summary',
+            children: [countsNode, syncModeBadge],
+          }),
+          formatGroup,
+        ],
+      }),
+      seatNoticeNode,
+      lineupIssueNode,
+      el('div', {
+        className: 'ui-lan-room-footer',
+        children: [guestRoomWaitNote, startSelectBtn],
+      }),
+      rosterGrid,
+    ],
+  });
+
+  // ---------------------------------------------------------------------------
+  // Panel 5: Failed (Disconnected / Desync / Host Left / Kicked / Lobby Failure)
   // ---------------------------------------------------------------------------
   const failedTitle = el('h3', { className: 'ui-lan-failed-title' });
   const failedErrorSlot = el('div', { className: 'ui-lan-failed-error-slot' });
@@ -593,6 +876,7 @@ export function renderLanLobbyScreen(
       choosePanel,
       progressPanel,
       exchangeGrid,
+      roomPanel,
       failedPanel,
       troubleshoot,
     ],
@@ -604,14 +888,128 @@ export function renderLanLobbyScreen(
   });
 
   // ---------------------------------------------------------------------------
+  // In-place Room Roster Sync
+  // ---------------------------------------------------------------------------
+  const applyRoomPanel = (room: LanRoomStatus | null, showRoomPanel: boolean): void => {
+    const visible = showRoomPanel && room !== null;
+    roomPanel.classList.toggle('is-hidden', !visible);
+    if (!visible || !room) return;
+
+    countsNode.dataset.fighters = String(room.fighterCount);
+    countsNode.dataset.spectators = String(room.spectatorCount);
+    setTextIfChanged(
+      countsNode,
+      `成員 ${room.memberCount}/8 ｜ 參戰 ${room.fighterCount} ｜ 觀戰 ${room.spectatorCount}`,
+    );
+    setTextIfChanged(syncModeBadge, formatRoomSyncModeLabel(room.syncMode));
+
+    for (const [fmt, btn] of formatButtons) {
+      const active = room.format === fmt;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+      btn.disabled = !room.isHost;
+    }
+
+    const noticeText = formatSeatNotice(room.notice);
+    seatNoticeNode.classList.toggle('is-hidden', noticeText.length === 0);
+    setTextIfChanged(seatNoticeNode, noticeText);
+
+    const issueText = formatLineupIssue(room.lineupIssue, room.format);
+    lineupIssueNode.dataset.lanLineupIssue = room.lineupIssue ?? '';
+    lineupIssueNode.classList.toggle('is-hidden', room.lineupIssue === null);
+    setTextIfChanged(lineupIssueNode, issueText);
+
+    for (const seat of room.seats) {
+      const refs = seatRowRefs.get(seat.seat);
+      if (!refs) continue;
+      const vm = resolveSeatViewModel(seat, room);
+
+      refs.row.dataset.lanSeatState = vm.state;
+      refs.row.dataset.lanRole = vm.role ?? '';
+      refs.row.dataset.lanTeam = vm.teamAttr;
+      refs.row.dataset.lanSelf = String(vm.self);
+      refs.row.classList.toggle('is-self', vm.self);
+      refs.row.classList.toggle('is-open', vm.state === 'open');
+      refs.row.classList.toggle('is-pairing', vm.isPairing);
+      refs.row.classList.toggle('is-closed', vm.state === 'closed');
+
+      setTextIfChanged(refs.seatTag, vm.label);
+      refs.selfPill.classList.toggle('is-hidden', !vm.self);
+      setTextIfChanged(refs.statePill, vm.stateLabel);
+      setTextIfChanged(refs.rttNode, vm.rttText);
+
+      // Role controls (single shared selfRoleSwitch mounted into self seat; others show badge)
+      if (vm.canToggleRole) {
+        if (selfRoleSwitch.parentElement !== refs.roleSlot) {
+          refs.roleSlot.appendChild(selfRoleSwitch);
+        }
+        const isF = vm.role === 'fighter';
+        const isS = vm.role === 'spectator';
+        selfRoleFighterBtn.classList.toggle('is-active', isF);
+        selfRoleFighterBtn.setAttribute('aria-pressed', String(isF));
+        selfRoleSpectatorBtn.classList.toggle('is-active', isS);
+        selfRoleSpectatorBtn.setAttribute('aria-pressed', String(isS));
+      } else if (selfRoleSwitch.parentElement === refs.roleSlot) {
+        selfRoleSwitch.remove();
+      }
+      const showRoleBadge = !vm.canToggleRole && vm.role !== null;
+      refs.roleBadge.classList.toggle('is-hidden', !showRoleBadge);
+      if (showRoleBadge) {
+        refs.roleBadge.classList.toggle('is-spectator', vm.role === 'spectator');
+        setTextIfChanged(refs.roleBadge, vm.roleLabel);
+      }
+
+      // Team controls (mounted only when seat can assign team, keeping DOM locators clean)
+      if (vm.canAssignTeam) {
+        if (refs.teamSwitch.parentElement !== refs.teamSlot) {
+          refs.teamSlot.appendChild(refs.teamSwitch);
+        }
+        const isA = vm.teamAttr === 'a';
+        const isB = vm.teamAttr === 'b';
+        refs.teamABtn.classList.toggle('is-active', isA);
+        refs.teamABtn.setAttribute('aria-pressed', String(isA));
+        refs.teamBBtn.classList.toggle('is-active', isB);
+        refs.teamBBtn.setAttribute('aria-pressed', String(isB));
+      } else if (refs.teamSwitch.parentElement === refs.teamSlot) {
+        refs.teamSwitch.remove();
+      }
+      const showTeamBadge =
+        !vm.canAssignTeam && room.format !== 'ffa' && vm.state === 'open' && vm.role === 'fighter';
+      refs.teamBadge.classList.toggle('is-hidden', !showTeamBadge);
+      if (showTeamBadge) {
+        refs.teamBadge.dataset.team = vm.teamAttr;
+        setTextIfChanged(refs.teamBadge, vm.teamLabel);
+      }
+
+      // Host seat pairing / release actions
+      if (refs.openSeatBtn) {
+        refs.openSeatBtn.classList.toggle('is-hidden', !vm.canOpenSeat);
+        setTextIfChanged(refs.openSeatBtn, vm.openSeatLabel);
+      }
+      if (refs.releaseSeatBtn) {
+        refs.releaseSeatBtn.classList.toggle('is-hidden', !vm.canReleaseSeat);
+        setTextIfChanged(refs.releaseSeatBtn, vm.releaseSeatLabel);
+      }
+    }
+
+    startSelectBtn.classList.toggle('is-hidden', !room.isHost);
+    startSelectBtn.disabled = !room.canStart;
+    guestRoomWaitNote.classList.toggle('is-hidden', room.isHost);
+  };
+
+  // ---------------------------------------------------------------------------
   // In-place Update
   // ---------------------------------------------------------------------------
-  const applyLobby = (lobby: LanLobbyModel): void => {
+  const applyView = (lobby: LanLobbyModel, room: LanRoomStatus | null): void => {
     const prevStep = lastStep;
+    const prevPairing = lastPairingSeat;
     currentLobby = lobby;
+    currentRoom = room;
     lastStep = lobby.step;
+    const nextPairing = room?.isHost ? room.pairingSeat : null;
+    lastPairingSeat = nextPairing;
 
-    const view = resolveLanLobbyView(lobby);
+    const view = resolveLanLobbyView(lobby, room);
 
     // 步驟改變且不再等待對方連線碼時，立即關閉相機並清舊輸入框
     if (lobby.expects === null) {
@@ -622,8 +1020,11 @@ export function renderLanLobbyScreen(
         codeInput.value = '';
         setTextIfChanged(pasteFeedbackNode, '');
       }
-    } else if (prevStep !== null && prevStep !== lobby.step) {
-      // 剛進入 host_offer 或 guest_scan 時清空上一次輸入，並重測相機狀態
+    } else if (
+      (prevStep !== null && prevStep !== lobby.step) ||
+      (prevPairing !== null && nextPairing !== null && prevPairing !== nextPairing)
+    ) {
+      // 剛進入 host_offer / guest_scan 或切換配對席位時清空上一次輸入，並重測相機狀態
       codeInput.value = '';
       setTextIfChanged(pasteFeedbackNode, '');
       if (scanner.state !== 'requesting' && scanner.state !== 'scanning') {
@@ -635,11 +1036,12 @@ export function renderLanLobbyScreen(
     roleBadgeNode.classList.toggle('is-hidden', view.roleBadge === null);
     if (view.roleBadge !== null) {
       setTextIfChanged(roleBadgeNode, view.roleBadge);
-      roleBadgeNode.classList.toggle('is-p1', lobby.role === 'host');
-      roleBadgeNode.classList.toggle('is-p2', lobby.role === 'guest');
+      roleBadgeNode.classList.toggle('is-p1', lobby.role === 'host' || room?.isHost === true);
+      roleBadgeNode.classList.toggle('is-p2', lobby.role === 'guest' && !room?.isHost);
     }
     setTextIfChanged(statusTextNode, view.statusText);
 
+    closePairingBtn.classList.toggle('is-hidden', !view.showClosePairing);
     regenerateBtn.classList.toggle('is-hidden', !view.showRegenerate);
     setTextIfChanged(regenerateBtn, view.regenerateLabel);
 
@@ -664,10 +1066,16 @@ export function renderLanLobbyScreen(
     exchangeGrid.classList.toggle('is-hidden', view.panel !== 'exchange');
     failedPanel.classList.toggle('is-hidden', view.panel !== 'failed');
 
+    exchangeGrid.dataset.lanPairingSeat = view.pairingSeat !== null ? String(view.pairingSeat) : '';
+
     if (view.panel === 'progress') {
       setTextIfChanged(
         progressTitle,
-        lobby.step === 'connected' ? '連線建立成功' : '正在建立區網連線',
+        lobby.step === 'connected'
+          ? '連線建立成功'
+          : view.pairingSeat !== null
+            ? `席 ${view.pairingSeat} 連線建立中`
+            : '正在建立區網連線',
       );
       setTextIfChanged(progressDetail, view.statusText);
     }
@@ -711,6 +1119,9 @@ export function renderLanLobbyScreen(
       setTextIfChanged(submitBtn, view.submitLabel);
     }
 
+    // 8-seat room panel
+    applyRoomPanel(room, view.showRoomPanel);
+
     // Error node (single element moved between inline slot & failed card)
     if (view.panel === 'failed') {
       setTextIfChanged(failedTitle, view.failureTitle ?? '無法連線');
@@ -734,20 +1145,35 @@ export function renderLanLobbyScreen(
       errorNode.classList.add('is-hidden');
       setTextIfChanged(errorNode, '');
     }
+
+    // Pairing can be opened from a scrolled seat near the bottom of the roster.
+    if (prevStep !== lobby.step && (view.panel === 'exchange' || lobby.step === 'room')) {
+      body.scrollTop = 0;
+    }
   };
 
-  applyLobby(initialLobby);
+  applyView(initialLobby, currentRoom);
 
   return {
     element: root,
     update(lobby) {
       if (disposed) return;
-      applyLobby(lobby);
+      applyView(lobby, currentRoom);
+    },
+    syncLanStatus(status) {
+      if (disposed) return;
+      const nextRoom = status?.room ?? null;
+      applyView(currentLobby, nextRoom);
     },
     handleEscape() {
       if (scanner.state === 'requesting' || scanner.state === 'scanning') {
         ctx.emit({ type: 'ui_sound', cue: 'back' });
         scanner.stop(initialScanState());
+        return true;
+      }
+      if (currentRoom?.isHost && currentRoom.pairingSeat !== null && currentRoom.memberCount >= 2) {
+        ctx.emit({ type: 'ui_sound', cue: 'back' });
+        ctx.emit({ type: 'lan_close_pairing' });
         return true;
       }
       return false;

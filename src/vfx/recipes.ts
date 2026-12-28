@@ -3,7 +3,7 @@
  * 12 職業各有主題粒子；新區域／投射物／狀態只在生成或結束當下補一發。
  */
 
-import type { CombatEvent, GroundZoneKind, ProjectileKind, Vec3 } from '../types/combat';
+import type { CombatEvent, FighterSlot, GroundZoneKind, ProjectileKind, Vec3 } from '../types/combat';
 
 export type BurstKind =
   | 'spark_light'
@@ -104,14 +104,6 @@ export function particleCount(kind: BurstKind): number {
   }
 }
 
-function burst(kind: BurstKind, position: Vec3, direction?: Vec3): Burst {
-  const len = direction ? Math.hypot(direction.x, direction.y, direction.z) : 0;
-  const dx = direction && len > 1e-5 ? direction.x / len : 0;
-  const dy = direction && len > 1e-5 ? direction.y / len : 0.2;
-  const dz = direction && len > 1e-5 ? direction.z / len : 0;
-  return { kind, x: position.x, y: Math.max(position.y, 0.05), z: position.z, dx, dy, dz };
-}
-
 function fighterOf(moveId: string): string {
   const index = moveId.indexOf(':');
   return index < 0 ? '' : moveId.slice(0, index);
@@ -160,68 +152,62 @@ function themeKind(fighter: string): BurstKind | null {
   }
 }
 
-function familyBurst(moveId: string | null, position: Vec3, direction?: Vec3): Burst | null {
-  if (!moveId) return null;
-  const kind = themeKind(fighterOf(moveId));
-  return kind ? burst(kind, position, direction) : null;
-}
-
-function attackBurst(moveId: string, position: Vec3): Burst | null {
+function attackKind(moveId: string): BurstKind | null {
   const fighter = fighterOf(moveId);
   const slot = slotOf(moveId);
   if (!SIGNATURE_SLOTS.has(slot)) return null;
   if (fighter === 'chef' && (slot === 'skill_1' || slot === 'skill_2' || slot === 'ultimate' || slot === 'heavy')) {
-    return burst('flame', position);
+    return 'flame';
   }
   if (fighter === 'firefighter' && (slot === 'skill_1' || slot === 'skill_2' || slot === 'ultimate')) {
-    return burst('water', position);
+    return 'water';
   }
   if (fighter === 'surgeon' && (slot === 'skill_2' || slot === 'ultimate')) {
-    return burst('shock', position);
+    return 'shock';
   }
   if (fighter === 'worker' && (slot === 'heavy' || slot === 'skill_1' || slot === 'skill_3' || slot === 'ultimate')) {
-    return burst('shock_ring', position);
+    return 'shock_ring';
   }
-  if (fighter === 'worker' && slot === 'skill_2') return burst('metal', position);
-  if (fighter === 'police' && (slot === 'heavy' || slot === 'skill_1' || slot === 'ultimate')) return burst('shield_ring', position);
-  if (fighter === 'police' && slot === 'skill_3') return burst('shield', position);
+  if (fighter === 'worker' && slot === 'skill_2') return 'metal';
+  if (fighter === 'police' && (slot === 'heavy' || slot === 'skill_1' || slot === 'ultimate')) return 'shield_ring';
+  if (fighter === 'police' && slot === 'skill_3') return 'shield';
   if (fighter === 'mechanic' && (slot === 'heavy' || slot === 'skill_1' || slot === 'skill_3' || slot === 'ultimate')) {
-    return burst('wrench', position);
+    return 'wrench';
   }
-  if (fighter === 'electrician' && (slot === 'skill_1' || slot === 'skill_2' || slot === 'ultimate')) return burst('arc', position);
+  if (fighter === 'electrician' && (slot === 'skill_1' || slot === 'skill_2' || slot === 'ultimate')) return 'arc';
   if (fighter === 'courier' && (slot === 'heavy' || slot === 'skill_1' || slot === 'skill_2' || slot === 'skill_3' || slot === 'ultimate')) {
-    return burst('wind', position);
+    return 'wind';
   }
   if (fighter === 'boxer' && (slot === 'heavy' || slot === 'skill_1' || slot === 'skill_2' || slot === 'ultimate')) {
-    return burst('fist', position);
+    return 'fist';
   }
-  if (fighter === 'barista' && (slot === 'skill_1' || slot === 'skill_3' || slot === 'ultimate')) return burst('steam', position);
+  if (fighter === 'barista' && (slot === 'skill_1' || slot === 'skill_3' || slot === 'ultimate')) return 'steam';
   if (fighter === 'lumberjack' && (slot === 'heavy' || slot === 'skill_1' || slot === 'skill_2' || slot === 'ultimate')) {
-    return burst('wood', position);
+    return 'wood';
   }
   if (fighter === 'scientist' && (slot === 'skill_1' || slot === 'skill_2' || slot === 'ultimate')) {
-    return burst('cryo', position);
+    return 'cryo';
   }
-  if (fighter === 'scientist' && slot === 'skill_3') return burst('cryo_ring', position);
+  if (fighter === 'scientist' && slot === 'skill_3') return 'cryo_ring';
   return null;
 }
 
-function projectileBurst(kind: ProjectileKind, position: Vec3, direction?: Vec3): Burst {
+function projectileKind(kind: ProjectileKind): BurstKind {
   switch (kind) {
     case 'oil_splash':
-      return burst('flame', position, direction);
+      return 'flame';
     case 'water_jet':
     case 'water_dragon':
-      return burst('water', position, direction);
+      return 'water';
     case 'flashbang':
-      return burst('shield', position, direction);
+      return 'shield';
     case 'arc_bolt':
-      return burst('arc', position, direction);
+      return 'arc';
     case 'steam_blast':
-      return burst('steam', position, direction);
+      return 'steam';
     case 'cryo_flask':
     case 'cryo_beam':
-      return burst('cryo', position, direction);
+      return 'cryo';
   }
 }
 
@@ -242,59 +228,106 @@ function zoneKind(kind: GroundZoneKind): BurstKind {
   }
 }
 
-export function burstsForEvent(event: CombatEvent): readonly Burst[] {
+const GROUND_ORIGIN = { x: 0, y: 0.05, z: 0 };
+const ULTIMATE_ORIGIN = { x: 0, y: 1.1, z: 0 };
+const STATUS_ORIGINS = {
+  paralysis: { x: 0, y: 1.2, z: 0 },
+  burn_slow: { x: 0, y: 0.2, z: 0 },
+  chill_slow: { x: 0, y: 0.4, z: 0 },
+};
+
+type EmitBurst = (kind: BurstKind, position: Vec3, direction?: Vec3) => void;
+
+export function fillBurst(out: Burst, kind: BurstKind, position: Vec3, direction?: Vec3): Burst {
+  const len = direction ? Math.hypot(direction.x, direction.y, direction.z) : 0;
+  out.kind = kind;
+  out.x = position.x;
+  out.y = Math.max(position.y, 0.05);
+  out.z = position.z;
+  out.dx = direction && len > 1e-5 ? direction.x / len : 0;
+  out.dy = direction && len > 1e-5 ? direction.y / len : 0.2;
+  out.dz = direction && len > 1e-5 ? direction.z / len : 0;
+  return out;
+}
+
+/** 共用事件配方，VFX 透過固定的 emit 直接使用池內槽位。 */
+export function emitBurstsForEvent(event: CombatEvent<FighterSlot>, emit: EmitBurst): void {
   switch (event.type) {
     case 'hit': {
-      const sparks = burst(sparkFor(event.feedback.strength), event.position, event.direction);
-      const extra: Burst[] = [sparks];
-      if (event.reaction === 'knockdown' || event.reaction === 'launch') extra.push(burst('dust_heavy', event.position));
-      const themed = familyBurst(event.moveId, event.position, event.direction);
-      if (themed && event.feedback.strength !== 'light') extra.push(themed);
-      return extra;
+      emit(sparkFor(event.feedback.strength), event.position, event.direction);
+      if (event.reaction === 'knockdown' || event.reaction === 'launch') emit('dust_heavy', event.position);
+      const themed = event.moveId && event.feedback.strength !== 'light' ? themeKind(fighterOf(event.moveId)) : null;
+      if (themed) emit(themed, event.position, event.direction);
+      break;
     }
     case 'guard':
-      return [burst('guard_ring', event.position)];
+      emit('guard_ring', event.position);
+      break;
     case 'guard_break':
-      return [burst('break_ring', event.position), burst('dust', event.position)];
+      emit('break_ring', event.position);
+      emit('dust', event.position);
+      break;
     case 'super_armor_absorb':
-      return [burst('armor_ring', event.position), burst('metal', event.position)];
+      emit('armor_ring', event.position);
+      emit('metal', event.position);
+      break;
     case 'knockdown':
-      return [burst('dust_heavy', event.position)];
+      emit('dust_heavy', event.position);
+      break;
     case 'wakeup':
-      return [burst('wakeup_ring', { x: 0, y: 0.05, z: 0 })];
+      emit('wakeup_ring', GROUND_ORIGIN);
+      break;
     case 'dash':
-      return [burst('dash', event.position, event.direction), burst('afterimage', event.position, event.direction)];
+      emit('dash', event.position, event.direction);
+      emit('afterimage', event.position, event.direction);
+      break;
     case 'land':
-      return [burst(event.hard ? 'dust_heavy' : 'dust', event.position)];
+      emit(event.hard ? 'dust_heavy' : 'dust', event.position);
+      break;
     case 'boundary_impact':
-      return [burst('dust_heavy', event.position, event.normal), burst('spark_heavy', event.position, event.normal)];
+      emit('dust_heavy', event.position, event.normal);
+      emit('spark_heavy', event.position, event.normal);
+      break;
     case 'attack_active': {
-      const themed = attackBurst(event.moveId, event.position);
-      return themed ? [themed] : [];
+      const themed = attackKind(event.moveId);
+      if (themed) emit(themed, event.position);
+      break;
     }
     case 'ultimate_start': {
-      const origin = { x: 0, y: 1.1, z: 0 };
-      const themed = familyBurst(event.moveId, origin);
-      const flash = burst('spark_ultimate', origin);
-      return themed ? [flash, themed] : [flash];
+      emit('spark_ultimate', ULTIMATE_ORIGIN);
+      const themed = themeKind(fighterOf(event.moveId));
+      if (themed) emit(themed, ULTIMATE_ORIGIN);
+      break;
     }
     case 'projectile_spawn':
-      return [projectileBurst(event.kind, event.position, event.direction)];
+      emit(projectileKind(event.kind), event.position, event.direction);
+      break;
     case 'projectile_end':
       if (event.kind === 'flashbang') {
-        return [burst('spark_ultimate', event.position), burst('shield_ring', event.position)];
-      }
-      return [projectileBurst(event.kind, event.position)];
+        emit('spark_ultimate', event.position);
+        emit('shield_ring', event.position);
+      } else emit(projectileKind(event.kind), event.position);
+      break;
     case 'zone_spawn':
-      return [burst(zoneKind(event.kind), event.position)];
+      emit(zoneKind(event.kind), event.position);
+      break;
     case 'status_applied':
-      if (event.status === 'paralysis') return [burst('shock', { x: 0, y: 1.2, z: 0 })];
-      if (event.status === 'adrenaline') return [burst('wakeup_ring', { x: 0, y: 0.05, z: 0 })];
-      if (event.status === 'burn_slow') return [burst('flame', { x: 0, y: 0.2, z: 0 })];
-      if (event.status === 'chill_slow') return [burst('cryo', { x: 0, y: 0.4, z: 0 }), burst('cryo_ring', { x: 0, y: 0.05, z: 0 })];
-      if (event.status === 'fortify') return [burst('shield_ring', { x: 0, y: 0.05, z: 0 })];
-      return [burst('armor_ring', { x: 0, y: 0.05, z: 0 })];
-    default:
-      return [];
+      if (event.status === 'paralysis') emit('shock', STATUS_ORIGINS.paralysis);
+      else if (event.status === 'adrenaline') emit('wakeup_ring', GROUND_ORIGIN);
+      else if (event.status === 'burn_slow') emit('flame', STATUS_ORIGINS.burn_slow);
+      else if (event.status === 'chill_slow') {
+        emit('cryo', STATUS_ORIGINS.chill_slow);
+        emit('cryo_ring', GROUND_ORIGIN);
+      } else if (event.status === 'fortify') emit('shield_ring', GROUND_ORIGIN);
+      else emit('armor_ring', GROUND_ORIGIN);
+      break;
   }
+}
+
+export function burstsForEvent(event: CombatEvent<FighterSlot>): readonly Burst[] {
+  const bursts: Burst[] = [];
+  emitBurstsForEvent(event, (kind, position, direction) => {
+    bursts.push(fillBurst({ kind, x: 0, y: 0, z: 0, dx: 0, dy: 0, dz: 0 }, kind, position, direction));
+  });
+  return bursts;
 }

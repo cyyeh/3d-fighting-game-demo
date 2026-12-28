@@ -1,45 +1,82 @@
 /**
- * BO3 實戰 HUD、宣告覆層、區網狀態／等待提示與暫停選單。
- * 效能原則：DOM 節點於進入 battle 畫面時一次性建立快取，updateHud 每幀僅做最小屬性／文字更新。
- * 鍵盤原則：本畫面嚴禁監聽 Escape 或戰鬥鍵位（一律由 game 層處理）。
- * localSlot 原則：update() 回傳 snap.fighters[localSlot].meterFull，確保 LAN P2 行動觸控滿氣必殺鍵發光。
+ * 2–8 人實戰 HUD、觀戰視角切換列、宣告覆層、區網狀態／等待提示與暫停選單。
+ * - 2P（duel）：維持既有左右雙血條與雙氣條版面。
+ * - 3–8 人參戰（crowd）：本機完整狀態條 [data-lan-local-panel]＋當前鎖定目標資訊 [data-lan-target-panel]
+ *   ＋全體參戰者精簡迷你血條列 [data-lan-minibar="slot"]（標示淘汰／斷線／滿氣／分隊色，點擊即可鎖定目標）。
+ * - 觀戰／本機淘汰後（spectator）：隱藏雙側狀態條與氣條，改顯示精簡計時＋全體迷你血條列＋底部觀戰視角切換列
+ *   [data-lan-spectator-bar]（全場鳥瞰／角色跟隨／上一位／下一位／自動焦點）。
+ * - 效能原則：所有 DOM 節點於進入 battle 畫面時一次性建立快取，updateHud 每幀僅做最小屬性／文字更新。
+ * - 鍵盤原則：本畫面嚴禁監聽 Escape 或戰鬥鍵位（一律由 game 層處理）。
  */
 
 import { ROSTER } from '../../data/roster';
 import { STAGES } from '../../data/stages';
-import type { Announcement, HudModel, InputStatus, LanStatus, UiIntent } from '../../game/contracts';
-import {
-  STATUS_EFFECT_KINDS,
-  type AIDifficulty,
-  type FighterId,
-  type GameMode,
-  type PlayerSlot,
-  type StatusEffectKind,
+import type {
+  Announcement,
+  BattleRoomInfo,
+  HudLayout,
+  HudModel,
+  InputStatus,
+  LanStatus,
+  SpectatorBarAction,
+  UiIntent,
+} from '../../game/contracts';
+import type {
+  AIDifficulty,
+  FighterId,
+  FighterSlot,
+  GameMode,
+  PlayerSlot,
+  StatusEffectKind,
 } from '../../types/combat';
 import { button, clearElement, el, setTextIfChanged } from '../dom';
 import {
   applyAnnouncementCached,
   applyBattleHudGlobalCached,
   applyFighterHudCached,
+  applyMiniBarCached,
+  applySpectatorBarCached,
   createBattleHudGlobalCache,
   createFighterHudWriteCache,
+  createMiniBarWriteCache,
+  createSpectatorBarWriteCache,
   type FighterHudDomTargets,
   type FighterHudWriteCache,
+  type MiniBarDomTargets,
+  type MiniBarWriteCache,
+  type SpectatorBarDomTargets,
 } from '../domCache';
 import { formatUltimateReadyLabel, STATUS_META } from '../format';
 import {
+  formatBattleFormatLabel,
   formatBattleSlotTag,
   formatLanBadge,
-  formatLanPausedBy,
   formatLanWaitText,
+  formatRoomPausedBy,
+  formatTeamLabel,
 } from '../lanModel';
 import type { GuideTabId } from '../modals';
 import {
+  buildMiniBarSnapshots,
   createActiveAnnouncement,
   createHudTracker,
+  findNextTargetSlot,
+  hudMarkerColor,
+  resolveHudLayout,
+  resolveSpectatorBarState,
   stepHudTracker,
   type HudFighterSnapshot,
+  type HudSnapshot,
 } from '../hudModel';
+
+const HUD_STATUS_KINDS: readonly StatusEffectKind[] = [
+  'burn_slow',
+  'paralysis',
+  'adrenaline',
+  'super_armor',
+  'chill_slow',
+  'fortify',
+];
 
 export interface BattleHudContext {
   emit(intent: UiIntent): void;
@@ -51,8 +88,10 @@ export interface BattleHudContext {
 
 export interface BattleHudHandle {
   readonly element: HTMLElement;
-  /** 更新 HUD 並回傳本機欄位（localSlot）是否滿氣（供行動觸控必殺鍵高亮提示）。 */
+  /** 更新 HUD 並回傳本機欄位是否滿氣（觀戰者恆 false，供行動觸控必殺鍵高亮提示）。 */
   update(hud: HudModel): boolean;
+  /** 目前生效的 HUD 版型（duel / crowd / spectator）。 */
+  getLayout(): HudLayout;
   announce(announcement: Announcement): void;
   setPaused(paused: boolean): void;
   syncInputStatus(status: InputStatus): void;
@@ -90,12 +129,19 @@ interface CachedFighterHud {
   pipsCount: number;
 }
 
+interface CachedMiniBar {
+  readonly root: HTMLButtonElement;
+  readonly targets: MiniBarDomTargets;
+  readonly cache: MiniBarWriteCache;
+}
+
 function createFighterHudDom(
-  slot: PlayerSlot,
+  sideIndex: 0 | 1,
   fighterId: FighterId,
   controllerLabel: string,
   meterTitle: string,
   isLocal: boolean,
+  extraRootAttrs?: Record<string, string>,
 ): {
   readonly topCluster: HTMLElement;
   readonly meterCluster: HTMLElement;
@@ -103,12 +149,12 @@ function createFighterHudDom(
   readonly refs: CachedFighterHud;
 } {
   const spec = ROSTER[fighterId];
-  const side = slot === 0 ? 'is-left' : 'is-right';
+  const side = sideIndex === 0 ? 'is-left' : 'is-right';
   const localClass = isLocal ? ' is-local' : '';
 
   const name = el('span', { className: 'hud-fighter-name', text: spec.name });
   const controllerTag = el('span', {
-    className: `hud-controller-tag is-p${slot + 1}${localClass}`,
+    className: `hud-controller-tag is-p${sideIndex + 1}${localClass}`,
     text: controllerLabel,
   });
   const hpValue = el('span', { className: 'hud-hp-num ui-mono-value', text: '1000 / 1000' });
@@ -151,7 +197,7 @@ function createFighterHudDom(
   const invulnPill = el('span', { className: 'hud-status-pill is-invuln is-hidden', text: '無敵' });
   const statusPills = {} as Record<StatusEffectKind, CachedStatusPill>;
   const statusRow = el('div', { className: 'hud-status-row', children: [invulnPill] });
-  for (const kind of STATUS_EFFECT_KINDS) {
+  for (const kind of HUD_STATUS_KINDS) {
     const meta = STATUS_META[kind];
     const timeNode = el('span', { className: 'hud-status-time ui-mono-value', text: '0.0s' });
     const pillRoot = el('span', {
@@ -165,7 +211,10 @@ function createFighterHudDom(
 
   const topCluster = el('div', {
     className: `hud-fighter-cluster ${side}${localClass}`,
-    attrs: { style: `--hud-accent: ${spec.visual.palette.accent}` },
+    attrs: {
+      style: `--hud-accent: ${spec.visual.palette.accent}`,
+      ...(extraRootAttrs ?? {}),
+    },
     children: [
       el('div', {
         className: 'hud-fighter-meta',
@@ -263,43 +312,94 @@ export function renderBattleHud(
   data: {
     readonly mode: GameMode;
     readonly aiDifficulty: AIDifficulty | null;
-    readonly fighters: readonly [FighterId, FighterId];
+    readonly fighters: readonly [FighterId, FighterId, ...FighterId[]];
     readonly stageId: string;
     readonly localSlot: PlayerSlot;
+    readonly room?: BattleRoomInfo;
   },
 ): BattleHudHandle {
   const hover = (): void => ctx.emit({ type: 'ui_sound', cue: 'hover' });
-  const tracker = createHudTracker();
-  const prevHpRatios: [number, number] = [1, 1];
+  const fighterCount = data.fighters.length;
+  const tracker = createHudTracker(fighterCount);
+  const prevHpRatios: number[] = Array.from({ length: fighterCount }, () => 1);
   const isLan = data.mode === 'pvp';
+  const roomInfo = data.room ?? null;
   const localSlot: PlayerSlot = data.localSlot;
   const remoteSlot: PlayerSlot = localSlot === 0 ? 1 : 0;
+  const roomLocalSlot: FighterSlot | null = roomInfo ? roomInfo.localSlot : localSlot;
+  const isCrowdMatch = fighterCount >= 3;
 
-  const controllers: readonly ['human' | 'ai', 'human' | 'ai'] = [
-    'human',
-    data.mode === 'pve' ? 'ai' : 'human',
-  ];
+  let currentLayout: HudLayout = resolveHudLayout(fighterCount, roomInfo, null);
+  let lastSnap: HudSnapshot | null = null;
+  let lastTargetSlotDisplayed: FighterSlot | null = null;
 
-  const p1Tag = formatBattleSlotTag(0, data.mode, data.aiDifficulty, localSlot);
-  const p2Tag = formatBattleSlotTag(1, data.mode, data.aiDifficulty, localSlot);
+  const controllers: readonly ('human' | 'ai')[] = data.fighters.map((_, idx) =>
+    data.mode === 'pve' && idx === 1 ? 'ai' : 'human',
+  );
+
+  // ---------------------------------------------------------------------------
+  // Duel / Crowd Left & Right Fighter Clusters
+  // - Duel: f0Dom = slot 0 (left), f1Dom = slot 1 (right)
+  // - Crowd: f0Dom = local fighter ([data-lan-local-panel]), f1Dom = locked target ([data-lan-target-panel])
+  // ---------------------------------------------------------------------------
+  const leftFighterIdx: FighterSlot = isCrowdMatch && roomLocalSlot !== null ? roomLocalSlot : 0;
+  const rightFighterIdx: FighterSlot = isCrowdMatch ? (leftFighterIdx === 0 ? 1 : 0) : 1;
+
+  const formatCrowdTag = (slot: FighterSlot): string => {
+    const seat = roomInfo?.slotSeats[slot];
+    const team = roomInfo?.teams?.[slot];
+    const prefix = seat !== undefined ? `席 ${seat}` : `P${slot + 1}`;
+    const teamSuffix = team === 0 || team === 1 ? ` · ${formatTeamLabel(team)}` : '';
+    return slot === roomLocalSlot ? `你 (${prefix}${teamSuffix})` : `鎖定 (${prefix}${teamSuffix})`;
+  };
+
+  const p1Tag = isCrowdMatch
+    ? formatCrowdTag(leftFighterIdx)
+    : formatBattleSlotTag(0, data.mode, data.aiDifficulty, localSlot);
+  const p2Tag = isCrowdMatch
+    ? formatCrowdTag(rightFighterIdx)
+    : formatBattleSlotTag(1, data.mode, data.aiDifficulty, localSlot);
 
   const f0Dom = createFighterHudDom(
     0,
-    data.fighters[0],
+    data.fighters[leftFighterIdx] ?? data.fighters[0],
     p1Tag,
-    `${p1Tag} 氣量`,
-    isLan ? localSlot === 0 : true,
+    isCrowdMatch ? '本機氣量' : `${p1Tag} 氣量`,
+    isCrowdMatch ? roomLocalSlot !== null : isLan ? localSlot === 0 : true,
+    isCrowdMatch ? { 'data-lan-local-panel': '' } : undefined,
   );
   const f1Dom = createFighterHudDom(
     1,
-    data.fighters[1],
+    data.fighters[rightFighterIdx] ?? data.fighters[1],
     p2Tag,
-    `${p2Tag} 氣量`,
-    isLan ? localSlot === 1 : false,
+    isCrowdMatch ? '目標氣量' : `${p2Tag} 氣量`,
+    isCrowdMatch ? false : isLan ? localSlot === 1 : false,
+    isCrowdMatch ? { 'data-lan-target-panel': '' } : undefined,
   );
   const fightersDom: readonly [CachedFighterHud, CachedFighterHud] = [f0Dom.refs, f1Dom.refs];
 
-  // Center timer + pause button directly underneath (zero overlap with P1/P2 names)
+  // Desktop quick target-cycle button inside target panel (hidden on touch active where touch button is shown)
+  const desktopTargetCycleBtn = isCrowdMatch
+    ? button(
+        '切換目標 (E)',
+        'ui-btn ui-btn-ghost ui-btn-xs hud-desktop-target-btn',
+        () => {
+          if (roomLocalSlot === null || !lastSnap) return;
+          const currentTarget = lastSnap.fighters[roomLocalSlot]?.targetSlot ?? null;
+          const next = findNextTargetSlot(lastSnap.fighters, roomLocalSlot, currentTarget, roomInfo?.teams);
+          if (next !== null) {
+            ctx.emit({ type: 'ui_sound', cue: 'hover' });
+            ctx.emit({ type: 'target_select', slot: next });
+          }
+        },
+        { onHover: hover, attrs: { title: '鎖定下一位敵方參戰者（鍵盤 E／Q）' } },
+      )
+    : null;
+  if (desktopTargetCycleBtn) {
+    f1Dom.topCluster.appendChild(desktopTargetCycleBtn);
+  }
+
+  // Center timer + pause button directly underneath (zero overlap with fighter names)
   const roundLabel = el('div', { className: 'hud-round-label', text: 'ROUND 1' });
   const timerValue = el('div', { className: 'hud-timer-value ui-mono-value', text: '60' });
   const centerClock = el('div', {
@@ -323,7 +423,7 @@ export function renderBattleHud(
     },
     {
       onHover: hover,
-      attrs: { title: '暫停對戰' },
+      attrs: { title: '暫停對戰／開啟選單' },
       children: [
         el('span', { className: 'hud-pause-label', text: '暫停' }),
         el('span', { className: 'hud-pause-key', text: 'Esc' }),
@@ -359,6 +459,78 @@ export function renderBattleHud(
     children: [f0Dom.topCluster, centerCol, f1Dom.topCluster],
   });
 
+  // ---------------------------------------------------------------------------
+  // All-Fighters Mini HP Bar Strip (3–8P Crowd & Spectator HUD)
+  // ---------------------------------------------------------------------------
+  const miniBars: CachedMiniBar[] = [];
+  const miniBarStrip = el('div', {
+    className: 'hud-minibar-strip is-hidden',
+    attrs: { role: 'list', 'aria-label': '全體參戰者狀態列' },
+  });
+
+  for (let i = 0; i < fighterCount; i += 1) {
+    const slot = i as FighterSlot;
+    const fighterId = data.fighters[slot]!;
+    const spec = ROSTER[fighterId];
+    const teamId = roomInfo?.teams?.[slot] ?? null;
+    const teamAttr = teamId === 0 ? 'a' : teamId === 1 ? 'b' : '';
+    const seat = roomInfo?.slotSeats[slot];
+    const isSelf = roomLocalSlot === slot;
+    const tagText = isSelf
+      ? `你${seat !== undefined ? `·席${seat}` : ''}`
+      : seat !== undefined
+        ? `席${seat}`
+        : `P${slot + 1}`;
+    const color = hudMarkerColor(slot, teamId);
+
+    const hpFill = el('div', { className: 'hud-minibar-fill' });
+    const hpText = el('span', { className: 'hud-minibar-hp ui-mono-value', text: '100%' });
+    const stateBadge = el('span', { className: 'hud-minibar-state is-hidden', text: '' });
+    const meterDot = el('span', { className: 'hud-minibar-max is-hidden', text: 'MAX' });
+
+    const btn = el('button', {
+      className: `hud-minibar${isSelf ? ' is-self' : ''}`,
+      attrs: {
+        type: 'button',
+        role: 'listitem',
+        'data-lan-minibar': String(slot),
+        'data-state': 'alive',
+        'data-target': 'false',
+        'data-team': teamAttr,
+        'data-meter-full': 'false',
+        style: `--mb-color: ${color}`,
+        title: `${tagText} ${spec.name}`,
+      },
+      children: [
+        el('div', {
+          className: 'hud-minibar-head',
+          children: [
+            el('span', { className: 'hud-minibar-swatch' }),
+            el('span', { className: 'hud-minibar-tag', text: tagText }),
+            el('span', { className: 'hud-minibar-name', text: spec.name }),
+            meterDot,
+            stateBadge,
+            hpText,
+          ],
+        }),
+        el('div', { className: 'hud-minibar-track', children: [hpFill] }),
+      ],
+    });
+
+    btn.addEventListener('click', () => {
+      if (btn.disabled) return;
+      ctx.emit({ type: 'ui_sound', cue: 'hover' });
+      ctx.emit({ type: 'target_select', slot });
+    });
+
+    miniBarStrip.appendChild(btn);
+    miniBars.push({
+      root: btn,
+      targets: { root: btn, hpFill, hpText, stateBadge, meterDot },
+      cache: createMiniBarWriteCache(),
+    });
+  }
+
   // LAN Status Badge & Wait Hint Strip (hidden in PvE; zero overlap across all 6 viewports)
   const lanBadgeNode = el('span', {
     className: 'hud-lan-badge ui-mono-value',
@@ -375,8 +547,78 @@ export function renderBattleHud(
 
   const topStack = el('div', {
     className: 'hud-top-stack',
-    children: [topBar, lanStrip],
+    children: [topBar, miniBarStrip, lanStrip],
   });
+
+  // ---------------------------------------------------------------------------
+  // Spectator Camera Bar (Spectator & Eliminated Local Fighter)
+  // ---------------------------------------------------------------------------
+  const emitSpectator = (action: SpectatorBarAction): void => {
+    ctx.emit({ type: 'ui_sound', cue: 'confirm' });
+    ctx.emit({ type: 'spectator_view', action });
+  };
+
+  const specSummaryNode = el('div', {
+    className: 'hud-spectator-summary',
+    text: '觀戰中 · 自動焦點',
+  });
+  const specOverviewBtn = button(
+    '全場鳥瞰',
+    'ui-btn ui-btn-ghost ui-btn-xs hud-spec-btn',
+    () => emitSpectator('overview'),
+    { onHover: hover, attrs: { 'data-lan-action': 'spectate-overview', 'aria-pressed': 'false' } },
+  );
+  const specFollowBtn = button(
+    '角色跟隨',
+    'ui-btn ui-btn-ghost ui-btn-xs hud-spec-btn',
+    () => emitSpectator('follow'),
+    { onHover: hover, attrs: { 'data-lan-action': 'spectate-follow', 'aria-pressed': 'false' } },
+  );
+  const specPrevBtn = button(
+    '◀ 上一位',
+    'ui-btn ui-btn-ghost ui-btn-xs hud-spec-btn',
+    () => emitSpectator('prev'),
+    { onHover: hover, attrs: { 'data-lan-action': 'spectate-prev' } },
+  );
+  const specNextBtn = button(
+    '下一位 ▶',
+    'ui-btn ui-btn-ghost ui-btn-xs hud-spec-btn',
+    () => emitSpectator('next'),
+    { onHover: hover, attrs: { 'data-lan-action': 'spectate-next' } },
+  );
+  const specAutoBtn = button(
+    '自動焦點',
+    'ui-btn ui-btn-ghost ui-btn-xs hud-spec-btn is-active',
+    () => emitSpectator('auto'),
+    { onHover: hover, attrs: { 'data-lan-action': 'spectate-auto', 'aria-pressed': 'true' } },
+  );
+
+  const spectatorBar = el('div', {
+    className: 'hud-spectator-bar is-hidden',
+    attrs: {
+      role: 'toolbar',
+      'aria-label': '觀戰視角切換列',
+      'data-lan-spectator-bar': '',
+      'data-mode': 'auto',
+      'data-follow': '',
+    },
+    children: [
+      specSummaryNode,
+      el('div', {
+        className: 'hud-spectator-actions',
+        children: [specOverviewBtn, specFollowBtn, specPrevBtn, specNextBtn, specAutoBtn],
+      }),
+    ],
+  });
+
+  const specDomTargets: SpectatorBarDomTargets = {
+    root: spectatorBar,
+    summary: specSummaryNode,
+    overviewBtn: specOverviewBtn,
+    followBtn: specFollowBtn,
+    autoBtn: specAutoBtn,
+  };
+  const specCache = createSpectatorBarWriteCache();
 
   // Bottom bar (meters + input status pill)
   const inputPill = el('div', { className: 'hud-input-pill' });
@@ -416,6 +658,9 @@ export function renderBattleHud(
     { onHover: hover },
   );
 
+  const guideFocusFighter: FighterId =
+    (roomLocalSlot !== null ? data.fighters[roomLocalSlot] : data.fighters[0]) ?? data.fighters[0];
+
   const pauseActionChildren: HTMLElement[] = [
     resumeBtn,
     button(
@@ -423,7 +668,7 @@ export function renderBattleHud(
       'ui-btn ui-btn-secondary',
       () => {
         ctx.emit({ type: 'ui_sound', cue: 'confirm' });
-        ctx.openGuide('moves', data.fighters[localSlot]);
+        ctx.openGuide('moves', guideFocusFighter);
       },
       { onHover: hover },
     ),
@@ -485,16 +730,19 @@ export function renderBattleHud(
     ),
   );
 
+  const modeKicker = isLan
+    ? roomInfo
+      ? `區網・${formatBattleFormatLabel(roomInfo.format)}（${fighterCount} 參戰）`
+      : '區網 BO3 實戰中'
+    : 'BO3 實戰中';
+
   const pauseOverlay = el('div', {
     className: 'ui-pause-overlay is-hidden',
     children: [
       el('div', {
         className: 'ui-pause-card',
         children: [
-          el('div', {
-            className: 'ui-kicker',
-            text: `${stageName}｜${isLan ? '區網 BO3 實戰中' : 'BO3 實戰中'}`,
-          }),
+          el('div', { className: 'ui-kicker', text: `${stageName}｜${modeKicker}` }),
           el('h2', { className: 'ui-pause-title', text: '遊戲暫停' }),
           pausedByNode,
           pauseInputSummary,
@@ -505,7 +753,7 @@ export function renderBattleHud(
           el('div', {
             className: 'ui-pause-hint',
             text: isLan
-              ? '提示：只有暫停的一方能恢復對戰；離開房間將立即中斷區網連線'
+              ? '提示：房主暫停會同步暫停全場；加入方暫停只開啟本機選單，離開房間將中斷區網連線'
               : '提示：點擊「繼續對戰」，或按 Esc／手把 Start 即可恢復對戰',
           }),
         ],
@@ -515,6 +763,7 @@ export function renderBattleHud(
 
   const root = el('section', {
     className: `ui-screen ui-screen-battle${isLan ? ' is-lan' : ''}`,
+    attrs: { 'data-lan-hud-layout': currentLayout },
     children: [
       letterboxTop,
       letterboxBottom,
@@ -522,14 +771,50 @@ export function renderBattleHud(
       f0Dom.comboBox,
       f1Dom.comboBox,
       annBox,
+      spectatorBar,
       bottomBar,
       pauseOverlay,
     ],
   });
 
+  const applyLayoutVisibility = (layout: HudLayout): void => {
+    currentLayout = layout;
+    root.dataset.lanHudLayout = layout;
+    const isDuel = layout === 'duel';
+    const isCrowd = layout === 'crowd';
+    const isSpec = layout === 'spectator';
+
+    topBar.classList.toggle('is-crowd', isCrowd);
+    topBar.classList.toggle('is-spectator', isSpec);
+    f0Dom.topCluster.classList.toggle('is-hidden', isSpec);
+    f1Dom.topCluster.classList.toggle('is-hidden', isSpec);
+    miniBarStrip.classList.toggle('is-hidden', isDuel);
+
+    bottomBar.classList.toggle('is-hidden', isSpec);
+    bottomBar.classList.toggle('is-crowd', isCrowd);
+    f1Dom.meterCluster.classList.toggle('is-hidden', isCrowd || isSpec);
+    f1Dom.comboBox.classList.toggle('is-hidden', isCrowd || isSpec);
+    if (isSpec) {
+      f0Dom.comboBox.classList.add('is-hidden');
+    }
+
+    spectatorBar.classList.toggle('is-hidden', !isSpec);
+  };
+
+  applyLayoutVisibility(currentLayout);
+
   const updateInputLabels = (status: InputStatus): void => {
     const gpText = status.gamepads.length > 0 ? `・手把 ×${status.gamepads.length}` : '';
-    if (isLan) {
+    if (isCrowdMatch) {
+      setTextIfChanged(
+        inputPill,
+        `本機：${status.players[localSlot].label} ｜ 切換目標：Q / E 或點上方血條${gpText}`,
+      );
+      setTextIfChanged(
+        pauseInputSummary,
+        `${formatBattleFormatLabel(roomInfo?.format ?? 'ffa')}・${fighterCount} 位參戰者（${status.players[localSlot].label}）`,
+      );
+    } else if (isLan) {
       setTextIfChanged(
         inputPill,
         `你 (P${localSlot + 1}): ${status.players[localSlot].label} ｜ 對手 (P${remoteSlot + 1}): ${
@@ -556,9 +841,14 @@ export function renderBattleHud(
     }
 
     // 更新滿氣必殺提示按鍵（支援鍵盤、手把、行動觸控與區網對手）
-    for (const slot of [0, 1] as const) {
-      const info = status.players[slot];
-      setTextIfChanged(fightersDom[slot].meterReady, formatUltimateReadyLabel(info));
+    if (isCrowdMatch) {
+      setTextIfChanged(fightersDom[0].meterReady, formatUltimateReadyLabel(status.players[localSlot]));
+      setTextIfChanged(fightersDom[1].meterReady, '必殺就緒 MAX');
+    } else {
+      for (const slot of [0, 1] as const) {
+        const info = status.players[slot];
+        setTextIfChanged(fightersDom[slot].meterReady, formatUltimateReadyLabel(info));
+      }
     }
   };
 
@@ -579,11 +869,11 @@ export function renderBattleHud(
     lanWaitNode.classList.toggle('is-hidden', waitText.length === 0);
     setTextIfChanged(lanWaitNode, waitText);
 
-    const pauseView = formatLanPausedBy(status.pausedBy, localSlot);
+    const pauseView = formatRoomPausedBy(status.pausedBy, localSlot, status.room);
     pausedByNode.classList.toggle('is-hidden', pauseView.label.length === 0);
     setTextIfChanged(pausedByNode, pauseView.label);
     resumeBtn.disabled = !pauseView.canResume;
-    setTextIfChanged(resumeBtn, pauseView.canResume ? '繼續對戰' : '等待對手恢復…');
+    setTextIfChanged(resumeBtn, pauseView.canResume ? '繼續對戰' : '等待房主恢復…');
   };
 
   updateInputLabels(ctx.getInputStatus());
@@ -616,25 +906,110 @@ export function renderBattleHud(
     applyFighterHudCached(dom.targets, dom.cache, snap, wins, pipsRebuilt);
   };
 
+  const syncCrowdTargetHeader = (targetSnap: HudFighterSnapshot | null): void => {
+    const nextSlot = targetSnap?.slot ?? null;
+    if (nextSlot === lastTargetSlotDisplayed) return;
+    lastTargetSlotDisplayed = nextSlot;
+    if (!targetSnap) {
+      setTextIfChanged(f1Dom.refs.controllerTag, '未鎖定');
+      setTextIfChanged(f1Dom.refs.name, '無鎖定目標');
+      return;
+    }
+    const spec = ROSTER[targetSnap.fighterId];
+    f1Dom.refs.root.style.setProperty('--hud-accent', spec.visual.palette.accent);
+    setTextIfChanged(f1Dom.refs.controllerTag, formatCrowdTag(targetSnap.slot));
+    setTextIfChanged(f1Dom.refs.name, spec.name);
+  };
+
   return {
     element: root,
+    getLayout: () => currentLayout,
     update(hud) {
       const snap = stepHudTracker(tracker, hud, prevHpRatios);
-      applyFighter(fightersDom[0], snap.fighters[0], snap.roundWins[0], snap.roundsToWin);
-      applyFighter(fightersDom[1], snap.fighters[1], snap.roundWins[1], snap.roundsToWin);
+      lastSnap = snap;
+
+      const nextLayout = resolveHudLayout(snap.fighters.length, roomInfo, hud.camera);
+      if (nextLayout !== currentLayout) {
+        applyLayoutVisibility(nextLayout);
+      }
+
+      if (nextLayout === 'duel') {
+        applyFighter(fightersDom[0], snap.fighters[0], snap.roundWins[0], snap.roundsToWin);
+        applyFighter(fightersDom[1], snap.fighters[1], snap.roundWins[1], snap.roundsToWin);
+      } else if (nextLayout === 'crowd' && roomLocalSlot !== null) {
+        const localSnap = snap.fighters[roomLocalSlot] ?? snap.fighters[0];
+        const localWins =
+          snap.teamRoundWins && localSnap.teamId !== null
+            ? snap.teamRoundWins[localSnap.teamId]
+            : (snap.roundWins[localSnap.slot] ?? 0);
+        applyFighter(fightersDom[0], localSnap, localWins, snap.roundsToWin);
+
+        const targetSlot = localSnap.targetSlot;
+        const targetSnap = targetSlot !== null ? (snap.fighters[targetSlot] ?? null) : null;
+        syncCrowdTargetHeader(targetSnap);
+        f1Dom.topCluster.classList.toggle('is-no-target', targetSnap === null);
+        if (targetSnap) {
+          const targetWins =
+            snap.teamRoundWins && targetSnap.teamId !== null
+              ? snap.teamRoundWins[targetSnap.teamId]
+              : (snap.roundWins[targetSnap.slot] ?? 0);
+          applyFighter(fightersDom[1], targetSnap, targetWins, snap.roundsToWin);
+        }
+
+        const miniSnaps = buildMiniBarSnapshots(snap, {
+          localSlot: roomLocalSlot,
+          targetSlot,
+          followSlot: null,
+          slotSeats: roomInfo?.slotSeats,
+          teams: roomInfo?.teams,
+        });
+        for (let i = 0; i < miniSnaps.length && i < miniBars.length; i += 1) {
+          applyMiniBarCached(miniBars[i]!.targets, miniBars[i]!.cache, miniSnaps[i]!);
+        }
+      } else {
+        // Spectator (pure spectator or eliminated local fighter)
+        const specView = resolveSpectatorBarState(hud.camera, snap.fighters, roomInfo?.slotSeats);
+        applySpectatorBarCached(specDomTargets, specCache, specView);
+
+        const miniSnaps = buildMiniBarSnapshots(snap, {
+          localSlot: null,
+          targetSlot: null,
+          followSlot: specView.followSlot,
+          slotSeats: roomInfo?.slotSeats,
+          teams: roomInfo?.teams,
+        });
+        for (let i = 0; i < miniSnaps.length && i < miniBars.length; i += 1) {
+          applyMiniBarCached(miniBars[i]!.targets, miniBars[i]!.cache, miniSnaps[i]!);
+        }
+      }
 
       const showLetterbox = snap.slowMotion || (snap.announcement?.letterbox ?? false);
+      const roundText =
+        snap.isFinalRound
+          ? 'FINAL ROUND'
+          : snap.roundsToWin === 1 && isCrowdMatch
+            ? 'FREE FOR ALL'
+            : `ROUND ${snap.round}`;
       applyBattleHudGlobalCached(globalTargets, hudGlobalCache, {
-        roundText: snap.isFinalRound ? 'FINAL ROUND' : `ROUND ${snap.round}`,
+        roundText,
         timerText: snap.timer.text,
         timerUrgent: snap.timer.urgent,
         cinematic: showLetterbox,
         announcement: snap.announcement,
       });
-      return snap.fighters[localSlot].meterFull;
+
+      if (nextLayout === 'spectator' || roomLocalSlot === null) {
+        return false;
+      }
+      return (snap.fighters[roomLocalSlot] ?? snap.fighters[localSlot]).meterFull;
     },
     announce(announcement) {
-      tracker.announcement = createActiveAnnouncement(announcement, data.fighters, controllers);
+      tracker.announcement = createActiveAnnouncement(
+        announcement,
+        data.fighters,
+        controllers,
+        roomInfo?.slotSeats,
+      );
       applyAnnouncementCached(annTargets, hudGlobalCache, {
         headline: tracker.announcement.headline,
         subtext: tracker.announcement.subtext,

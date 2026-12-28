@@ -34,6 +34,8 @@ export type PropAnchor = 'grip' | 'tip';
 export interface CharacterRigInstanceExt extends CharacterRigInstance {
   readonly assets: CharacterAssetContract;
   playState(state: SyncedRigPlayState, dtSeconds: number): void;
+  /** 多人節流時，渲染器只在 playState 之後重傳骨骼貼圖。 */
+  setSkeletonUploadThrottled?(active: boolean): void;
   /** 道具錨點世界座標（水柱、鑽頭火花、電擊弧光定位）；道具不存在時回傳 hand 掛載點。 */
   getPropAnchorWorldPosition(propId: string, anchor: PropAnchor, target?: Vector3): Vector3;
   /** 目前動作對應 clip 的命中標準化時間（已套用同步扭曲後的核心時間軸）。 */

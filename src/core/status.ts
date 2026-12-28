@@ -4,10 +4,10 @@
  */
 
 import type {
-  CombatEvent,
+  FighterSlot,
+  MultiCombatEvent as CombatEvent,
   DeepReadonly,
-  FighterState,
-  PlayerSlot,
+  MultiFighterState as FighterState,
   StatusEffectKind,
   StatusEffectState,
 } from '../types/combat';
@@ -21,7 +21,7 @@ export function hasStatus(fighter: DeepReadonly<FighterState>, kind: StatusEffec
 export function getStatus(
   fighter: DeepReadonly<FighterState>,
   kind: StatusEffectKind,
-): DeepReadonly<StatusEffectState> | undefined {
+): DeepReadonly<StatusEffectState<FighterSlot>> | undefined {
   return fighter.statusEffects.find((s) => s.kind === kind);
 }
 
@@ -68,7 +68,7 @@ export function applyStatusEffect(
   kind: StatusEffectKind,
   durationFrames: number,
   magnitude: number,
-  source: PlayerSlot,
+  source: FighterSlot,
   tick: number,
   events: CombatEvent[],
 ): void {

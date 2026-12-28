@@ -3,7 +3,7 @@
  */
 
 import { forwardFromYaw, yawFromDirection } from '../types/combat';
-import type { DeepReadonly, FighterState, ProjectileState, Vec3 } from '../types/combat';
+import type { FighterSlot, DeepReadonly, MultiFighterState as FighterState, ProjectileState, Vec3 } from '../types/combat';
 import { CORE_CONSTANTS } from './constants';
 import type { InternalFighter } from './fighter';
 import type { HitWindow, HitboxShape } from './frameData';
@@ -125,7 +125,7 @@ export function checkHitWindowGeometry(
 
 /** 檢查投射物是否命中守方膠囊。 */
 export function checkProjectileGeometry(
-  projectile: DeepReadonly<ProjectileState>,
+  projectile: DeepReadonly<ProjectileState<FighterSlot>>,
   defender: DeepReadonly<FighterState>,
 ): { hit: boolean; contactPoint: Vec3 } {
   const { a, b } = getHurtboxSegment(defender);

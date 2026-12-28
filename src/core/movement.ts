@@ -8,7 +8,7 @@ import {
   isAttackAction,
   yawFromDirection,
 } from '../types/combat';
-import type { CombatEvent, DeepReadonly, FighterState, GroundZoneKind } from '../types/combat';
+import type { MultiCombatEvent as CombatEvent, DeepReadonly, FighterSlot, MultiFighterState as FighterState, GroundZoneKind } from '../types/combat';
 import { ARENA_GEOMETRY } from '../types/stage';
 import { enterAction, isReactionAction, syncActionProgress } from './actions';
 import { CORE_CONSTANTS, makeBoundaryFeedback } from './constants';
@@ -79,7 +79,8 @@ function updateFacing(internal: InternalFighter, opponent: InternalFighter): voi
 /** 步驟 4：單一角色移動積分、重力、招式位移與面向更新（頓幀角色由呼叫端跳過）。 */
 export function integrateFighterMovement(
   internal: InternalFighter,
-  opponent: InternalFighter,
+  opponent: InternalFighter | undefined,
+  locked: boolean,
   tick: number,
   events: CombatEvent[],
 ): void {
@@ -87,12 +88,12 @@ export function integrateFighterMovement(
   const dt = FIXED_TIMESTEP_SECONDS;
 
   // 若正被對手必殺技鎖定，由鎖定邏輯維護位置（不自行移動）
-  if (opponent.ultimateLockedTarget === f.slot) {
+  if (locked) {
     return;
   }
 
   // 先更新面向（讓 startup 位移段沿更新後面向前進）
-  updateFacing(internal, opponent);
+  if (opponent) updateFacing(internal, opponent);
 
   const state = f.action.state;
   const frame = f.action.frame;
@@ -349,24 +350,20 @@ export function resolvePushAndBoundary(
   tick: number,
   events: CombatEvent[],
 ): void {
-  const s0 = f0.state;
-  const s1 = f1.state;
   const h0 = f0.inHitstopThisTick;
   const h1 = f1.inHitstopThisTick;
-
-  // 先檢查高速撞邊（在推擠改變位置前先判定原始外衝撞牆；頓幀角色跳過）
   if (!h0) applyBoundaryCheck(f0, tick, events);
   if (!h1) applyBoundaryCheck(f1, tick, events);
-
-  // 必殺鎖定位置維護（雙方皆頓幀時跳過以凍結座標）
-  if (!(h0 && h1)) {
-    enforceUltimateLockPosition(f0, f1);
-    enforceUltimateLockPosition(f1, f0);
-  }
-
-  // 雙方皆在頓幀：步驟 5 跳過分離，維持頓幀開始時的無重疊狀態
   if (h0 && h1) return;
 
+  enforceUltimateLockPosition(f0, f1);
+  enforceUltimateLockPosition(f1, f0);
+  separatePair(f0.state, f1.state, h0, h1);
+  if (!h0) clampSingleToArena(f0.state);
+  if (!h1) clampSingleToArena(f1.state);
+}
+
+function separatePair(s0: FighterState, s1: FighterState, h0: boolean, h1: boolean): void {
   const heightOverlap = Math.abs(s0.position.y - s1.position.y) < CORE_CONSTANTS.STANDING_HEIGHT;
   if (heightOverlap) {
     const minDist = CORE_CONSTANTS.PUSH_MIN_DISTANCE;
@@ -407,8 +404,92 @@ export function resolvePushAndBoundary(
     }
   }
 
-  if (!h0) clampSingleToArena(s0);
-  if (!h1) clampSingleToArena(s1);
+}
+
+function overlaps(a: FighterState, b: FighterState): boolean {
+  return Math.abs(a.position.y - b.position.y) < CORE_CONSTANTS.STANDING_HEIGHT &&
+    horizontalDistance(a.position, b.position) < CORE_CONSTANTS.PUSH_MIN_DISTANCE - 1e-6;
+}
+
+export function resolveMultiplayerPush(
+  fighters: readonly InternalFighter[],
+  tick: number,
+  events: CombatEvent[],
+): void {
+  for (const fighter of fighters) {
+    if (fighter.inHitstopThisTick) clampSingleToArena(fighter.state);
+    else applyBoundaryCheck(fighter, tick, events);
+
+    const target = fighter.ultimateLockedTarget;
+    const defender = target === null ? undefined : fighters[target];
+    if (defender && !fighter.state.eliminated && !defender.state.eliminated &&
+      !(fighter.inHitstopThisTick && defender.inHitstopThisTick)) {
+      enforceUltimateLockPosition(fighter, defender);
+    }
+  }
+  separateMultiplayerFighters(fighters);
+}
+
+/** Push apart living fighters, including when combat changes their height after movement. */
+export function separateMultiplayerFighters(fighters: readonly InternalFighter[]): void {
+  const live = fighters.filter((fighter) => !fighter.state.eliminated);
+  if (live.length < 2) return;
+  const locked = new Set<FighterSlot>();
+  for (const fighter of live) {
+    if (fighter.ultimateLockedTarget === null) continue;
+    locked.add(fighter.state.slot);
+    locked.add(fighter.ultimateLockedTarget);
+  }
+  const anchored = (fighter: InternalFighter): boolean =>
+    fighter.inHitstopThisTick || locked.has(fighter.state.slot);
+
+  for (let pass = 0; pass < 8; pass++) {
+    let overlap = false;
+    for (let i = 0; i < live.length; i++) {
+      const a = live[i]!;
+      for (let j = i + 1; j < live.length; j++) {
+        const b = live[j]!;
+        if (!overlaps(a.state, b.state)) continue;
+        overlap = true;
+        const h0 = anchored(a);
+        const h1 = anchored(b);
+        if (!(h0 && h1)) separatePair(a.state, b.state, h0, h1);
+      }
+    }
+    if (!overlap) return;
+    for (const { state } of live) clampSingleToArena(state);
+  }
+
+  // Dense piles can converge asymptotically. Place residual overlaps near their current
+  // positions, keeping hitstop and ultimate anchors ahead of other fighters.
+  const placed: FighterState[] = [];
+  const distance = CORE_CONSTANTS.PUSH_MIN_DISTANCE;
+  const byAnchor = [...live].sort((a, b) => Number(anchored(b)) - Number(anchored(a)));
+  for (const { state } of byAnchor) {
+    if (placed.some((other) => overlaps(state, other))) {
+      const { x, z } = state.position;
+      let found = false;
+      for (let ring = 1; ring <= 3 && !found; ring++) {
+        for (let direction = 0; direction < 8; direction++) {
+          const angle = direction * Math.PI / 4;
+          state.position.x = x + Math.cos(angle) * distance * ring;
+          state.position.z = z + Math.sin(angle) * distance * ring;
+          if (Math.hypot(state.position.x, state.position.z) <= ARENA_GEOMETRY.combatRadius &&
+            !placed.some((other) => overlaps(state, other))) {
+            found = true;
+            break;
+          }
+        }
+      }
+      // Each placed fighter can obstruct at most one of these eight positions.
+      for (let slot = 0; slot < live.length && !found; slot++) {
+        state.position.x = (slot - 3.5) * 2 * distance;
+        state.position.z = 0;
+        found = !placed.some((other) => overlaps(state, other));
+      }
+    }
+    placed.push(state);
+  }
 }
 
 function pushMoverAwayFromAnchor(anchor: FighterState, mover: FighterState, minDist: number): void {
@@ -435,7 +516,7 @@ function moveInwardFromAnchor(anchor: FighterState, mover: FighterState, minDist
     mover.position.z = anchor.position.z * scale;
   } else {
     // 離場地中心很近：依 slot 推開
-    const sign = mover.slot === 1 ? 1 : -1;
+    const sign = mover.slot > anchor.slot ? 1 : -1;
     mover.position.x = anchor.position.x + sign * minDist;
     mover.position.z = anchor.position.z;
   }

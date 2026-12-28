@@ -1,6 +1,7 @@
 /**
  * 區網 WebRTC DataChannel 點對點會話管理（src/net/SPEC.md §9）。
- * 負責非 trickle ICE 收集、hello 握手、心跳／RTT 估計、斷線偵測與冪等釋放。
+ * 負責非 trickle ICE 收集、hello 握手、心跳／RTT 估計、斷線偵測與冪等釋放；
+ * 同時提供內部 PeerTransportCore 供 2–8 人星狀房間（roomPeer.ts）共用。
  */
 
 import type { PlayerSlot } from '../types/combat';
@@ -94,7 +95,8 @@ export interface LanGuestPeer extends LanPeer {
   waitForOpen(): Promise<void>;
 }
 
-interface ResolvedPeerOptions {
+/** 內部共用選項（供 peer.ts 與 roomPeer.ts 共用，不對 index.ts 匯出）。 */
+export interface ResolvedPeerOptions {
   readonly factory: RtcPeerFactory;
   readonly timers: NetTimers;
   readonly build: string;
@@ -107,14 +109,15 @@ interface ResolvedPeerOptions {
   readonly iceDisconnectGraceMs: number;
 }
 
-const DATA_CHANNEL_LABEL = 'arena';
+export const DATA_CHANNEL_LABEL = 'arena';
 const RTT_EWMA_ALPHA = 0.25;
 
 function isPositiveFinite(v: number): boolean {
   return typeof v === 'number' && Number.isFinite(v) && v > 0;
 }
 
-function resolveOptions(options?: LanPeerOptions): ResolvedPeerOptions {
+/** 內部共用：驗證並解析 LanPeerOptions。 */
+export function resolvePeerOptions(options?: LanPeerOptions): ResolvedPeerOptions {
   const build = options?.build ?? DEFAULT_LAN_PEER_OPTIONS.build;
   if (typeof build !== 'string' || build.length > 64) {
     throw new NetError('invalid_state', undefined, 'build must be a string with length <= 64');
@@ -161,57 +164,68 @@ function resolveOptions(options?: LanPeerOptions): ResolvedPeerOptions {
   };
 }
 
-function toWebRtcError(cause: unknown, action: string): NetError {
+/** 內部共用：將 WebRTC 例外包裝為 NetError('webrtc_failed')。 */
+export function toWebRtcError(cause: unknown, action: string): NetError {
   if (isNetError(cause)) return cause;
   const detail = cause instanceof Error ? `${cause.name}: ${cause.message}` : String(cause);
   return new NetError('webrtc_failed', `WebRTC ${action} failed`, detail);
 }
 
-interface PendingWaiter {
-  readonly resolve: () => void;
-  readonly reject: (err: NetError) => void;
+/** 內部共用：在握手階段快速探查 JSON 訊息的 type 欄位，用以辨識 2P hello 與房間 room_hello 混用。 */
+export function peekJsonMessageType(raw: unknown): string | null {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      const t = (parsed as Record<string, unknown>).type;
+      return typeof t === 'string' ? t : null;
+    }
+  } catch {
+    // 交由正式 decode 報 protocol_invalid_message
+  }
+  return null;
 }
 
-/** 內部連線控制器：統一管理 PC/DC 生命週期、計時器、監聽器與事件。 */
-class LanPeerRuntime {
-  readonly role: PeerRole;
-  readonly localSlot: PlayerSlot;
-  readonly remoteRole: PeerRole;
+export interface PeerTransportCallbacks {
+  readonly onChannelOpen: () => void;
+  readonly onRawMessage: (raw: unknown) => void;
+  readonly onShutdown: (error: NetError, info: LanCloseInfo) => void;
+  readonly formatHeartbeat: (seq: number, sentAt: number) => string;
+}
+
+/**
+ * 內部共用 WebRTC DataChannel 傳輸核心（peer.ts 與 roomPeer.ts 共用）。
+ * 統一負責：非 trickle ICE 收集、計時器追蹤、事件監聽器清理、心跳／RTT、ICE 斷線寬限與冪等關閉。
+ */
+export class PeerTransportCore {
   readonly opts: ResolvedPeerOptions;
   readonly pc: RtcPeerConnectionLike;
+  private readonly callbacks: PeerTransportCallbacks;
 
   dc: RtcDataChannelLike | null = null;
-  localCode = '';
   state: LanPeerState = 'connecting';
   rttMs: number | null = null;
+  closed = false;
+  closeError: NetError = new NetError('disposed');
 
-  private closed = false;
-  private closeError: NetError = new NetError('disposed');
   private pcClosed = false;
   private dcClosed = false;
-  private helloSent = false;
+  private channelOpenHandled = false;
   private heartbeatSeq = 0;
 
   private readonly activeTimers = new Set<unknown>();
   private readonly activeCleanups = new Set<() => void>();
-  private readonly openWaiters: PendingWaiter[] = [];
+  private readonly gatherRejectors = new Set<(err: NetError) => void>();
 
   private connectTimer: unknown | null = null;
   private heartbeatTimer: unknown | null = null;
   private peerTimeoutTimer: unknown | null = null;
   private iceDisconnectTimer: unknown | null = null;
 
-  private readonly openListeners = new Set<() => void>();
-  private readonly messageListeners = new Set<(msg: AppMessage) => void>();
-  private readonly rttListeners = new Set<(ms: number) => void>();
-  private readonly closeListeners = new Set<(info: LanCloseInfo) => void>();
-
-  constructor(role: PeerRole, opts: ResolvedPeerOptions, pc: RtcPeerConnectionLike) {
-    this.role = role;
-    this.localSlot = role === 'host' ? 0 : 1;
-    this.remoteRole = role === 'host' ? 'guest' : 'host';
+  constructor(opts: ResolvedPeerOptions, pc: RtcPeerConnectionLike, callbacks: PeerTransportCallbacks) {
     this.opts = opts;
     this.pc = pc;
+    this.callbacks = callbacks;
   }
 
   scheduleTimer(callback: () => void, ms: number): unknown {
@@ -244,8 +258,12 @@ class LanPeerRuntime {
     return off;
   }
 
-  /** 非 trickle 收集：等待 iceGatheringState === 'complete' 或軟／硬逾時。 */
+  /** 非 trickle 收集：等待 iceGatheringState === 'complete' 或軟／硬逾時；中途 shutdown 時立即 reject。 */
   waitForIceGathering(kind: SdpKind): Promise<SdpEssentials> {
+    if (this.closed) {
+      return Promise.reject(this.closeError);
+    }
+
     const tryExtract = () => {
       const sdp = this.pc.localDescription?.sdp ?? '';
       return extractSdpEssentials(sdp, kind);
@@ -265,7 +283,12 @@ class LanPeerRuntime {
       let offGatherState: () => void = () => {};
       let offIceCandidate: () => void = () => {};
 
+      const rejectOnShutdown = (error: NetError): void => {
+        finishErr(error);
+      };
+
       const cleanupGather = (): void => {
+        this.gatherRejectors.delete(rejectOnShutdown);
         this.cancelTimer(softTimer);
         this.cancelTimer(hardTimer);
         softTimer = null;
@@ -287,6 +310,8 @@ class LanPeerRuntime {
         cleanupGather();
         reject(error);
       };
+
+      this.gatherRejectors.add(rejectOnShutdown);
 
       const onGatheringStateChange = (): void => {
         if (settled) return;
@@ -409,10 +434,11 @@ class LanPeerRuntime {
     this.dc = channel;
 
     const onOpen = (): void => {
-      this.handleChannelOpen();
+      this.notifyChannelOpen();
     };
     const onMessage = (ev: RtcMessageEventLike): void => {
-      this.handleRawMessage(ev.data);
+      if (this.closed) return;
+      this.callbacks.onRawMessage(ev.data);
     };
     const onClose = (): void => {
       if (this.closed) return;
@@ -436,7 +462,7 @@ class LanPeerRuntime {
     this.registerCleanup(() => channel.removeEventListener('error', onError));
 
     if (channel.readyState === 'open') {
-      this.handleChannelOpen();
+      this.notifyChannelOpen();
     }
   }
 
@@ -450,20 +476,47 @@ class LanPeerRuntime {
     }, ms);
   }
 
-  waitForOpen(): Promise<void> {
-    if (this.state === 'open') return Promise.resolve();
-    if (this.state === 'closed') return Promise.reject(this.closeError);
-    return new Promise<void>((resolve, reject) => {
-      this.openWaiters.push({ resolve, reject });
-    });
+  markOpen(): void {
+    if (this.closed || this.state !== 'connecting') return;
+    this.cancelTimer(this.connectTimer);
+    this.connectTimer = null;
+    this.state = 'open';
+    this.resetPeerTimeout();
+    this.scheduleNextHeartbeat();
   }
 
-  send(msg: AppMessage): boolean {
-    const validated = validateOutgoingAppMessage(msg, this.role);
-    if (!validated.ok) {
-      throw validated.error;
+  resetPeerTimeout(): void {
+    this.cancelTimer(this.peerTimeoutTimer);
+    this.peerTimeoutTimer = this.scheduleTimer(() => {
+      this.peerTimeoutTimer = null;
+      if (this.state === 'open') {
+        this.shutdown(new NetError('peer_timeout'));
+      }
+    }, this.opts.heartbeatTimeoutMs);
+  }
+
+  recordHeartbeatAck(sentAt: number): number | null {
+    const sample = this.opts.timers.now() - sentAt;
+    if (Number.isFinite(sample) && sample >= 0) {
+      this.rttMs = this.rttMs === null ? sample : this.rttMs * (1 - RTT_EWMA_ALPHA) + sample * RTT_EWMA_ALPHA;
+      return this.rttMs;
     }
-    const serialized = encodeMessage(validated.value);
+    return null;
+  }
+
+  sendHandshakeRaw(serialized: string, actionLabel: string): boolean {
+    if (this.closed || !this.dc || this.dc.readyState !== 'open') return false;
+    try {
+      this.dc.send(serialized);
+      return true;
+    } catch (cause) {
+      const detail = cause instanceof Error ? `${cause.name}: ${cause.message}` : String(cause);
+      this.shutdown(new NetError('channel_error', `Failed to send ${actionLabel}`, detail));
+      return false;
+    }
+  }
+
+  sendRaw(serialized: string, actionLabel = 'DataChannel send'): boolean {
     if (this.state !== 'open' || !this.dc || this.dc.readyState !== 'open') {
       return false;
     }
@@ -472,53 +525,18 @@ class LanPeerRuntime {
       return true;
     } catch (cause) {
       const detail = cause instanceof Error ? `${cause.name}: ${cause.message}` : String(cause);
-      this.shutdown(new NetError('channel_error', 'DataChannel send failed', detail));
+      this.shutdown(new NetError('channel_error', `${actionLabel} failed`, detail));
       return false;
     }
   }
 
-  on<K extends keyof LanPeerEventMap>(event: K, listener: LanPeerEventMap[K]): () => void {
-    if (this.closed) {
-      return () => {};
+  bestEffortSend(serialized: string): void {
+    if (this.closed || this.state !== 'open' || !this.dc || this.dc.readyState !== 'open') return;
+    try {
+      this.dc.send(serialized);
+    } catch {
+      // 釋放時盡力通知即可，不阻斷關閉
     }
-    if (event === 'open') {
-      const fn = listener as () => void;
-      this.openListeners.add(fn);
-      return () => {
-        this.openListeners.delete(fn);
-      };
-    }
-    if (event === 'message') {
-      const fn = listener as (msg: AppMessage) => void;
-      this.messageListeners.add(fn);
-      return () => {
-        this.messageListeners.delete(fn);
-      };
-    }
-    if (event === 'rtt') {
-      const fn = listener as (ms: number) => void;
-      this.rttListeners.add(fn);
-      return () => {
-        this.rttListeners.delete(fn);
-      };
-    }
-    const fn = listener as (info: LanCloseInfo) => void;
-    this.closeListeners.add(fn);
-    return () => {
-      this.closeListeners.delete(fn);
-    };
-  }
-
-  dispose(): void {
-    if (this.closed) return;
-    if (this.state === 'open' && this.dc && this.dc.readyState === 'open') {
-      try {
-        this.dc.send(encodeMessage({ type: 'leave', reason: 'user' }));
-      } catch {
-        // 釋放時盡力通知即可，不阻斷關閉
-      }
-    }
-    this.shutdown(new NetError('disposed'));
   }
 
   shutdown(error: NetError, remoteReason?: LeaveReason): void {
@@ -561,152 +579,26 @@ class LanPeerRuntime {
       }
     }
 
-    // 4. 更新狀態
+    // 4. 更新狀態並拒絕任何待完成的收集 Promise
     this.state = 'closed';
-
-    // 5. Reject 所有 pending promise
-    const waiters = this.openWaiters.splice(0, this.openWaiters.length);
-    for (const waiter of waiters) {
-      waiter.reject(error);
+    const rejectors = [...this.gatherRejectors];
+    this.gatherRejectors.clear();
+    for (const rejectGather of rejectors) {
+      rejectGather(error);
     }
 
-    // 6. 觸發一次 close 事件並清空所有本機監聽器
-    const closeHandlers = [...this.closeListeners];
-    this.openListeners.clear();
-    this.messageListeners.clear();
-    this.rttListeners.clear();
-    this.closeListeners.clear();
-
+    // 5. 通知上層清理等待者與觸發 close 事件
     const info: LanCloseInfo =
       remoteReason !== undefined
         ? { code: error.code, message: error.message, remoteReason }
         : { code: error.code, message: error.message };
-
-    for (const handler of closeHandlers) {
-      handler(info);
-    }
+    this.callbacks.onShutdown(error, info);
   }
 
-  private handleChannelOpen(): void {
-    if (this.closed || this.helloSent || !this.dc) return;
-    this.helloSent = true;
-    try {
-      this.dc.send(
-        encodeMessage({
-          type: 'hello',
-          protocol: NET_PROTOCOL_VERSION,
-          role: this.role,
-          build: this.opts.build,
-        }),
-      );
-    } catch (cause) {
-      const detail = cause instanceof Error ? `${cause.name}: ${cause.message}` : String(cause);
-      this.shutdown(new NetError('channel_error', 'Failed to send hello', detail));
-    }
-  }
-
-  private handleRawMessage(raw: unknown): void {
-    if (this.closed) return;
-    const decoded = decodeMessage(raw, this.remoteRole);
-    if (!decoded.ok) {
-      this.shutdown(decoded.error);
-      return;
-    }
-
-    const msg = decoded.value;
-
-    if (this.state === 'connecting') {
-      if (msg.type !== 'hello') {
-        this.shutdown(new NetError('protocol_invalid_message', undefined, 'received message before hello'));
-        return;
-      }
-      if (msg.protocol !== NET_PROTOCOL_VERSION) {
-        this.shutdown(
-          new NetError(
-            'protocol_version_mismatch',
-            undefined,
-            `local=${NET_PROTOCOL_VERSION}, remote=${msg.protocol}`,
-          ),
-        );
-        return;
-      }
-      if (msg.role !== this.remoteRole) {
-        this.shutdown(
-          new NetError('role_conflict', undefined, `expected remote role ${this.remoteRole}, got ${msg.role}`),
-        );
-        return;
-      }
-      if (this.opts.build !== '' && msg.build !== '' && this.opts.build !== msg.build) {
-        this.shutdown(new NetError('build_mismatch', undefined, `local=${this.opts.build}, remote=${msg.build}`));
-        return;
-      }
-
-      // 握手成功，進入 open 並啟動心跳
-      this.cancelTimer(this.connectTimer);
-      this.connectTimer = null;
-      this.state = 'open';
-      this.resetPeerTimeout();
-      this.scheduleNextHeartbeat();
-
-      const waiters = this.openWaiters.splice(0, this.openWaiters.length);
-      for (const waiter of waiters) {
-        waiter.resolve();
-      }
-      for (const handler of [...this.openListeners]) {
-        if (this.closed) break;
-        handler();
-      }
-      return;
-    }
-
-    // open 狀態下收到任何合法訊息皆重置心跳逾時
-    this.resetPeerTimeout();
-
-    if (msg.type === 'hello') {
-      this.shutdown(new NetError('protocol_invalid_message', undefined, 'unexpected duplicate hello'));
-      return;
-    }
-
-    if (msg.type === 'heartbeat') {
-      if (!this.dc || this.dc.readyState !== 'open') return;
-      try {
-        this.dc.send(
-          encodeMessage({
-            type: 'heartbeat_ack',
-            seq: msg.seq,
-            sentAt: msg.sentAt,
-          }),
-        );
-      } catch (cause) {
-        const detail = cause instanceof Error ? `${cause.name}: ${cause.message}` : String(cause);
-        this.shutdown(new NetError('channel_error', 'Failed to send heartbeat_ack', detail));
-      }
-      return;
-    }
-
-    if (msg.type === 'heartbeat_ack') {
-      const sample = this.opts.timers.now() - msg.sentAt;
-      if (Number.isFinite(sample) && sample >= 0) {
-        this.rttMs = this.rttMs === null ? sample : this.rttMs * (1 - RTT_EWMA_ALPHA) + sample * RTT_EWMA_ALPHA;
-        const currentRtt = this.rttMs;
-        for (const handler of [...this.rttListeners]) {
-          if (this.closed) break;
-          handler(currentRtt);
-        }
-      }
-      return;
-    }
-
-    if (msg.type === 'leave') {
-      this.shutdown(new NetError('peer_left'), msg.reason);
-      return;
-    }
-
-    // 應用層訊息（AppMessage）
-    for (const handler of [...this.messageListeners]) {
-      if (this.closed) break;
-      handler(msg);
-    }
+  private notifyChannelOpen(): void {
+    if (this.closed || this.channelOpenHandled || !this.dc) return;
+    this.channelOpenHandled = true;
+    this.callbacks.onChannelOpen();
   }
 
   private scheduleNextHeartbeat(): void {
@@ -715,33 +607,14 @@ class LanPeerRuntime {
       this.heartbeatTimer = null;
       if (this.state !== 'open' || !this.dc || this.dc.readyState !== 'open') return;
       this.heartbeatSeq = (this.heartbeatSeq + 1) >>> 0;
-      try {
-        this.dc.send(
-          encodeMessage({
-            type: 'heartbeat',
-            seq: this.heartbeatSeq,
-            sentAt: this.opts.timers.now(),
-          }),
-        );
-      } catch (cause) {
-        const detail = cause instanceof Error ? `${cause.name}: ${cause.message}` : String(cause);
-        this.shutdown(new NetError('channel_error', 'Failed to send heartbeat', detail));
+      const serialized = this.callbacks.formatHeartbeat(this.heartbeatSeq, this.opts.timers.now());
+      if (!this.sendRaw(serialized, 'Failed to send heartbeat')) {
         return;
       }
       if (!this.closed && this.state === 'open') {
         this.scheduleNextHeartbeat();
       }
     }, this.opts.heartbeatIntervalMs);
-  }
-
-  private resetPeerTimeout(): void {
-    this.cancelTimer(this.peerTimeoutTimer);
-    this.peerTimeoutTimer = this.scheduleTimer(() => {
-      this.peerTimeoutTimer = null;
-      if (this.state === 'open') {
-        this.shutdown(new NetError('peer_timeout'));
-      }
-    }, this.opts.heartbeatTimeoutMs);
   }
 
   private startIceDisconnectGrace(): void {
@@ -764,9 +637,244 @@ class LanPeerRuntime {
   }
 }
 
+interface PendingWaiter {
+  readonly resolve: () => void;
+  readonly reject: (err: NetError) => void;
+}
+
+/** 2P 內部連線控制器：建置於 PeerTransportCore 之上，維持既有 2P hello 協議與全部行為。 */
+class LanPeerRuntime {
+  readonly role: PeerRole;
+  readonly localSlot: PlayerSlot;
+  readonly remoteRole: PeerRole;
+  readonly transport: PeerTransportCore;
+
+  localCode = '';
+
+  private readonly openWaiters: PendingWaiter[] = [];
+  private readonly openListeners = new Set<() => void>();
+  private readonly messageListeners = new Set<(msg: AppMessage) => void>();
+  private readonly rttListeners = new Set<(ms: number) => void>();
+  private readonly closeListeners = new Set<(info: LanCloseInfo) => void>();
+
+  constructor(role: PeerRole, opts: ResolvedPeerOptions, pc: RtcPeerConnectionLike) {
+    this.role = role;
+    this.localSlot = role === 'host' ? 0 : 1;
+    this.remoteRole = role === 'host' ? 'guest' : 'host';
+    this.transport = new PeerTransportCore(opts, pc, {
+      onChannelOpen: () => this.handleChannelOpen(),
+      onRawMessage: (raw) => this.handleRawMessage(raw),
+      onShutdown: (error, info) => this.handleShutdown(error, info),
+      formatHeartbeat: (seq, sentAt) => encodeMessage({ type: 'heartbeat', seq, sentAt }),
+    });
+  }
+
+  get state(): LanPeerState {
+    return this.transport.state;
+  }
+
+  get rttMs(): number | null {
+    return this.transport.rttMs;
+  }
+
+  waitForOpen(): Promise<void> {
+    if (this.transport.state === 'open') return Promise.resolve();
+    if (this.transport.state === 'closed') return Promise.reject(this.transport.closeError);
+    return new Promise<void>((resolve, reject) => {
+      this.openWaiters.push({ resolve, reject });
+    });
+  }
+
+  send(msg: AppMessage): boolean {
+    const validated = validateOutgoingAppMessage(msg, this.role);
+    if (!validated.ok) {
+      throw validated.error;
+    }
+    const serialized = encodeMessage(validated.value);
+    return this.transport.sendRaw(serialized);
+  }
+
+  on<K extends keyof LanPeerEventMap>(event: K, listener: LanPeerEventMap[K]): () => void {
+    if (this.transport.closed) {
+      return () => {};
+    }
+    if (event === 'open') {
+      const fn = listener as () => void;
+      this.openListeners.add(fn);
+      return () => {
+        this.openListeners.delete(fn);
+      };
+    }
+    if (event === 'message') {
+      const fn = listener as (msg: AppMessage) => void;
+      this.messageListeners.add(fn);
+      return () => {
+        this.messageListeners.delete(fn);
+      };
+    }
+    if (event === 'rtt') {
+      const fn = listener as (ms: number) => void;
+      this.rttListeners.add(fn);
+      return () => {
+        this.rttListeners.delete(fn);
+      };
+    }
+    const fn = listener as (info: LanCloseInfo) => void;
+    this.closeListeners.add(fn);
+    return () => {
+      this.closeListeners.delete(fn);
+    };
+  }
+
+  dispose(): void {
+    if (this.transport.closed) return;
+    this.transport.bestEffortSend(encodeMessage({ type: 'leave', reason: 'user' }));
+    this.transport.shutdown(new NetError('disposed'));
+  }
+
+  private handleShutdown(error: NetError, info: LanCloseInfo): void {
+    const waiters = this.openWaiters.splice(0, this.openWaiters.length);
+    for (const waiter of waiters) {
+      waiter.reject(error);
+    }
+
+    const closeHandlers = [...this.closeListeners];
+    this.openListeners.clear();
+    this.messageListeners.clear();
+    this.rttListeners.clear();
+    this.closeListeners.clear();
+
+    for (const handler of closeHandlers) {
+      handler(info);
+    }
+  }
+
+  private handleChannelOpen(): void {
+    this.transport.sendHandshakeRaw(
+      encodeMessage({
+        type: 'hello',
+        protocol: NET_PROTOCOL_VERSION,
+        role: this.role,
+        build: this.transport.opts.build,
+      }),
+      'hello',
+    );
+  }
+
+  private handleRawMessage(raw: unknown): void {
+    if (this.transport.closed) return;
+
+    // 2P peer 收到多人房間 room_hello → 立即以 room_protocol_mismatch 關閉（docs/lan-8p-spec.md §4.2）
+    if (this.transport.state === 'connecting' && peekJsonMessageType(raw) === 'room_hello') {
+      this.transport.shutdown(
+        new NetError('room_protocol_mismatch', undefined, '2P peer received room_hello'),
+      );
+      return;
+    }
+
+    const decoded = decodeMessage(raw, this.remoteRole);
+    if (!decoded.ok) {
+      this.transport.shutdown(decoded.error);
+      return;
+    }
+
+    const msg = decoded.value;
+
+    if (this.transport.state === 'connecting') {
+      if (msg.type !== 'hello') {
+        this.transport.shutdown(
+          new NetError('protocol_invalid_message', undefined, 'received message before hello'),
+        );
+        return;
+      }
+      if (msg.protocol !== NET_PROTOCOL_VERSION) {
+        this.transport.shutdown(
+          new NetError(
+            'protocol_version_mismatch',
+            undefined,
+            `local=${NET_PROTOCOL_VERSION}, remote=${msg.protocol}`,
+          ),
+        );
+        return;
+      }
+      if (msg.role !== this.remoteRole) {
+        this.transport.shutdown(
+          new NetError('role_conflict', undefined, `expected remote role ${this.remoteRole}, got ${msg.role}`),
+        );
+        return;
+      }
+      if (
+        this.transport.opts.build !== '' &&
+        msg.build !== '' &&
+        this.transport.opts.build !== msg.build
+      ) {
+        this.transport.shutdown(
+          new NetError('build_mismatch', undefined, `local=${this.transport.opts.build}, remote=${msg.build}`),
+        );
+        return;
+      }
+
+      // 握手成功，進入 open 並啟動心跳
+      this.transport.markOpen();
+
+      const waiters = this.openWaiters.splice(0, this.openWaiters.length);
+      for (const waiter of waiters) {
+        waiter.resolve();
+      }
+      for (const handler of [...this.openListeners]) {
+        if (this.transport.closed) break;
+        handler();
+      }
+      return;
+    }
+
+    // open 狀態下收到任何合法訊息皆重置心跳逾時
+    this.transport.resetPeerTimeout();
+
+    if (msg.type === 'hello') {
+      this.transport.shutdown(new NetError('protocol_invalid_message', undefined, 'unexpected duplicate hello'));
+      return;
+    }
+
+    if (msg.type === 'heartbeat') {
+      this.transport.sendRaw(
+        encodeMessage({
+          type: 'heartbeat_ack',
+          seq: msg.seq,
+          sentAt: msg.sentAt,
+        }),
+        'Failed to send heartbeat_ack',
+      );
+      return;
+    }
+
+    if (msg.type === 'heartbeat_ack') {
+      const rtt = this.transport.recordHeartbeatAck(msg.sentAt);
+      if (rtt !== null) {
+        for (const handler of [...this.rttListeners]) {
+          if (this.transport.closed) break;
+          handler(rtt);
+        }
+      }
+      return;
+    }
+
+    if (msg.type === 'leave') {
+      this.transport.shutdown(new NetError('peer_left'), msg.reason);
+      return;
+    }
+
+    // 應用層訊息（AppMessage）
+    for (const handler of [...this.messageListeners]) {
+      if (this.transport.closed) break;
+      handler(msg);
+    }
+  }
+}
+
 /** 建立區網房主（P1，slot 0）：建立 Offer 並完成非 trickle host 候選收集。 */
 export async function createLanHost(options?: LanPeerOptions): Promise<LanHostPeer> {
-  const opts = resolveOptions(options);
+  const opts = resolvePeerOptions(options);
   let pc: RtcPeerConnectionLike;
   try {
     pc = opts.factory.create({ iceServers: [] });
@@ -783,7 +891,7 @@ export async function createLanHost(options?: LanPeerOptions): Promise<LanHostPe
     } catch (cause) {
       throw toWebRtcError(cause, 'createDataChannel');
     }
-    runtime.attachDataChannel(channel);
+    runtime.transport.attachDataChannel(channel);
 
     let offer;
     try {
@@ -798,13 +906,13 @@ export async function createLanHost(options?: LanPeerOptions): Promise<LanHostPe
       throw toWebRtcError(cause, 'setLocalDescription');
     }
 
-    const essentials = await runtime.waitForIceGathering('offer');
+    const essentials = await runtime.transport.waitForIceGathering('offer');
     localOfferMid = readSdpMid(pc.localDescription?.sdp ?? offer.sdp) ?? '0';
     runtime.localCode = encodeConnectionCode(essentials);
-    runtime.attachConnectionListeners();
+    runtime.transport.attachConnectionListeners();
   } catch (cause) {
     const netErr = isNetError(cause) ? cause : toWebRtcError(cause, 'createLanHost');
-    runtime.shutdown(netErr);
+    runtime.transport.shutdown(netErr);
     throw netErr;
   }
 
@@ -838,12 +946,12 @@ export async function createLanHost(options?: LanPeerOptions): Promise<LanHostPe
         await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
       } catch (cause) {
         const netErr = toWebRtcError(cause, 'setRemoteDescription');
-        runtime.shutdown(netErr);
+        runtime.transport.shutdown(netErr);
         throw netErr;
       }
 
       if (runtime.state === 'connecting') {
-        runtime.startConnectTimeout(opts.connectTimeoutMs);
+        runtime.transport.startConnectTimeout(opts.connectTimeoutMs);
       }
       return runtime.waitForOpen();
     },
@@ -869,7 +977,7 @@ export async function joinLanHost(offerCode: string, options?: LanPeerOptions): 
     throw decoded.error;
   }
 
-  const opts = resolveOptions(options);
+  const opts = resolvePeerOptions(options);
   let pc: RtcPeerConnectionLike;
   try {
     pc = opts.factory.create({ iceServers: [] });
@@ -877,7 +985,7 @@ export async function joinLanHost(offerCode: string, options?: LanPeerOptions): 
     throw toWebRtcError(cause, 'RTCPeerConnection');
   }
   const runtime = new LanPeerRuntime('guest', opts, pc);
-  runtime.attachIncomingDataChannelListener();
+  runtime.transport.attachIncomingDataChannelListener();
 
   try {
     const offerSdp = buildSdp(decoded.value, { mid: '0' });
@@ -900,16 +1008,16 @@ export async function joinLanHost(offerCode: string, options?: LanPeerOptions): 
       throw toWebRtcError(cause, 'setLocalDescription');
     }
 
-    const essentials = await runtime.waitForIceGathering('answer');
+    const essentials = await runtime.transport.waitForIceGathering('answer');
     runtime.localCode = encodeConnectionCode(essentials);
-    runtime.attachConnectionListeners();
+    runtime.transport.attachConnectionListeners();
 
     if (runtime.state === 'connecting') {
-      runtime.startConnectTimeout(opts.answerWaitTimeoutMs);
+      runtime.transport.startConnectTimeout(opts.answerWaitTimeoutMs);
     }
   } catch (cause) {
     const netErr = isNetError(cause) ? cause : toWebRtcError(cause, 'joinLanHost');
-    runtime.shutdown(netErr);
+    runtime.transport.shutdown(netErr);
     throw netErr;
   }
 

@@ -172,6 +172,8 @@ export function isInsideSmoke(
 export interface VisualFlagState {
   visible: boolean;
   castShadow: boolean;
+  reducedDetail?: boolean;
+  slotMarkerColor?: string | null;
   hitFlash: number;
   opacity: number;
   superArmor: boolean;
@@ -209,6 +211,7 @@ export function buildVisualFlagsInto(
   opponentZones: FighterViewSample['zones'],
   hitFlash: number,
   out: VisualFlagState,
+  concealed = isInsideSmoke(sample.position, sample.zones) || isInsideSmoke(sample.position, opponentZones),
 ): VisualFlagState {
   let superArmor = false;
   let burn = false;
@@ -225,7 +228,6 @@ export function buildVisualFlagsInto(
     else if (kind === 'chill_slow') chill = true;
     else if (kind === 'fortify') fortify = true;
   }
-  const concealed = isInsideSmoke(sample.position, sample.zones) || isInsideSmoke(sample.position, opponentZones);
   out.visible = true;
   out.castShadow = true;
   out.hitFlash = Math.min(1, Math.max(0, hitFlash));

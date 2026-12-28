@@ -1,9 +1,10 @@
-import { describe, expect, it } from 'vitest';
-import { BoxGeometry, Group, Mesh, MeshStandardMaterial, Object3D, Texture, type Scene } from 'three';
+import { describe, expect, it, vi } from 'vitest';
+import { BoxGeometry, Group, InstancedMesh, Mesh, MeshStandardMaterial, Object3D, Texture, Vector3, type Scene } from 'three';
+import { createCombatSimulation, createMultiMatchConfig } from '../../src/core';
 import { createBattleView, projectPointToCss } from '../../src/render/battleView';
 import type { BattleFrame, BattleViewOptions, FighterPose, GameRenderer } from '../../src/game/contracts';
 import type { CharacterRigInstanceExt } from '../../src/assets/characters';
-import type { CombatEvent, DeepReadonly, MatchState } from '../../src/types/combat';
+import { yawFromDirection, type CombatEvent, type DeepReadonly, type FighterSlot, type MatchState, type MultiMatchState } from '../../src/types/combat';
 import type { RigPlayState, RigVisualFlags } from '../../src/types/assets';
 import { CAMERA_CLEARANCE, OCCLUDER_USERDATA_KEY } from '../../src/types/stage';
 
@@ -451,5 +452,179 @@ describe('戰鬥畫面：觸控安全構圖、context 恢復與每幀矩陣更�
       expect(projectPointToCss(view.camera, { x: 0, y: 1, z: 0 }, 0, height)).toBeNull();
       view.dispose();
     }
+  });
+});
+
+describe('2–8 人 BattleView 整合', () => {
+  function setup(count: number, localSlot: FighterSlot | null = 0) {
+    const gl = fakeGameRenderer(844, 390);
+    const { stage } = fakeStage(gl.log);
+    const state = createCombatSimulation(createMultiMatchConfig({
+      fighters: Array.from({ length: count }, () => 'chef' as const),
+    })).state as MultiMatchState;
+    state.phase = 'fighting';
+    const spies = Array.from({ length: count }, () => {
+      const rig = simpleRig();
+      rig.root.add(new Mesh(new BoxGeometry(), new MeshStandardMaterial()));
+      return {
+        rig,
+        play: vi.spyOn(rig, 'playState'),
+        flags: vi.spyOn(rig, 'setVisualFlags'),
+        forcedMatrix: vi.spyOn(rig.root, 'updateMatrixWorld'),
+      };
+    });
+    const rigs = spies.map(({ rig }) => rig) as unknown as BattleViewOptions['rigs'];
+    const prev = state.fighters.map((f) => ({ ...f.position, yaw: f.facingYaw })) as unknown as BattleFrame['prevPoses'];
+    const view = createBattleView({
+      gameRenderer: gl.renderer, stage: stage as BattleViewOptions['stage'],
+      rigs, quality: 'low', initialState: state, localSlot,
+    });
+    const frame: BattleFrame = { state, dt: 1 / 60, scaledDt: 1 / 60, prevPoses: prev, alpha: 1, events: [], paused: false };
+    return { view, frame, state, rigs, gl, stage, spies };
+  }
+
+  it('2P BattleView 低畫質保留各族 VFX 預算，合計可超過多人上限', () => {
+    const { view, frame } = setup(2, 0);
+    const events: CombatEvent<FighterSlot>[] = [];
+    const position = { x: 0, y: 1, z: 0 };
+    for (const kind of ['oil_splash', 'water_dragon', 'arc_bolt', 'steam_blast', 'cryo_beam'] as const) {
+      for (const owner of [0, 1] as const) {
+        events.push({ type: 'projectile_end', tick: 0, projectileId: events.length, kind, owner, position, reason: 'expired' });
+      }
+    }
+    events.push({ type: 'projectile_end', tick: 0, projectileId: 10, kind: 'flashbang', owner: 1, position, reason: 'expired' });
+    view.update({ ...frame, events });
+    expect(view.perf.vfx.activeParticles).toBeGreaterThan(80);
+    expect(view.perf.vfx.cappedEmissions).toBe(0);
+    view.dispose();
+  });
+
+  it('2P 本機淘汰後，跟隨鏡頭從前一幀的鎖定構圖繼續移動', () => {
+    const { view, frame, state } = setup(2, 0);
+    state.fighters[0].position.z = 3;
+    state.fighters[1].position.z = 3;
+    for (let i = 0; i < 24; i += 1) view.update(frame);
+    const previous = view.camera.position.clone();
+    const yawBefore = view.inputYaw;
+    expect(previous.length()).toBeGreaterThan(5);
+
+    state.fighters[0].eliminated = true;
+    state.fighters[0].elimination = { tick: state.tick, reason: 'ko', placement: 2, by: 1 };
+    view.update(frame);
+    expect(view.cameraStatus).toMatchObject({ role: 'spectator', spectatorMode: 'follow', followSlot: 1 });
+    expect(view.camera.position.distanceTo(previous)).toBeLessThan(1);
+    expect(view.inputYaw).toBe(yawBefore);
+    view.dispose();
+  });
+
+  it('雙人鳥瞰逐幀呈現原鎖定構圖，與交戰中的鏡頭同步移動', () => {
+    const duel = setup(2, 0);
+    const spectator = setup(2, null);
+    spectator.view.setSpectatorMode('overview');
+    const initial = duel.view.camera.position.clone();
+    for (const scene of [duel, spectator]) {
+      scene.state.fighters[0].position.x = -6;
+      scene.state.fighters[1].position.z = 4;
+    }
+    const forward = new Vector3();
+    for (let i = 0; i < 12; i += 1) {
+      duel.view.update(duel.frame);
+      spectator.view.update(spectator.frame);
+      expect(spectator.view.camera.position.distanceTo(duel.view.camera.position)).toBeCloseTo(0, 8);
+      expect(spectator.view.camera.fov).toBe(duel.view.camera.fov);
+      spectator.view.camera.getWorldDirection(forward);
+      expect(spectator.view.inputYaw).toBeCloseTo(yawFromDirection(forward.x, forward.z), 8);
+    }
+    expect(duel.view.camera.position.distanceTo(initial)).toBeGreaterThan(1);
+    duel.view.dispose();
+    spectator.view.dispose();
+  });
+
+  it.each([2, 3, 4, 5, 6, 7, 8])('%i 人的預熱、恢復與 GPU 資源歸屬', (count) => {
+    const { view, frame, rigs, gl, spies } = setup(count);
+    expect(gl.compileTargets).toEqual([view.scene, ...rigs.map((rig) => rig.root), gl.compileTargets.at(-1)]);
+    view.update(frame);
+    const instanced = view.scene.getObjectByName('crowd-foot-shadows') as InstancedMesh | undefined;
+    expect(view.perf.blobShadowInstances).toBe(count === 2 ? 0 : count);
+    expect(view.perf.markerInstances).toBe(count === 2 ? 0 : count);
+    expect(Boolean(instanced)).toBe(count > 2);
+    expect(view.perf.occlusionRays).toBe(2);
+    for (const { flags } of spies) expect(flags.mock.lastCall![0].castShadow).toBe(count === 2);
+
+    const vfx = view.scene.getObjectByName('vfx')!;
+    const vfxMesh = vfx.children.find((obj): obj is Mesh<BoxGeometry, MeshStandardMaterial> => obj instanceof Mesh)!;
+    const vfxDisposals = [vi.spyOn(vfxMesh.geometry, 'dispose'), vi.spyOn(vfxMesh.material, 'dispose')];
+    const instanceDisposal = instanced && vi.spyOn(instanced, 'dispose');
+    const rigMesh = rigs[0].root.children[0] as Mesh;
+    const ownedBySession = vi.spyOn(rigMesh.geometry, 'dispose');
+    const programCount = gl.compiles;
+    const version = instanced?.instanceMatrix.version;
+    view.handleContextRestored();
+    expect(gl.compiles - programCount).toBe(count + 2);
+    if (instanced) expect(instanced.instanceMatrix.version).toBe(version! + 1);
+    view.dispose();
+    view.dispose();
+    expect(view.scene.children).toHaveLength(0);
+    for (const dispose of vfxDisposals) expect(dispose).toHaveBeenCalledOnce();
+    if (instanceDisposal) expect(instanceDisposal).toHaveBeenCalledOnce();
+    expect(ownedBySession).not.toHaveBeenCalled();
+  });
+
+  it.each([60, 120])('%i Hz 顯示器上非焦點以 30 Hz 更新，位置仍逐幀插值', (hz) => {
+    const { view, frame, state, spies } = setup(8);
+    state.fighters[0].targetSlot = 1;
+    view.update(frame);
+    for (const { play, forcedMatrix } of spies) {
+      play.mockClear();
+      forcedMatrix.mockClear();
+    }
+    const dt = 1 / hz;
+    for (let frameIndex = 1; frameIndex <= hz; frameIndex += 1) {
+      state.fighters[7]!.position.x = 1 + frameIndex / hz;
+      view.update({ ...frame, dt, scaledDt: dt, alpha: 0.5 });
+      expect(spies[7]!.rig.root.position.x).toBeCloseTo((frame.prevPoses[7]!.x + state.fighters[7]!.position.x) * 0.5);
+      expect(view.perf.skeletonUpdates).toBeLessThanOrEqual(5);
+      expect(view.perf.reducedDetailRigs).toBe(6);
+    }
+    for (const [slot, { play, forcedMatrix }] of spies.entries()) {
+      expect(play).toHaveBeenCalledTimes(slot < 2 ? 60 : 30);
+      expect(forcedMatrix).toHaveBeenCalledTimes(slot < 2 ? 60 : 30);
+      expect(play.mock.calls.reduce((time, [, dt]) => time + dt, 0)).toBeCloseTo(1, 1);
+    }
+    view.update({ ...frame, paused: true, dt: 0, scaledDt: 0 });
+    expect(view.perf.skeletonUpdates).toBe(0);
+    state.fighters[7]!.action.instanceId += 1;
+    view.update({ ...frame, paused: true, dt: 0, scaledDt: 0 });
+    expect(view.perf.skeletonUpdates).toBe(1);
+    expect(spies[7]!.play.mock.lastCall![1]).toBe(0);
+    view.dispose();
+  });
+
+  it('淘汰立即移除標記，淡出 KO 並凍結本機 inputYaw，再戰恢復', () => {
+    const { view, frame, state, spies } = setup(8);
+    view.update(frame);
+    const yaw = view.inputYaw;
+    state.fighters[0].eliminated = true;
+    state.fighters[0].elimination = { tick: state.tick, reason: 'ko', placement: 8, by: 7 };
+    view.update(frame);
+    expect(view.cameraStatus).toMatchObject({ role: 'spectator', spectatorMode: 'follow', followSlot: 7, localEliminated: true });
+    expect(view.perf.blobShadowInstances).toBe(7);
+    state.tick += 75;
+    view.update(frame);
+    expect(spies[0]!.flags.mock.lastCall![0].opacity).toBeCloseTo(0.5);
+    state.tick += 15;
+    view.update(frame);
+    expect(spies[0]!.flags.mock.lastCall![0].visible).toBe(false);
+    const calls = spies[0]!.play.mock.calls.length;
+    view.update(frame);
+    expect(spies[0]!.play).toHaveBeenCalledTimes(calls);
+    expect(view.inputYaw).toBe(yaw);
+    state.fighters[0].eliminated = false;
+    state.fighters[0].elimination = null;
+    view.resetRound(state);
+    expect(view.cameraStatus.role).toBe('fighter');
+    expect(view.perf.blobShadowInstances).toBe(8);
+    expect(spies[0]!.flags.mock.lastCall![0].visible).toBe(true);
+    view.dispose();
   });
 });

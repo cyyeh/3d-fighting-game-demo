@@ -665,3 +665,8 @@ export function lerpYaw(from: number, to: number, alpha: number): number {
   const t = clamp(finite(alpha, 1), 0, 1);
   return from + angleDiff(from, to) * t;
 }
+
+/** 多人鎖定鏡頭的第三方威脅權重，5 公尺內逐步放寬，2.5 公尺內飽和。 */
+export function threatWidening(distance: number): number {
+  return smoothstep(0, 2.5, 5 - distance);
+}

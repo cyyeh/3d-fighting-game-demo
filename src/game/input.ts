@@ -20,7 +20,7 @@ import {
   type PlayerInputSource,
   type PlayerInputState,
 } from '../types/input';
-import type { AIDifficulty, GameMode, PlayerSlot } from '../types/combat';
+import type { AIDifficulty, FighterSlot, GameMode, PlayerSlot } from '../types/combat';
 import type { GameSettings, InputStatus, PlayerBindingInfo } from './contracts';
 
 export interface SlotInputPlan {
@@ -63,6 +63,11 @@ export function planInputs(
   const local: SlotInputPlan = options?.touch === true ? { ...LOCAL_HUMAN_PLAN, touch: true } : LOCAL_HUMAN_PLAN;
   if (mode === 'pve') return [local, AI_PLAN];
   return options?.localSlot === 1 ? [REMOTE_PLAN, local] : [local, REMOTE_PLAN];
+}
+
+export function planRoomInput(localSlot: FighterSlot | null, touch: boolean): SlotInputPlan {
+  if (localSlot === null) return REMOTE_PLAN;
+  return touch ? { ...LOCAL_HUMAN_PLAN, touch: true } : LOCAL_HUMAN_PLAN;
 }
 
 /** 本機真人操控的欄位（PvE 與房主為 0、加入方為 1）；沒有真人欄位時回傳 null。 */
@@ -185,7 +190,13 @@ export function mergeInputStates(tick: number, states: readonly PlayerInputState
     const active = states.find((state) => INPUT_BUTTONS.some((button) => state.buttons[button].held));
     if (active) source = active.source;
   }
-  return { tick, move, buttons, source };
+  const targetSelect = states.find((state) => state.targetSelect !== undefined)?.targetSelect;
+  const targetCycle = states.find((state) => state.targetCycle !== undefined)?.targetCycle;
+  return {
+    tick, move, buttons, source,
+    ...(targetSelect === undefined ? {} : { targetSelect }),
+    ...(targetSelect !== undefined || targetCycle === undefined ? {} : { targetCycle }),
+  };
 }
 
 export interface SlotInput {
@@ -248,6 +259,21 @@ export function createPadPauseWatcher(pauseButtons: readonly number[] = DEFAULT_
     },
     reset(): void {
       previous.clear();
+    },
+  };
+}
+
+/** A HUD selection is consumed by the next local combat poll, even on desktop. */
+export function createTargetSelection() {
+  let pending: FighterSlot | undefined;
+  return {
+    select(slot: FighterSlot) { pending = slot; },
+    clear() { pending = undefined; },
+    apply(input: PlayerInputState): PlayerInputState {
+      if (pending === undefined) return input;
+      const targetSelect = pending;
+      pending = undefined;
+      return { ...input, targetSelect };
     },
   };
 }

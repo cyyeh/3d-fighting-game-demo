@@ -9,6 +9,7 @@
  * 再呼叫一次 `playState(state, dt)`。
  */
 
+import { throttleSkeletonUploads } from './animation/skeletonUpload';
 import * as THREE from 'three';
 import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import type {
@@ -249,6 +250,9 @@ export function createCharacterRig(fighterId: FighterId, options: RigBuildOption
     meshes.push(s.mesh);
     if (s.paired) meshes.push(s.paired);
   }
+  const eyebrows = extras.find((mesh) => mesh.name === 'Eyebrows' || mesh.name === 'UBC_Eyebrows');
+  const eyebrowsVisible = eyebrows?.visible ?? false;
+  let reducedDetail = false;
   const baseCastShadow = new Map(meshes.map((m) => [m, m.castShadow]));
 
   /** propId → slot（getPropAnchorWorldPosition 每幀查詢用，免 find 閉包）。 */
@@ -259,6 +263,12 @@ export function createCharacterRig(fighterId: FighterId, options: RigBuildOption
   let activeProps = new Set<string>();
   let spareProps = new Set<string>();
   const hidden = new Set<string>();
+  const applyPropVisibility = (): void => {
+    for (const s of slots) {
+      const stowed = s.stowedSocket !== undefined && s.activeIn !== undefined && !activeProps.has(s.id);
+      s.mesh.visible = !hidden.has(s.id) && !(reducedDetail && stowed);
+    }
+  };
   const applyProps = (action: ActionState | null): void => {
     const next = spareProps;
     next.clear();
@@ -273,7 +283,6 @@ export function createCharacterRig(fighterId: FighterId, options: RigBuildOption
       const parent = active || !s.stowedSocket ? sockets[s.socket] : sockets[s.stowedSocket];
       if (s.mesh.parent !== parent) parent.add(s.mesh);
       applyLocal(s.mesh, active || !s.stowedSocket ? s.placement?.held : s.placement?.stowed);
-      s.mesh.visible = !hidden.has(s.id);
       if (s.paired) {
         const pairedSocket = s.placement?.pairedSocket;
         const show = next.has(s.id) && pairedSocket !== undefined;
@@ -284,6 +293,7 @@ export function createCharacterRig(fighterId: FighterId, options: RigBuildOption
     }
     spareProps = activeProps;
     activeProps = next;
+    applyPropVisibility();
     activeList.length = 0;
     for (const id of activeProps) activeList.push(id);
   };
@@ -315,6 +325,7 @@ export function createCharacterRig(fighterId: FighterId, options: RigBuildOption
   const tmpE = new THREE.Euler();
   /** 上次套用到網格的 castShadow；相同就不逐網格重寫。 */
   let appliedCastShadow: boolean | null = null;
+  let uploads: ReturnType<typeof throttleSkeletonUploads> | null = null;
   /** pulseReaction 之後尚未經 fx.update 套用到 uniform。 */
   let fxDirty = false;
 
@@ -324,7 +335,7 @@ export function createCharacterRig(fighterId: FighterId, options: RigBuildOption
 
   // 每幀熱路徑：只用 tmpQ／tmpE 與模組級 AXIS_X，不建立閉包或向量。
   const postProcess = (): void => {
-    if (fx.flags.paralysis) {
+    if (fx.flags.paralysis && !reducedDetail) {
       for (let i = 0; i < tremorBones.length; i += 1) {
         const a = 0.05 * Math.sin(time * 61 + i * 1.7) * Math.sin(time * 17 + i);
         tmpQ.setFromEuler(tmpE.set(a, a * 0.6, -a * 0.8));
@@ -350,6 +361,7 @@ export function createCharacterRig(fighterId: FighterId, options: RigBuildOption
       lastAction = state.action;
     }
     animator.update(state, dt);
+    uploads?.poseChanged();
     postProcess();
     fx.update(dt);
     fxDirty = false;
@@ -366,6 +378,14 @@ export function createCharacterRig(fighterId: FighterId, options: RigBuildOption
     heightMeters,
     assets: contract,
     playState,
+    setSkeletonUploadThrottled(active) {
+      assertAlive();
+      if (active && !uploads) uploads = throttleSkeletonUploads(shell ? [...skinned, shell.mesh] : skinned);
+      if (!active && uploads) {
+        uploads.restore();
+        uploads = null;
+      }
+    },
     getSocketWorldPosition(socket: SocketName, target = new THREE.Vector3()): THREE.Vector3 {
       assertAlive();
       return sockets[socket].getWorldPosition(target);
@@ -407,6 +427,11 @@ export function createCharacterRig(fighterId: FighterId, options: RigBuildOption
         }
       }
       fx.setFlags(flags);
+      if (flags.reducedDetail !== undefined && flags.reducedDetail !== reducedDetail) {
+        reducedDetail = flags.reducedDetail;
+        if (eyebrows) eyebrows.visible = eyebrowsVisible && !reducedDetail;
+        applyPropVisibility();
+      }
       if (flags.visible !== undefined) root.visible = flags.visible;
       if (flags.castShadow !== undefined && flags.castShadow !== appliedCastShadow) {
         appliedCastShadow = flags.castShadow;
@@ -435,6 +460,7 @@ export function createCharacterRig(fighterId: FighterId, options: RigBuildOption
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      uploads?.restore();
       animator.dispose();
       DEBUG_HANDLES.delete(instance);
       root.removeFromParent();

@@ -4,6 +4,7 @@ import {
   DEFAULT_GAMEPAD_LAYOUT,
   DEFAULT_PVE_INPUT,
   DEFAULT_PVP_INPUT,
+  DEFAULT_TARGET_SWITCH_BINDINGS,
   STANDARD_GAMEPAD_BUTTON,
 } from '../../src/types/input';
 import {
@@ -229,5 +230,63 @@ describe('驗收 10：輸入系統（鍵盤雙人分區與 Gamepad API）', () =
     const env: InputEnv = { target: new MockEventTarget(), getGamepads: () => [] };
     expect(() => createInputProvider({ kind: 'ai' }, DEFAULT_PVE_INPUT, env)).toThrow();
     expect(() => createInputProvider({ kind: 'none' }, DEFAULT_PVE_INPUT, env)).toThrow();
+  });
+});
+
+describe('multiplayer target input', () => {
+  it('latches a short keyboard tap and ignores OS repeats until keyup', () => {
+    const target = new MockEventTarget();
+    const provider = createInputProvider({ kind: 'keyboard', layoutId: 'solo' }, DEFAULT_PVE_INPUT, {
+      target, getGamepads: () => [],
+    });
+    target.emit('keydown', makeKeyEvent('KeyE'));
+    target.emit('keyup', makeKeyEvent('KeyE'));
+    expect(provider.poll(1).targetCycle).toBe(1);
+    expect(provider.poll(2).targetCycle).toBeUndefined();
+    target.emit('keydown', makeKeyEvent('KeyQ'));
+    expect(provider.poll(3).targetCycle).toBe(-1);
+    target.emit('keydown', makeKeyEvent('KeyQ', true));
+    expect(provider.poll(4).targetCycle).toBeUndefined();
+    target.emit('keyup', makeKeyEvent('KeyQ'));
+    target.emit('keydown', makeKeyEvent('KeyQ'));
+    target.emit('blur');
+    expect(provider.poll(5).targetCycle).toBeUndefined();
+    provider.dispose();
+  });
+
+  it('supports custom keyboard bindings routed through the provider factory', () => {
+    const target = new MockEventTarget();
+    const provider = createInputProvider({ kind: 'keyboard', layoutId: 'solo' }, {
+      ...DEFAULT_PVE_INPUT,
+      targetSwitch: {
+        ...DEFAULT_TARGET_SWITCH_BINDINGS,
+        keyboard: { next: ['KeyC'], prev: ['KeyV'] },
+      },
+    }, { target, getGamepads: () => [] });
+    target.emit('keydown', makeKeyEvent('KeyE'));
+    target.emit('keydown', makeKeyEvent('KeyV'));
+    expect(provider.poll(1).targetCycle).toBe(-1);
+    provider.dispose();
+  });
+
+  it('requires stick recentering and emits one edge for each L3 or Back press', () => {
+    let pad = makePad();
+    const provider = createInputProvider({ kind: 'gamepad', gamepadIndex: 0 }, DEFAULT_PVE_INPUT, {
+      target: new MockEventTarget(), getGamepads: () => [pad],
+    });
+    const seq = [0.59, 0.6, 0.8, 0.31, -0.8, 0.3, -0.6];
+    expect(seq.map((value, tick) => {
+      pad = makePad({ axes: [0, 0, value, 0] });
+      return provider.poll(tick).targetCycle;
+    })).toEqual([undefined, 1, undefined, undefined, undefined, undefined, -1]);
+
+    pad = makePad({ buttons: { [STANDARD_GAMEPAD_BUTTON.LS]: { pressed: true } } });
+    expect(provider.poll(10).targetCycle).toBe(1);
+    expect(provider.poll(11).targetCycle).toBeUndefined();
+    pad = makePad({ buttons: { [STANDARD_GAMEPAD_BUTTON.BACK]: { pressed: true } } });
+    expect(provider.poll(12).targetCycle).toBe(-1);
+    pad = makePad({ connected: false });
+    expect(provider.poll(13).targetCycle).toBeUndefined();
+    provider.dispose();
   });
 });

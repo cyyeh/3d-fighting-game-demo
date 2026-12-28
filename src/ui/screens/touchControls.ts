@@ -24,6 +24,8 @@ export interface TouchControlsOverlayHandle {
   readonly element: HTMLElement;
   setBinding(binding: TouchUiBinding | null): void;
   setVisible(visible: boolean): void;
+  /** 3–8 人參戰時於右側 9 鍵上方顯示「切換目標」鈕（2P 與觀戰隱藏）。 */
+  setTargetCycleVisible(visible: boolean): void;
   sync(p1MeterFull: boolean): void;
   dispose(): void;
 }
@@ -39,6 +41,7 @@ function trySetPointerCapture(target: Element, pointerId: number): void {
 export function createTouchControlsOverlay(): TouchControlsOverlayHandle {
   let binding: TouchUiBinding | null = null;
   let visible = false;
+  let targetCycleVisible = false;
   let activeStickPointerId: number | null = null;
   let stickTravelPx = 38;
   let lastMeterFull = false;
@@ -136,6 +139,35 @@ export function createTouchControlsOverlay(): TouchControlsOverlayHandle {
     children: padButtons,
   });
 
+  // 3–8 人參戰專用：置於右側 9 鍵上方、不遮擋搖桿與 9 鍵的「切換目標」行動觸控鈕
+  const targetCycleBtn = el('button', {
+    className: 'ui-touch-target-btn is-hidden',
+    attrs: {
+      type: 'button',
+      'data-lan-action': 'target-cycle',
+      'aria-label': '切換鎖定目標',
+      'aria-pressed': 'false',
+    },
+    children: [el('span', { className: 'ui-touch-btn-label', text: '切換目標' })],
+  });
+
+  targetCycleBtn.addEventListener('pointerdown', (event) => {
+    event.preventDefault();
+    if (!visible || !targetCycleVisible || !binding) return;
+    trySetPointerCapture(targetCycleBtn, event.pointerId);
+    targetCycleBtn.classList.add('is-held');
+    targetCycleBtn.setAttribute('aria-pressed', 'true');
+    binding.controls.targetCycle?.(1);
+  });
+
+  const releaseTargetCycle = (): void => {
+    targetCycleBtn.classList.remove('is-held');
+    targetCycleBtn.setAttribute('aria-pressed', 'false');
+  };
+  targetCycleBtn.addEventListener('pointerup', releaseTargetCycle);
+  targetCycleBtn.addEventListener('pointercancel', releaseTargetCycle);
+  targetCycleBtn.addEventListener('lostpointercapture', releaseTargetCycle);
+
   // 左側虛擬搖桿：動態原點追蹤
   stickZone.addEventListener('pointerdown', (event) => {
     event.preventDefault();
@@ -194,7 +226,7 @@ export function createTouchControlsOverlay(): TouchControlsOverlayHandle {
       role: 'region',
       'aria-label': '行動觸控控制器',
     },
-    children: [stickZone, actionPad],
+    children: [stickZone, targetCycleBtn, actionPad],
   });
 
   const preventContextMenu = (event: Event): void => {
@@ -237,10 +269,17 @@ export function createTouchControlsOverlay(): TouchControlsOverlayHandle {
         root.classList.toggle('is-hidden', !visible);
       }
       if (!visible) {
+        releaseTargetCycle();
         applySnapshot(null, lastMeterFull);
       } else if (binding) {
         applySnapshot(binding.controls.snapshot(), lastMeterFull);
       }
+    },
+    setTargetCycleVisible(nextVisible) {
+      if (targetCycleVisible === nextVisible) return;
+      targetCycleVisible = nextVisible;
+      targetCycleBtn.classList.toggle('is-hidden', !nextVisible);
+      if (!nextVisible) releaseTargetCycle();
     },
     sync(p1MeterFull) {
       lastMeterFull = p1MeterFull;

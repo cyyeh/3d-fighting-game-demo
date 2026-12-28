@@ -13,7 +13,7 @@ import {
 import type {
   ActionState,
   AttackActionState,
-  CombatEvent,
+  MultiCombatEvent as CombatEvent,
   MoveId,
   MovePhase,
 } from '../types/combat';
@@ -144,9 +144,27 @@ export function enterAction(
 }
 
 /** 推進單一角色動作 1 幀（頓幀期間不呼叫）。 */
+function resetIncomingCombos(
+  defender: InternalFighter,
+  fighters: readonly InternalFighter[],
+): void {
+  if (fighters.length === 2) {
+    const opponent = fighters[defender.state.slot === 0 ? 1 : 0]!;
+    opponent.state.combo.hits = 0;
+    opponent.state.combo.damage = 0;
+    return;
+  }
+  for (const attacker of fighters) {
+    if (attacker.comboTarget !== defender.state.slot) continue;
+    attacker.state.combo.hits = 0;
+    attacker.state.combo.damage = 0;
+  }
+}
+
 export function advanceAction(
   internal: InternalFighter,
-  opponent: InternalFighter,
+  locked: boolean,
+  comboAttackers: readonly InternalFighter[],
   tick: number,
   events: CombatEvent[],
 ): void {
@@ -171,7 +189,7 @@ export function advanceAction(
   }
 
   // 若正被對手必殺技鎖定，維持受擊硬直直到最終段釋放鎖定
-  if (opponent.ultimateLockedTarget === f.slot) {
+  if (locked) {
     if (a.frame < Math.max(0, a.totalFrames - 2)) {
       a.frame += 1;
     }
@@ -193,7 +211,7 @@ export function advanceAction(
     }
     a.frame += 1;
     if (a.frame >= a.totalFrames) {
-      if (f.hp <= 0) {
+      if (f.hp <= 0 || f.eliminated) {
         a.frame = a.totalFrames;
       } else {
         enterAction(internal, 'wakeup', null, CORE_CONSTANTS.WAKEUP_FRAMES);
@@ -244,8 +262,7 @@ export function advanceAction(
 
     // 若原本為受擊／硬直類動作結束並回到可行動，歸零對手的連段計數
     if (isReactionAction(finishedState)) {
-      opponent.state.combo.hits = 0;
-      opponent.state.combo.damage = 0;
+      resetIncomingCombos(internal, comboAttackers);
     }
 
     if (!f.grounded) {
@@ -354,7 +371,7 @@ function resolveBufferedTransition(
 
 function startAttackMove(
   internal: InternalFighter,
-  opponent: InternalFighter,
+  opponent: InternalFighter | undefined,
   slot: AttackActionState,
   inputWorldMove: { x: number; z: number },
   tick: number,
@@ -391,7 +408,7 @@ function startAttackMove(
   internal.moveWeak = weak;
 
   // 若為建築工人必殺，鎖定起手時對手位置
-  if (moveId === 'worker:ultimate') {
+  if (moveId === 'worker:ultimate' && opponent) {
     internal.moveTargetPos = { x: opponent.state.position.x, z: opponent.state.position.z };
   }
 
@@ -502,7 +519,8 @@ function startJump(
  */
 export function processActionInput(
   internal: InternalFighter,
-  opponent: InternalFighter,
+  opponent: InternalFighter | undefined,
+  comboAttackers: readonly InternalFighter[],
   input: PlayerInputState,
   viewYaw: number,
   allowInput: boolean,
@@ -539,8 +557,7 @@ export function processActionInput(
         return;
       }
       // 回到可行動並出招時，若對方原本連段已結束（本方原本可行動），保險歸零
-      opponent.state.combo.hits = 0;
-      opponent.state.combo.damage = 0;
+      resetIncomingCombos(internal, comboAttackers);
       startAttackMove(internal, opponent, transition.slot, worldMove, tick, events);
       return;
     }

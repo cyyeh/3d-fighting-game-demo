@@ -8,6 +8,8 @@
  * 觸控只定義純數值契約（pointerId、CSS px 座標）；PointerEvent 的讀取由 src/ui/ 覆層負責。
  */
 
+import type { FighterSlot, TargetCycle } from './combat';
+
 // ---------------------------------------------------------------------------
 // 邏輯按鍵與輸入快照
 // ---------------------------------------------------------------------------
@@ -57,6 +59,13 @@ export interface PlayerInputState {
   move: MoveAxes;
   buttons: Readonly<Record<InputButton, ButtonState>>;
   source: InputSourceKind;
+  /**
+   * 2–8 人（選用，邊緣觸發）：本 tick 手動切換鎖定目標，+1 下一位／-1 上一位。
+   * 省略 = 不切換；2 人對局核心忽略。見 docs/lan-8p-spec.md §3.2。
+   */
+  targetCycle?: TargetCycle;
+  /** 2–8 人（選用，邊緣觸發）：本 tick 直接指定鎖定目標（觸控點選迷你血條）；優先於 targetCycle，無效目標忽略。 */
+  targetSelect?: FighterSlot;
 }
 
 const RELEASED: ButtonState = Object.freeze({ held: false, pressed: false, released: false });
@@ -292,7 +301,44 @@ export interface TouchControlsSink {
   /** 立即清空所有搖桿、按壓與鎖存（防卡鍵）。 */
   clearAll(): void;
   snapshot(): TouchControlsSnapshot;
+  /** 2–8 人（選用）：目標切換鈕；鎖存到下一次 poll 輸出 targetCycle。 */
+  targetCycle?(direction: TargetCycle): void;
+  /** 2–8 人（選用）：點選迷你血條直接鎖定；鎖存到下一次 poll 輸出 targetSelect。 */
+  targetSelect?(slot: FighterSlot): void;
 }
+
+// ---------------------------------------------------------------------------
+// 2–8 人鎖定目標切換（鍵盤／手把；觸控見 TouchControlsSink.targetCycle）
+// ---------------------------------------------------------------------------
+
+/**
+ * 目標切換綁定（不屬於 INPUT_BUTTONS，不影響既有 9 鍵配置與分區不重疊檢查）：
+ * - 鍵盤：E = 下一位、Q = 上一位（solo 配置未使用，WASD 左手可及）。
+ * - 手把：右搖桿水平撥動（越過 stickThreshold 觸發一次，回到 stickRelease 內才可再觸發）、
+ *   L3 = 下一位、Back／Select = 上一位（standard mapping 8 個主要按鍵已用完，R3 為必殺）。
+ */
+export interface TargetSwitchBindings {
+  keyboard: { readonly next: readonly KeyCode[]; readonly prev: readonly KeyCode[] };
+  gamepad: {
+    readonly next: readonly number[];
+    readonly prev: readonly number[];
+    /** 右搖桿水平軸索引；正值 = 下一位。 */
+    readonly stickAxis: number;
+    readonly stickThreshold: number;
+    readonly stickRelease: number;
+  };
+}
+
+export const DEFAULT_TARGET_SWITCH_BINDINGS: Readonly<TargetSwitchBindings> = {
+  keyboard: { next: ['KeyE'], prev: ['KeyQ'] },
+  gamepad: {
+    next: [STANDARD_GAMEPAD_BUTTON.LS],
+    prev: [STANDARD_GAMEPAD_BUTTON.BACK],
+    stickAxis: STANDARD_GAMEPAD_AXIS.RIGHT_X,
+    stickThreshold: 0.6,
+    stickRelease: 0.3,
+  },
+};
 
 // ---------------------------------------------------------------------------
 // 玩家輸入來源與整體設定
@@ -315,6 +361,8 @@ export interface InputConfig {
   touch?: Readonly<TouchLayout>;
   /** 指令緩衝幀數（提早按下的攻擊在此幀數內仍會觸發）。 */
   inputBufferFrames: number;
+  /** 2–8 人目標切換綁定；省略時使用 DEFAULT_TARGET_SWITCH_BINDINGS。 */
+  targetSwitch?: Readonly<TargetSwitchBindings>;
 }
 
 /** PvE 預設：P1 單人鍵盤，P2 由 AI 控制。 */

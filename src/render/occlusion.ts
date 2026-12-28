@@ -60,6 +60,7 @@ interface Sector {
 export interface OcclusionStats {
   /** 射線 × 扇區的組合數。 */
   candidates: number;
+  rays: number;
   /** 通過包圍盒粗篩、實際做網格相交的次數。 */
   meshTests: number;
 }
@@ -69,6 +70,7 @@ export interface OcclusionFader {
     origin: { x: number; y: number; z: number },
     targets: readonly { x: number; y: number; z: number }[],
     dt: number,
+    targetCount?: number,
   ): void;
   /**
    * 預先編譯各扇區材質的透明版 shader（開戰與 context 恢復後各呼叫一次）。
@@ -186,7 +188,7 @@ export function createOcclusionFader(root: Object3D): OcclusionFader {
   const direction = new Vector3();
   const entryPoint = new Vector3();
   const hits: Intersection[] = [];
-  const stats: OcclusionStats = { candidates: 0, meshTests: 0 };
+  const stats: OcclusionStats = { candidates: 0, meshTests: 0, rays: 0 };
   let disposed = false;
 
   const restoreAll = (): void => {
@@ -198,18 +200,20 @@ export function createOcclusionFader(root: Object3D): OcclusionFader {
 
   return {
     stats,
-    update(originPoint, targets, dt) {
+    update(originPoint, targets, dt, targetCount = targets.length) {
       if (disposed) return;
       stats.candidates = 0;
+      stats.rays = 0;
       stats.meshTests = 0;
       for (const sector of sectors) sector.blocked = false;
       origin.set(originPoint.x, originPoint.y, originPoint.z);
       const ray = raycaster.ray;
-      for (let t = 0; t < targets.length; t += 1) {
+      for (let t = 0; t < Math.min(targetCount, targets.length); t += 1) {
         const target = targets[t]!;
         direction.set(target.x - origin.x, target.y - origin.y, target.z - origin.z);
         const distance = direction.length();
         if (distance < 1e-3) continue;
+        stats.rays += 1;
         direction.multiplyScalar(1 / distance);
         raycaster.set(origin, direction);
         const far = Math.max(0, distance - CLEARANCE);
